@@ -32,3 +32,4 @@ enum NvidiaPciResult claimNvidiaRegisters(struct Library* library, struct pci_de
     struct NvidiaPci* state, BOOL enable_decode);
 BOOL releaseNvidiaRegisters(struct NvidiaPci* state);
 struct NvidiaRegisters nvidiaRegisterAccess(struct NvidiaPci* state);
+void writeNvidiaRegister(void* context, uint32_t offset, uint32_t value);

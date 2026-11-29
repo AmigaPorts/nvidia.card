@@ -143,7 +143,8 @@ BOOL acquireG84(struct G84Card* card)
     struct NvidiaRegisters registers = nvidiaRegisterAccess(&card->pci);
     struct G84Firmware firmware;
 
-    if (!readG84Firmware(&registers, &firmware) || !firmware.count) {
+    if (!readG84Firmware(&registers, &firmware, writeNvidiaRegister) ||
+        !firmware.count || firmware.vram <= 0x100000) {
         return FALSE;
     }
     ULONG address = 0, aperture = 0, flags = 0;

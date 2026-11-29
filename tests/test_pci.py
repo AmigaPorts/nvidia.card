@@ -38,6 +38,7 @@ APTR mockTranslate(struct Library*, APTR, struct pci_dev*);
 APTR mockObtain(struct Library*, struct pci_dev*, ULONG, ULONG);
 void mockRelease(struct Library*, struct pci_dev*, APTR);
 ULONG mockRead(struct Library*, APTR);
+void mockMmioWrite(struct Library*, APTR, ULONG);
 #define GetBoardAttrsA(d,t) mockGet(PCIEBase,d,t)
 #define SetBoardAttrsA(d,t) mockSet(PCIEBase,d,t)
 void mockWriteConfig(struct Library*, UBYTE, UWORD, struct pci_dev*);
@@ -47,6 +48,7 @@ void mockWriteConfig(struct Library*, UBYTE, UWORD, struct pci_dev*);
 #define ObtainPCIRegion(d,a,n) mockObtain(PCIEBase,d,a,n)
 #define ReleasePCIRegion(d,a) mockRelease(PCIEBase,d,a)
 #define pci_inl(a) mockRead(PCIEBase,a)
+#define pci_outl(v,a) mockMmioWrite(PCIEBase,a,v)
 """,
 }
 sdk = os.environ.get("PCIE_INCLUDE_DIR")

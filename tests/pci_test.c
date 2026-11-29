@@ -97,6 +97,12 @@ ULONG mockRead(struct Library* base, APTR address)
     return 0x126000a1;
 }
 
+void mockMmioWrite(struct Library* base, APTR address, ULONG value)
+{
+    assert(base == &library && (uintptr_t)address == fixture.address + 0x088050);
+    assert(fixture.owner == &state.owner && value == 0x50);
+}
+
 static void reset(void)
 {
     memset(&fixture, 0, sizeof(fixture));
@@ -153,6 +159,8 @@ int main(void)
     assert(claimNvidiaRegisters(&library, &board, &state, FALSE) == NVIDIA_PCI_OK);
     assert(claimNvidiaRegisters(&library, &board, &state, FALSE) == NVIDIA_PCI_INVALID);
     struct NvidiaRegisters registers = nvidiaRegisterAccess(&state);
+    writeNvidiaRegister(&state, 0x088050, 0x50);
+    writeNvidiaRegister(&state, UINT32_MAX - 3, 0);
     assert(registers.read32(registers.context, 0) == 0x126000a1);
     assert(registers.read32(registers.context, 1) == UINT32_MAX);
     assert(registers.read32(registers.context, fixture.size) == UINT32_MAX);

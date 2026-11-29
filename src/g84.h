@@ -17,4 +17,5 @@ struct G84Firmware {
     struct G84Output outputs[4];
 };
 
-bool readG84Firmware(const struct NvidiaRegisters* registers, struct G84Firmware* firmware);
+bool readG84Firmware(const struct NvidiaRegisters* registers, struct G84Firmware* firmware,
+    void (*write32)(void*, uint32_t, uint32_t));

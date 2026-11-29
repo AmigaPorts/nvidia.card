@@ -107,7 +107,7 @@ static LONG probe(struct ExecBase* SysBase)
                 (ULONG)(uintptr_t)state->registers, state->register_size, registers.read32(registers.context, 0));
             if (device == 0x0402) {
                 struct G84Firmware firmware;
-                if (readG84Firmware(&registers, &firmware)) {
+                if (readG84Firmware(&registers, &firmware, enable_decode ? writeNvidiaRegister : NULL)) {
                     Printf((CONST_STRPTR)"  G84 VRAM %lu MiB, %lu onboard TMDS outputs.\n",
                         (ULONG)(firmware.vram >> 20), (ULONG)firmware.count);
                     for (unsigned i = 0; i < firmware.count; ++i) {

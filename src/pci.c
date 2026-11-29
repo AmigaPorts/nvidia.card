@@ -98,3 +98,15 @@ struct NvidiaRegisters nvidiaRegisterAccess(struct NvidiaPci* state)
 {
     return (struct NvidiaRegisters) {state, state ? state->register_size : 0, readRegister};
 }
+
+void writeNvidiaRegister(void* context, uint32_t offset, uint32_t value)
+{
+    struct NvidiaPci* state = context;
+    if (!state || !state->library || !state->registers || (offset & 3) ||
+        offset > state->register_size || state->register_size - offset < 4) {
+        return;
+    }
+
+    struct Library* PCIEBase = state->library;
+    pci_outl(value, (UBYTE*)state->registers + offset);
+}

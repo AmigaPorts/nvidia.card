@@ -6,6 +6,20 @@
 static uint8_t rom[65536];
 static uint32_t boot = 0x084000a2;
 static uint32_t shadow = 9;
+static uint32_t amount = 0x10000000;
+static uint32_t selector = 0x51;
+static unsigned writes;
+static bool deny_selector;
+
+static void writeRegister(void* context, uint32_t reg, uint32_t value)
+{
+    (void)context;
+    assert(reg == 0x088050 && (value & ~1u) == 0x50);
+    if (!deny_selector) {
+        selector = value;
+    }
+    ++writes;
+}
 
 static uint32_t load(void* context, uint32_t offset)
 {
@@ -15,13 +29,20 @@ static uint32_t load(void* context, uint32_t offset)
         return boot;
     }
     if (offset == 0x10020c) {
-        return 0x10000000;
+        return amount;
     }
     if (offset == 0x1700) {
         return 0x0ff0;
     }
     if (offset == 0x619f04) {
         return shadow;
+    }
+    if (offset == 0x088050) {
+        return selector;
+    }
+    if (offset >= 0x300000 && offset <= 0x30fffc) {
+        assert(!(selector & 1));
+        offset = 0x7f0000 + (offset - 0x300000);
     }
     assert(offset >= 0x7f0000 && offset <= 0x7ffffc);
     unsigned i = offset - 0x7f0000;
@@ -41,24 +62,40 @@ int main(void)
     rom[0x37] = 1;
     memcpy(rom + 0x100, dcb, sizeof(dcb));
     memcpy(rom + 0x200, i2c, sizeof(i2c));
-    assert(readG84Firmware(&registers, &firmware));
+    assert(readG84Firmware(&registers, &firmware, NULL));
     assert(firmware.count == 1 && firmware.vram == 0x10000000);
     assert(firmware.outputs[0].sor == 1 && firmware.outputs[0].link == 2);
     assert(firmware.outputs[0].ddc == 4 && firmware.outputs[0].heads == 3);
     shadow = 0x0fff09;
-    assert(readG84Firmware(&registers, &firmware));
+    assert(readG84Firmware(&registers, &firmware, NULL));
     shadow = 0x200009;
-    assert(!readG84Firmware(&registers, &firmware));
+    assert(!readG84Firmware(&registers, &firmware, NULL));
     shadow = 0;
-    assert(!readG84Firmware(&registers, &firmware));
+    assert(!readG84Firmware(&registers, &firmware, NULL));
+    amount = 0;
+    rom[2] = 128;
+    assert(readG84Firmware(&registers, &firmware, writeRegister));
+    assert(firmware.vram == 0 && firmware.count == 1 && selector == 0x51 && writes == 2);
+    rom[2] = 1;
+    assert(!readG84Firmware(&registers, &firmware, writeRegister));
+    assert(selector == 0x51 && writes == 4);
+    deny_selector = true;
+    assert(!readG84Firmware(&registers, &firmware, writeRegister));
+    assert(selector == 0x51 && writes == 6);
+    deny_selector = false;
+    selector = 0x50;
+    rom[2] = 128;
+    assert(readG84Firmware(&registers, &firmware, writeRegister));
+    assert(writes == 6);
+    amount = 0x10000000;
     shadow = 9;
     rom[0x103] = 3;
-    assert(!readG84Firmware(&registers, &firmware));
+    assert(!readG84Firmware(&registers, &firmware, NULL));
     rom[0x103] = 12;
     rom[0x10c] = 0x10;
-    assert(readG84Firmware(&registers, &firmware) && firmware.count == 0);
+    assert(readG84Firmware(&registers, &firmware, NULL) && firmware.count == 0);
     rom[0x36] = rom[0x37] = 255;
-    assert(!readG84Firmware(&registers, &firmware));
+    assert(!readG84Firmware(&registers, &firmware, NULL));
     boot = 0x12600000;
-    assert(!readG84Firmware(&registers, &firmware));
+    assert(!readG84Firmware(&registers, &firmware, NULL));
 }
