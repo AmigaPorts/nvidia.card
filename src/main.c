@@ -1,0 +1,354 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+// G84 Picasso96 driver. Library organization follows VideoCore.card
+// by Michal Schulz (MPL-2.0); all hardware access is through public pcie.library.
+#include "scanout.h"
+
+#include <exec/memory.h>
+#include <exec/resident.h>
+#include <boardinfo.h>
+
+#define __NOLIBBASE__
+#include <proto/exec.h>
+#include <proto/pcie.h>
+
+LONG __attribute__((used, section(".text.entry"))) doNotExecute(void)
+{
+    return -1;
+}
+
+extern const char rom_end;
+static const char device_name[] = LIBRARY_NAME;
+static const char device_id[] = VERSION_STRING;
+static const char board_name[] = "NVIDIA GeForce 8600 GT";
+static const ULONG init_table[];
+
+struct NvidiaBase {
+    struct CardBase card;
+    struct List boards;
+};
+
+const struct Resident cardResident __attribute__((used, aligned(2))) = {RTC_MATCHWORD, (struct Resident*)&cardResident,
+    (APTR)&rom_end, RTF_AUTOINIT, LIBRARY_VERSION, NT_LIBRARY, 0, (APTR)device_name, (APTR)device_id, (APTR)init_table};
+
+static struct G84Card* findInstance(struct NvidiaBase* base, struct BoardInfo* board)
+{
+    for (struct Node* node = base->boards.lh_Head; node->ln_Succ; node = node->ln_Succ) {
+        struct G84Card* card = (APTR)node;
+
+        if (card->board == board) {
+            return card;
+        }
+    }
+    return NULL;
+}
+
+static BOOL findCard(struct BoardInfo* board asm("a0"), struct NvidiaBase* base asm("a6"))
+{
+    struct ExecBase* SysBase = base->card.ExecBase;
+
+    if (!board || findInstance(base, board)) {
+        return FALSE;
+    }
+    struct Library* PCIEBase = OpenLibrary("pcie.library", 2);
+
+    if (!PCIEBase) {
+        return FALSE;
+    }
+    struct G84Card* instance = AllocMem(sizeof(*instance), MEMF_PUBLIC | MEMF_CLEAR);
+
+    if (!instance) {
+        CloseLibrary(PCIEBase);
+        return FALSE;
+    }
+    struct pci_dev* device = NULL;
+
+    while ((device = pci_find_device(0x10de, 0x0402, device))) {
+        instance->exec = SysBase;
+        if (claimNvidiaRegisters(PCIEBase, device, &instance->pci, TRUE) == NVIDIA_PCI_OK && acquireG84(instance)) {
+            instance->board = board;
+            board->MemoryBase = instance->memory;
+            board->MemorySize = instance->lut;
+            board->RegisterBase = instance->pci.registers;
+            board->MemoryIOBase = instance->pci.registers;
+            board->MemorySpaceBase = board->MemoryBase;
+            board->MemorySpaceSize = board->MemorySize;
+            AddTail(&base->boards, &instance->node);
+            return TRUE;
+        }
+        if (!releaseG84(instance)) {
+            // Keep the owner node and library alive if release cannot complete.
+            AddTail(&base->boards, &instance->node);
+            return FALSE;
+        }
+    }
+    FreeMem(instance, sizeof(*instance));
+    CloseLibrary(PCIEBase);
+    return FALSE;
+}
+
+static unsigned formatDepth(RGBFTYPE format)
+{
+    switch (format) {
+        case RGBFB_R5G6B5PC:
+            return 16;
+        case RGBFB_B8G8R8A8:
+            return 32;
+        default:
+            return 0;
+    }
+}
+
+static UWORD calculatePitch(struct BoardInfo* board asm("a0"), UWORD width asm("d0"), UWORD height asm("d1"),
+    struct ModeInfo* mode asm("a1"), RGBFTYPE format asm("d7"))
+{
+    (void)board;
+    (void)height;
+    (void)mode;
+    unsigned depth = formatDepth(format);
+    ULONG pitch = ((ULONG)width * ((depth + 7) / 8) + 255) & ~255UL;
+
+    return depth && pitch <= 0xff00 ? pitch : 0;
+}
+
+static APTR calculateMemory(struct BoardInfo* board asm("a0"), APTR memory asm("a1"),
+    struct RenderInfo* render asm("d0"), RGBFTYPE format asm("d7"))
+{
+    (void)board;
+    (void)render;
+    return formatDepth(format) ? memory : NULL;
+}
+
+static ULONG compatibleFormats(struct BoardInfo* board asm("a0"), RGBFTYPE format asm("d7"))
+{
+    return formatDepth(format) ? board->RGBFormats : 0;
+}
+
+static void setDAC(struct BoardInfo* board asm("a0"), UWORD region asm("d0"), RGBFTYPE format asm("d7"))
+{
+    (void)region;
+    if (formatDepth(format)) {
+        board->RGBFormat = format;
+    }
+}
+
+static void setGeometry(struct BoardInfo* board asm("a0"), struct ModeInfo* mode asm("a1"), BOOL border asm("d0"))
+{
+    struct G84Card* card = (APTR)board->CardData[0];
+    if (programG84(card, mode)) {
+        board->ModeInfo = mode;
+        board->Depth = mode->Depth;
+        board->Border = border;
+    }
+}
+
+static void setPanning(struct BoardInfo* board asm("a0"), UBYTE* memory asm("a1"), UWORD width asm("d0"),
+    UWORD height asm("d3"), WORD x asm("d1"), WORD y asm("d2"), RGBFTYPE format asm("d7"))
+{
+    // Height in D3 is available only in recent rtg.library versions.
+    (void)height;
+    struct ModeInfo* mode = board->ModeInfo;
+    unsigned bytes = formatDepth(format) / 8;
+    ULONG pitch = calculatePitch(board, width, 0, NULL, format);
+    ULONG offset = (ULONG)memory - (ULONG)board->MemoryBase;
+
+    if (!mode || !bytes || !pitch || offset >= board->MemorySize || x < 0 || y < 0 ||
+        (ULONG)x + mode->Width > width || (offset & (bytes - 1))) {
+        return;
+    }
+    ULONG origin_x = (offset & 255) / bytes + x;
+    ULONG rows = (ULONG)y + mode->Height;
+    uint64_t end = offset + (uint64_t)(rows - 1) * pitch + (ULONG)(x + mode->Width) * bytes;
+    if (end > board->MemorySize || rows > 65535 || origin_x + mode->Width > pitch / bytes) {
+        return;
+    }
+    if (panG84((APTR)board->CardData[0], offset & ~255UL, pitch, pitch / bytes, rows, origin_x, y)) {
+        board->XOffset = x;
+        board->YOffset = y;
+    }
+}
+
+static BOOL setDisplay(struct BoardInfo* board asm("a0"), BOOL enabled asm("d0"))
+{
+    return displayG84((APTR)board->CardData[0], enabled);
+}
+
+static BOOL setSwitch(struct BoardInfo* board asm("a0"), BOOL enabled asm("d0"))
+{
+    // The external DVI connector is independent of the onboard VGA signal.
+    (void)board;
+    (void)enabled;
+    return TRUE;
+}
+
+static LONG resolveClock(struct BoardInfo* board asm("a0"), struct ModeInfo* mode asm("a1"), ULONG requested asm("d0"),
+    RGBFTYPE format asm("d7"))
+{
+    (void)board;
+    if (!mode || !requested || !formatDepth(format)) {
+        return -1;
+    }
+    unsigned best = 0;
+    ULONG distance = ~0UL;
+    for (unsigned i = 0; i < g84ClockCount; ++i) {
+        ULONG hz = g84Clocks[i].hz;
+        ULONG difference = hz > requested ? hz - requested : requested - hz;
+        if (difference < distance) {
+            best = i;
+            distance = difference;
+        }
+    }
+    mode->PixelClock = g84Clocks[best].hz;
+    return best;
+}
+
+static ULONG getClock(struct BoardInfo* board asm("a0"), struct ModeInfo* mode asm("a1"), ULONG index asm("d0"),
+    RGBFTYPE format asm("d7"))
+{
+    (void)board;
+    (void)mode;
+    return formatDepth(format) && index < g84ClockCount ? g84Clocks[index].hz : 0;
+}
+
+static void setClock(struct BoardInfo* board asm("a0"))
+{
+    // The display supervisor programs the clock during the atomic mode update.
+    (void)board;
+}
+
+static void setMemoryMode(struct BoardInfo* board asm("a0"), RGBFTYPE format asm("d7"))
+{
+    // Both direct-colour formats share the same byte-addressable BAR1.
+    (void)board;
+    (void)format;
+}
+
+static void setColors(struct BoardInfo* board asm("a0"), UWORD first asm("d0"), UWORD count asm("d1"))
+{
+    // Neither advertised pixel format indexes the P96 colour map.
+    (void)board;
+    (void)first;
+    (void)count;
+}
+
+static void waitSync(struct BoardInfo* board asm("a0"), BOOL end asm("d0"))
+{
+    waitG84((APTR)board->CardData[0], end);
+}
+
+static BOOL syncState(struct BoardInfo* board asm("a0"), BOOL expected asm("d0"))
+{
+    (void)expected;
+    return blankG84((APTR)board->CardData[0]);
+}
+
+static BOOL initCard(
+    struct BoardInfo* board asm("a0"), const char** tool_types asm("a1"), struct NvidiaBase* base asm("a6"))
+{
+    (void)tool_types;
+    struct G84Card* card = findInstance(base, board);
+
+    if (!card || card->initialized || board->CardData[0]) {
+        return FALSE;
+    }
+    board->CardBase = &base->card;
+    board->ExecBase = base->card.ExecBase;
+    board->BoardName = (APTR)board_name;
+    board->BoardType = BT_NoBoard;
+    board->GraphicsControllerType = GCT_Unknown;
+    board->PaletteChipType = PCT_Unknown;
+    board->BitsPerCannon = 8;
+    board->Flags &=
+        ~(0xffffUL | BIF_HIRESSPRITE | BIF_INDISPLAYCHAIN | BIF_SYSTEM2SCREENBLITS | BIF_PALETTESWITCH | BIF_DACSWITCH);
+    board->Flags |= BIF_GRANTDIRECTACCESS;
+    board->RGBFormats = RGBFF_R5G6B5PC | RGBFF_B8G8R8A8;
+    board->SoftSpriteFlags = board->RGBFormats;
+    for (unsigned i = 0; i < MAXMODES; ++i) {
+        BOOL supported = i == HICOLOR || i == TRUEALPHA;
+
+        board->MaxHorValue[i] = board->MaxVerValue[i] = supported ? 4095 : 0;
+        board->MaxHorResolution[i] = board->MaxVerResolution[i] = supported ? 2048 : 0;
+        board->PixelClockCount[i] = supported ? g84ClockCount : 0;
+    }
+    board->CardData[0] = (ULONG)card;
+    board->SetSwitch = setSwitch;
+    board->SetMemoryMode = setMemoryMode;
+    board->SetColorArray = setColors;
+    board->SetDAC = setDAC;
+    board->SetGC = setGeometry;
+    board->SetPanning = setPanning;
+    board->CalculateBytesPerRow = calculatePitch;
+    board->CalculateMemory = calculateMemory;
+    board->GetCompatibleFormats = compatibleFormats;
+    board->SetDisplay = setDisplay;
+    board->ResolvePixelClock = resolveClock;
+    board->GetPixelClock = getClock;
+    board->SetClock = setClock;
+    board->WaitVerticalSync = waitSync;
+    board->GetVSyncState = syncState;
+    card->visible = TRUE;
+    card->initialized = TRUE;
+    return TRUE;
+}
+
+static APTR openLib(ULONG version asm("d0"), struct NvidiaBase* base asm("a6"))
+{
+    (void)version;
+    ++base->card.LibBase.lib_OpenCnt;
+    base->card.LibBase.lib_Flags &= ~LIBF_DELEXP;
+    return base;
+}
+
+static BPTR expungeLib(struct NvidiaBase* base asm("a6"))
+{
+    struct ExecBase* SysBase = base->card.ExecBase;
+
+    base->card.LibBase.lib_Flags |= LIBF_DELEXP;
+    if (base->card.LibBase.lib_OpenCnt) {
+        return 0;
+    }
+    while (base->boards.lh_Head->ln_Succ) {
+        struct G84Card* card = (APTR)base->boards.lh_Head;
+        // P96 retains initialized callbacks and video-memory allocations.
+        struct Library* pci = card->pci.library;
+        if (card->initialized || !releaseG84(card)) {
+            return 0;
+        }
+        CloseLibrary(pci);
+        Remove(&card->node);
+        FreeMem(card, sizeof(*card));
+    }
+    BPTR seglist = (ULONG)base->card.SegList;
+
+    Remove(&base->card.LibBase.lib_Node);
+    ULONG negative = base->card.LibBase.lib_NegSize;
+
+    FreeMem((UBYTE*)base - negative, negative + base->card.LibBase.lib_PosSize);
+    return seglist;
+}
+
+static BPTR closeLib(struct NvidiaBase* base asm("a6"))
+{
+    if (base->card.LibBase.lib_OpenCnt) {
+        --base->card.LibBase.lib_OpenCnt;
+    }
+    return base->card.LibBase.lib_Flags & LIBF_DELEXP ? expungeLib(base) : 0;
+}
+
+static ULONG reserved(void)
+{
+    return 0;
+}
+
+static APTR initLib(struct NvidiaBase* base asm("d0"), BPTR seglist asm("a0"), struct ExecBase* SysBase asm("a6"))
+{
+    base->card.LibBase.lib_Revision = LIBRARY_REVISION;
+    base->card.ExecBase = SysBase;
+    base->card.SegList = (APTR)seglist;
+    base->card.Name = (APTR)board_name;
+    base->boards.lh_Head = (APTR)&base->boards.lh_Tail;
+    base->boards.lh_TailPred = (APTR)&base->boards.lh_Head;
+    return base;
+}
+
+static const APTR functions[] = {openLib, closeLib, expungeLib, reserved, findCard, initCard, (APTR)-1};
+static const ULONG init_table[] = {sizeof(struct NvidiaBase), (ULONG)functions, 0, (ULONG)initLib};
