@@ -14,6 +14,7 @@
 
 #include "pci.h"
 #include "g84.h"
+#include "post.h"
 
 static LONG probe(struct ExecBase* SysBase);
 
@@ -91,6 +92,12 @@ static BOOL saveProm(struct ExecBase* SysBase, struct DosLibrary* DOSBase, const
             if (describeG84Init(image, size, strap, &init)) {
                 Printf((CONST_STRPTR) "Init table %04lx: %lu main scripts, RAM group %lu of %lu (zero-based).\n",
                     (ULONG)init.script_table, (ULONG)init.scripts, (ULONG)init.group, (ULONG)init.groups);
+                unsigned failure;
+                if (runG84Post(image, size, strap, NULL, &failure)) {
+                    PutStr("Boot scripts decoded through the final script.\n");
+                } else {
+                    Printf((CONST_STRPTR) "Cannot decode boot scripts at ROM offset %04lx.\n", (ULONG)failure);
+                }
             }
         }
 

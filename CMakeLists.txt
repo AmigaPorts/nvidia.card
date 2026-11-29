@@ -62,7 +62,7 @@ add_aminet_readme_generator(nvidia.card "nvidia.card.readme")
 install(PROGRAMS ${CMAKE_CURRENT_BINARY_DIR}/nvidia.card DESTINATION Libs/Picasso96)
 install(FILES README.md SOURCES.md LICENSE COPYING.MIT COPYING.NVIDIA DESTINATION Nvidia)
 
-add_executable(NvidiaInfo src/probe.c src/devinit.c)
+add_executable(NvidiaInfo src/probe.c src/devinit.c src/post.c)
 target_include_directories(NvidiaInfo PRIVATE include/private)
 target_compile_definitions(NvidiaInfo PRIVATE VERSION_STRING="${VERSTRING}")
 target_compile_options(NvidiaInfo PRIVATE -Os -m68040 -fomit-frame-pointer

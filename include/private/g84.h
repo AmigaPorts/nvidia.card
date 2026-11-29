@@ -27,6 +27,9 @@ unsigned copyG84Prom(const struct NvidiaRegisters* registers, void (*write32)(vo
 struct G84Init {
     unsigned script_table;
     unsigned scripts;
+    unsigned conditions;
+    unsigned macros;
+    unsigned last_script;
     unsigned groups;
     unsigned group;
 };

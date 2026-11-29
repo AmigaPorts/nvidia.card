@@ -69,6 +69,15 @@ bool describeG84Init(const uint8_t* image, unsigned size, unsigned strap, struct
                     return false;
                 }
                 init.script_table = readWord(data);
+                if (bytes >= 6) {
+                    init.macros = readWord(data + 4);
+                }
+                if (bytes >= 8) {
+                    init.conditions = readWord(data + 6);
+                }
+                if (bytes >= 16) {
+                    init.last_script = readWord(data + 14);
+                }
                 if (!init.script_table) {
                     return false;
                 }
