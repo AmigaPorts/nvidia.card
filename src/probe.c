@@ -83,6 +83,17 @@ static BOOL saveProm(struct ExecBase* SysBase, struct DosLibrary* DOSBase, const
     unsigned size = copyG84Prom(registers, enable_decode ? writeNvidiaRegister : NULL, image, G84_PROM_SIZE);
     BOOL saved = FALSE;
     if (size) {
+        uint32_t boot = registers->read32(registers->context, 0x101000);
+        struct G84Init init;
+        if (boot != UINT32_MAX) {
+            unsigned strap = (boot >> 2) & 15;
+            Printf((CONST_STRPTR) "G84 memory strap %lu (PEXTDEV_BOOT_0 %08lx).\n", (ULONG)strap, (ULONG)boot);
+            if (describeG84Init(image, size, strap, &init)) {
+                Printf((CONST_STRPTR) "Init table %04lx: %lu main scripts, RAM group %lu of %lu (zero-based).\n",
+                    (ULONG)init.script_table, (ULONG)init.scripts, (ULONG)init.group, (ULONG)init.groups);
+            }
+        }
+
         BPTR output = Open(path, MODE_NEWFILE);
         if (output) {
             saved = Write(output, image, size) == (LONG)size;

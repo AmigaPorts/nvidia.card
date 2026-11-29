@@ -8,7 +8,7 @@ import tempfile
 
 root = Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory(prefix="nvidia-gm206-") as directory:
-    for source in ("gm206", "display_mode", "g84"):
+    for source in ("gm206", "display_mode", "g84", "devinit"):
         output = Path(directory) / source
         subprocess.run([
             os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",

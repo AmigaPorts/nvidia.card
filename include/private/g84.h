@@ -23,3 +23,12 @@ bool readG84Firmware(
     const struct NvidiaRegisters* registers, struct G84Firmware* firmware, void (*write32)(void*, uint32_t, uint32_t));
 unsigned copyG84Prom(const struct NvidiaRegisters* registers, void (*write32)(void*, uint32_t, uint32_t),
     uint8_t* image, unsigned capacity);
+
+struct G84Init {
+    unsigned script_table;
+    unsigned scripts;
+    unsigned groups;
+    unsigned group;
+};
+
+bool describeG84Init(const uint8_t* image, unsigned size, unsigned strap, struct G84Init* result);
