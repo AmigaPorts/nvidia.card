@@ -13,7 +13,7 @@ with tempfile.TemporaryDirectory(prefix="nvidia-gm206-") as directory:
         subprocess.run([
             os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
             "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
-            "-I", str(root / "src"), str(root / f"src/{source}.c"),
+            "-I", str(root / "include/private"), str(root / f"src/{source}.c"),
             str(root / f"tests/{source}_test.c"), "-o", str(output),
         ], check=True)
         subprocess.run([str(output)], check=True)

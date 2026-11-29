@@ -43,22 +43,30 @@ static void putMethod(uint8_t** buffer, uint32_t method, unsigned count)
 
 static bool validAxis(uint32_t active, uint32_t sync_start, uint32_t sync_end, uint32_t total)
 {
-    return active && active <= sync_start && sync_start < sync_end &&
-        sync_end <= total && total <= UINT16_MAX;
+    return active && active <= sync_start && sync_start < sync_end && sync_end <= total && total <= UINT16_MAX;
 }
 
 bool encodeGm206Mode(unsigned head, const struct NvidiaMode* mode, void* buffer, size_t size)
 {
-    if (!mode || !buffer || size < GM206_MODE_COMMAND_BYTES || head >= NVIDIA_MAX_HEADS ||
-        !mode->pixel_clock_hz || mode->pixel_clock_hz == UINT32_MAX ||
+    if (!mode || !buffer || size < GM206_MODE_COMMAND_BYTES || head >= NVIDIA_MAX_HEADS || !mode->pixel_clock_hz ||
+        mode->pixel_clock_hz == UINT32_MAX ||
         !validAxis(mode->width, mode->hsync_start, mode->hsync_end, mode->htotal) ||
-        !validAxis(mode->height, mode->vsync_start, mode->vsync_end, mode->vtotal)) { return false; }
+        !validAxis(mode->height, mode->vsync_start, mode->vsync_end, mode->vtotal)) {
+        return false;
+    }
     uint32_t depth;
     switch (mode->output_depth) {
-        case 18: depth = 2; break;
-        case 24: depth = 5; break;
-        case 30: depth = 6; break;
-        default: return false;
+        case 18:
+            depth = 2;
+            break;
+        case 24:
+            depth = 5;
+            break;
+        case 30:
+            depth = 6;
+            break;
+        default:
+            return false;
     }
     uint32_t offset = head * 0x300;
     // NVIDIA's raster origin is one pixel/line into the sync pulse, not the
@@ -69,8 +77,7 @@ bool encodeGm206Mode(unsigned head, const struct NvidiaMode* mode, void* buffer,
     putMethod(&p, 0x0410 + offset, 6);
     putWord(&p, 0);
     putWord(&p, (mode->vtotal << 16) | mode->htotal);
-    putWord(&p, ((mode->vsync_end - mode->vsync_start - 1) << 16) |
-        (mode->hsync_end - mode->hsync_start - 1));
+    putWord(&p, ((mode->vsync_end - mode->vsync_start - 1) << 16) | (mode->hsync_end - mode->hsync_start - 1));
     putWord(&p, (vblank_end << 16) | hblank_end);
     putWord(&p, ((vblank_end + mode->height) << 16) | (hblank_end + mode->width));
     putWord(&p, 0); // No second field in a progressive mode.
@@ -93,8 +100,7 @@ bool encodeGm206Mode(unsigned head, const struct NvidiaMode* mode, void* buffer,
     putWord(&p, dimensions);
 
     putMethod(&p, 0x0404 + offset, 2);
-    putWord(&p, 1 | (depth << 6) | ((uint32_t)mode->negative_vsync << 4) |
-        ((uint32_t)mode->negative_hsync << 3));
+    putWord(&p, 1 | (depth << 6) | ((uint32_t)mode->negative_vsync << 4) | ((uint32_t)mode->negative_hsync << 3));
     putWord(&p, 0x31ec6000 | (head << 25));
     return true;
 }

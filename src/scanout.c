@@ -143,8 +143,7 @@ BOOL acquireG84(struct G84Card* card)
     struct NvidiaRegisters registers = nvidiaRegisterAccess(&card->pci);
     struct G84Firmware firmware;
 
-    if (!readG84Firmware(&registers, &firmware, writeNvidiaRegister) ||
-        !firmware.count || firmware.vram <= 0x100000) {
+    if (!readG84Firmware(&registers, &firmware, writeNvidiaRegister) || !firmware.count || firmware.vram <= 0x100000) {
         return FALSE;
     }
     ULONG address = 0, aperture = 0, flags = 0;
@@ -231,8 +230,8 @@ static void setPixelClock(struct G84Card* card)
 
     write32(card, 0x614100 + h, 0x10000610);
     write32(card, 0x614104 + h, (read32(card, 0x614104 + h) & 0xff00ff00) | (ULONG)clock->ma << 16 | clock->na);
-    write32(card, 0x614108 + h, (read32(card, 0x614108 + h) & 0x8000ff00) |
-        (ULONG)clock->p << 28 | (ULONG)clock->mb << 16 | clock->nb);
+    write32(card, 0x614108 + h,
+        (read32(card, 0x614108 + h) & 0x8000ff00) | (ULONG)clock->p << 28 | (ULONG)clock->mb << 16 | clock->nb);
     write32(card, 0x614200 + h, 0);
     write32(card, 0x614300 + 0x800 * card->output.sor, 0x70000);
 }
@@ -353,9 +352,8 @@ static ULONG pair(ULONG x, ULONG y)
 
 BOOL programG84(struct G84Card* card, struct ModeInfo* mode)
 {
-    if (!mode || (mode->Flags & ~(GMF_HPOLARITY | GMF_VPOLARITY)) ||
-        (mode->Depth != 16 && mode->Depth != 32) || !mode->Width || !mode->Height ||
-        !mode->HorSyncSize || !mode->VerSyncSize) {
+    if (!mode || (mode->Flags & ~(GMF_HPOLARITY | GMF_VPOLARITY)) || (mode->Depth != 16 && mode->Depth != 32) ||
+        !mode->Width || !mode->Height || !mode->HorSyncSize || !mode->VerSyncSize) {
         return FALSE;
     }
     ULONG x = mode->Width, y = mode->Height;
@@ -377,22 +375,20 @@ BOOL programG84(struct G84Card* card, struct ModeInfo* mode)
     }
     card->clock = clock;
     ULONG link = card->output.link == 2 ? 0x200 : 0x100;
-    ULONG route = (1UL << card->head) | link |
-        ((mode->Flags & GMF_HPOLARITY) ? 0x1000 : 0) | ((mode->Flags & GMF_VPOLARITY) ? 0x2000 : 0);
+    ULONG route = (1UL << card->head) | link | ((mode->Flags & GMF_HPOLARITY) ? 0x1000 : 0) |
+        ((mode->Flags & GMF_VPOLARITY) ? 0x2000 : 0);
 
-    return headMethod(card, 0x804, 0x800000 | (clock->hz + 500) / 1000) &&
-        headMethod(card, 0x808, 0) && headMethod(card, 0x814, pair(ht, vt)) &&
+    return headMethod(card, 0x804, 0x800000 | (clock->hz + 500) / 1000) && headMethod(card, 0x808, 0) &&
+        headMethod(card, 0x814, pair(ht, vt)) &&
         headMethod(card, 0x818, pair(mode->HorSyncSize - 1, mode->VerSyncSize - 1)) &&
         headMethod(card, 0x81c, pair(ht - sx - 1, vt - sy - 1)) &&
-        headMethod(card, 0x820, pair(ht - sx + x - 1, vt - sy + y - 1)) &&
-        headMethod(card, 0x868, pair(x, y)) && headMethod(card, 0x86c, pitch | 0x100000) &&
-        headMethod(card, 0x870, mode->Depth == 16 ? 0xe800 : 0xcf00) &&
+        headMethod(card, 0x820, pair(ht - sx + x - 1, vt - sy + y - 1)) && headMethod(card, 0x868, pair(x, y)) &&
+        headMethod(card, 0x86c, pitch | 0x100000) && headMethod(card, 0x870, mode->Depth == 16 ? 0xe800 : 0xcf00) &&
         headMethod(card, 0x8a0, 0) && headMethod(card, 0x8a4, 0) && headMethod(card, 0x8a8, 0x40000) &&
         headMethod(card, 0x8c0, 0) && headMethod(card, 0x8c8, pair(x, y)) && headMethod(card, 0x8d4, 0) &&
         headMethod(card, 0x8d8, pair(x, y)) && headMethod(card, 0x8dc, pair(x, y)) &&
-        headMethod(card, 0x880, 0x05000000) && headMethod(card, 0x860, 0) &&
-        headMethod(card, 0x864, 0) && headMethod(card, 0x840, 0xc0000000) &&
-        headMethod(card, 0x844, card->lut >> 8) && headMethod(card, 0x85c, 1) &&
+        headMethod(card, 0x880, 0x05000000) && headMethod(card, 0x860, 0) && headMethod(card, 0x864, 0) &&
+        headMethod(card, 0x840, 0xc0000000) && headMethod(card, 0x844, card->lut >> 8) && headMethod(card, 0x85c, 1) &&
         method(card, 0x600 + 0x40 * card->output.sor, route) && displayG84(card, card->visible);
 }
 

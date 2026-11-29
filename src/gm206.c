@@ -39,8 +39,7 @@ static uint32_t readRegister(const struct NvidiaRegisters* registers, uint32_t o
     return registers->read32(registers->context, offset);
 }
 
-enum NvidiaDisplayResult readGm206Display(const struct NvidiaRegisters* registers,
-    struct NvidiaDisplay* display)
+enum NvidiaDisplayResult readGm206Display(const struct NvidiaRegisters* registers, struct NvidiaDisplay* display)
 {
     if (!registers || !registers->read32 || !display || registers->size < HEAD_STATE_LAST + 4) {
         return NVIDIA_DISPLAY_BAD_MAPPING;
@@ -52,12 +51,13 @@ enum NvidiaDisplayResult readGm206Display(const struct NvidiaRegisters* register
     }
     result.head_count = readRegister(registers, 0x022448);
     result.head_mask = readRegister(registers, 0x612004) & 15;
-    if (!result.head_count || result.head_count > NVIDIA_MAX_HEADS ||
-        (result.head_mask >> result.head_count)) {
+    if (!result.head_count || result.head_count > NVIDIA_MAX_HEADS || (result.head_mask >> result.head_count)) {
         return NVIDIA_DISPLAY_BAD_HEADS;
     }
     for (unsigned i = 0; i < result.head_count; ++i) {
-        if (!(result.head_mask & (1U << i))) { continue; }
+        if (!(result.head_mask & (1U << i))) {
+            continue;
+        }
         uint32_t base = HEAD_STATE_BASE + i * HEAD_STATE_STRIDE;
         struct NvidiaHead* head = &result.heads[i];
         head->output = readRegister(registers, base + 0x04);
@@ -87,9 +87,8 @@ enum NvidiaDisplayResult readGm206Display(const struct NvidiaRegisters* register
 
 bool validNvidiaTiming(const struct NvidiaHead* head)
 {
-    return head && head->pixel_clock_hz && head->pixel_clock_hz != UINT32_MAX &&
-        head->htotal && head->vtotal && head->hsync_end <= head->hblank_end &&
-        head->vsync_end <= head->vblank_end && head->hblank_end < head->hblank_start &&
-        head->vblank_end < head->vblank_start && head->hblank_start < head->htotal &&
-        head->vblank_start < head->vtotal;
+    return head && head->pixel_clock_hz && head->pixel_clock_hz != UINT32_MAX && head->htotal && head->vtotal &&
+        head->hsync_end <= head->hblank_end && head->vsync_end <= head->vblank_end &&
+        head->hblank_end < head->hblank_start && head->vblank_end < head->vblank_start &&
+        head->hblank_start < head->htotal && head->vblank_start < head->vtotal;
 }

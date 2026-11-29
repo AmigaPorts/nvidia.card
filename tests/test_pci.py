@@ -68,7 +68,7 @@ with tempfile.TemporaryDirectory(prefix="nvidia-pci-") as directory:
     subprocess.run([
         os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
         "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
-        "-I", str(build), "-I", str(root / "src"),
+        "-I", str(build), "-I", str(root / "include/private"),
         "-I", sdk,
         str(root / "src/pci.c"), str(root / "tests/pci_test.c"), "-o", str(output),
     ], check=True)

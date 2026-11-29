@@ -6,20 +6,16 @@
 #define __NOLIBBASE__
 #include <proto/pcie.h>
 
-enum NvidiaPciResult claimNvidiaRegisters(struct Library* PCIEBase, struct pci_dev* board,
-    struct NvidiaPci* state, BOOL enable_decode)
+enum NvidiaPciResult claimNvidiaRegisters(
+    struct Library* PCIEBase, struct pci_dev* board, struct NvidiaPci* state, BOOL enable_decode)
 {
     if (!PCIEBase || !board || !state || state->board || state->library || state->registers) {
         return NVIDIA_PCI_INVALID;
     }
     ULONG vendor = 0, devclass = 0, address = 0, size = 0, flags = 0;
-    struct TagItem attributes[] = {
-        {PRM_Vendor, (ULONG)(uintptr_t)&vendor},
-        {PRM_Class, (ULONG)(uintptr_t)&devclass},
-        {PRM_MemoryAddr0, (ULONG)(uintptr_t)&address},
-        {PRM_MemorySize0, (ULONG)(uintptr_t)&size},
-        {PRM_MemoryFlags0, (ULONG)(uintptr_t)&flags}, {TAG_DONE, 0}
-    };
+    struct TagItem attributes[] = {{PRM_Vendor, (ULONG)(uintptr_t)&vendor}, {PRM_Class, (ULONG)(uintptr_t)&devclass},
+        {PRM_MemoryAddr0, (ULONG)(uintptr_t)&address}, {PRM_MemorySize0, (ULONG)(uintptr_t)&size},
+        {PRM_MemoryFlags0, (ULONG)(uintptr_t)&flags}, {TAG_DONE, 0}};
     if (GetBoardAttrsA(board, attributes) != 5 || vendor != 0x10de || devclass != 3) {
         return NVIDIA_PCI_INVALID;
     }
@@ -30,9 +26,11 @@ enum NvidiaPciResult claimNvidiaRegisters(struct Library* PCIEBase, struct pci_d
     if (command == 0xffff || (!(command & 2) && !enable_decode)) {
         return NVIDIA_PCI_DISABLED;
     }
-    state->owner.ln_Name = (APTR)"nvidia.card";
+    state->owner.ln_Name = (APTR) "nvidia.card";
     struct TagItem ownership[] = {{PRM_BoardOwner, (ULONG)(uintptr_t)&state->owner}, {TAG_DONE, 0}};
-    if (!SetBoardAttrsA(board, ownership)) { return NVIDIA_PCI_BUSY; }
+    if (!SetBoardAttrsA(board, ownership)) {
+        return NVIDIA_PCI_BUSY;
+    }
     state->library = PCIEBase;
     state->board = board;
     APTR bus = pci_logic_to_physic_addr((APTR)(uintptr_t)address, board);
@@ -57,7 +55,9 @@ enum NvidiaPciResult claimNvidiaRegisters(struct Library* PCIEBase, struct pci_d
 
 BOOL releaseNvidiaRegisters(struct NvidiaPci* state)
 {
-    if (!state || !state->library || !state->board) { return FALSE; }
+    if (!state || !state->library || !state->board) {
+        return FALSE;
+    }
     struct Library* PCIEBase = state->library;
     ULONG owner = 0;
     struct TagItem ownership[] = {{PRM_BoardOwner, (ULONG)(uintptr_t)&owner}, {TAG_DONE, 0}};
@@ -80,30 +80,34 @@ BOOL releaseNvidiaRegisters(struct NvidiaPci* state)
         state->registers = NULL;
     }
     ownership[0].ti_Data = 0;
-    if (!SetBoardAttrsA(state->board, ownership)) { return FALSE; }
-    *state = (struct NvidiaPci) {0};
+    if (!SetBoardAttrsA(state->board, ownership)) {
+        return FALSE;
+    }
+    *state = (struct NvidiaPci){0};
     return TRUE;
 }
 
 static uint32_t readRegister(void* context, uint32_t offset)
 {
     struct NvidiaPci* state = context;
-    if (!state || !state->library || !state->registers || (offset & 3) ||
-        offset > state->register_size || state->register_size - offset < 4) { return UINT32_MAX; }
+    if (!state || !state->library || !state->registers || (offset & 3) || offset > state->register_size ||
+        state->register_size - offset < 4) {
+        return UINT32_MAX;
+    }
     struct Library* PCIEBase = state->library;
     return pci_inl((UBYTE*)state->registers + offset);
 }
 
 struct NvidiaRegisters nvidiaRegisterAccess(struct NvidiaPci* state)
 {
-    return (struct NvidiaRegisters) {state, state ? state->register_size : 0, readRegister};
+    return (struct NvidiaRegisters){state, state ? state->register_size : 0, readRegister};
 }
 
 void writeNvidiaRegister(void* context, uint32_t offset, uint32_t value)
 {
     struct NvidiaPci* state = context;
-    if (!state || !state->library || !state->registers || (offset & 3) ||
-        offset > state->register_size || state->register_size - offset < 4) {
+    if (!state || !state->library || !state->registers || (offset & 3) || offset > state->register_size ||
+        state->register_size - offset < 4) {
         return;
     }
 

@@ -1,7 +1,27 @@
 # nvidia.card
 
-Picasso96 driver for the GeForce 8600 GT (G84, PCI ID `10de:0402`). The driver discovers a digital DVI monitor through the card’s firmware and DDC, programs progressive single-link modes and exposes linear 16- and 32-bit surfaces. Picasso96 supplies software drawing. Physical display validation is in progress.
+Picasso96 driver for the GeForce 8600 GT (G84, `10de:0402`) on AmigaOS 3.x.
+The driver supports digital DVI and linear RGB565 and 32-bit modes on a board with
+initialized video memory. Picasso96 currently supplies software drawing. DVI output
+on the PowerEdge R230 is still under test.
 
-Build the `nvidia.card` and `NvidiaInfo` targets with the m68k-amigaos CMake toolchain. Install the card in `LIBS:Picasso96/`. The standalone `NvidiaInfo` AmigaShell command reports G84 firmware routing and can also inspect GM206 display registers.
+Install `nvidia.card` in `LIBS:Picasso96/`. The Picasso96 monitor tooltype is
+`BOARDTYPE=nvidia`. Requires Picasso96 and `pcie.library` 2.0 or later.
+The included `NvidiaInfo` command reports the GPU and firmware output routing.
 
-See [SOURCES.md](SOURCES.md) for source and license notices.
+## Building
+
+Use the m68k-amigaos toolchain with the AmigaOS SDK, Picasso96 developer headers,
+`sfdc`, CMake, Git and `xxd`.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX="$PWD/install" \
+    -DM68K_CPU=custom -DM68K_FPU=custom -DM68K_CRT=custom
+cmake --build build --parallel
+cmake --build build --target install
+```
+
+## License
+
+MPL-2.0 with MIT-licensed hardware routines. [Sources and notices](SOURCES.md).

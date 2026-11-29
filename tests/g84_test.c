@@ -46,15 +46,15 @@ static uint32_t load(void* context, uint32_t offset)
     }
     assert(offset >= 0x7f0000 && offset <= 0x7ffffc);
     unsigned i = offset - 0x7f0000;
-    return rom[i] | (unsigned)rom[i+1] << 8 | (unsigned)rom[i+2] << 16 | (unsigned)rom[i+3] << 24;
+    return rom[i] | (unsigned)rom[i + 1] << 8 | (unsigned)rom[i + 2] << 16 | (unsigned)rom[i + 3] << 24;
 }
 
 int main(void)
 {
     struct NvidiaRegisters registers = {NULL, 0x1000000, load};
     struct G84Firmware firmware = {0};
-    const uint8_t dcb[] = {0x40, 10, 2, 12, 0x00, 0x02, 0xcb, 0xbd, 0xdc, 0x4e,
-        0x12, 3, 0, 2, 0x20, 0, 0, 0, 0, 0, 0, 0, 0x0e};
+    const uint8_t dcb[] = {
+        0x40, 10, 2, 12, 0x00, 0x02, 0xcb, 0xbd, 0xdc, 0x4e, 0x12, 3, 0, 2, 0x20, 0, 0, 0, 0, 0, 0, 0, 0x0e};
     const uint8_t i2c[] = {0x40, 4, 2, 4, 0, 0, 0, 0, 4, 0, 0, 5};
 
     rom[0] = 0x55;

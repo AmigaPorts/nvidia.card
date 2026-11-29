@@ -26,13 +26,26 @@ ULONG mockGet(struct Library* base, struct pci_dev* device, struct TagItem* tags
     for (; tags->ti_Tag != TAG_DONE; ++tags) {
         ULONG value = 0;
         switch (tags->ti_Tag) {
-            case PRM_Vendor: value = fixture.vendor; break;
-            case PRM_Class: value = fixture.devclass; break;
-            case PRM_MemoryAddr0: value = fixture.address; break;
-            case PRM_MemorySize0: value = fixture.size; break;
-            case PRM_MemoryFlags0: value = fixture.flags; break;
-            case PRM_BoardOwner: value = (ULONG)(uintptr_t)fixture.owner; break;
-            default: assert(!"unexpected attribute");
+            case PRM_Vendor:
+                value = fixture.vendor;
+                break;
+            case PRM_Class:
+                value = fixture.devclass;
+                break;
+            case PRM_MemoryAddr0:
+                value = fixture.address;
+                break;
+            case PRM_MemorySize0:
+                value = fixture.size;
+                break;
+            case PRM_MemoryFlags0:
+                value = fixture.flags;
+                break;
+            case PRM_BoardOwner:
+                value = (ULONG)(uintptr_t)fixture.owner;
+                break;
+            default:
+                assert(!"unexpected attribute");
         }
         *(ULONG*)(uintptr_t)tags->ti_Data = value;
         ++count;
@@ -47,8 +60,12 @@ BOOL mockSet(struct Library* base, struct pci_dev* device, struct TagItem* tags)
     struct Node* owner = (APTR)(uintptr_t)tags[0].ti_Data;
     if (owner) {
         ++fixture.claims;
-        if (fixture.owner) { return FALSE; }
-    } else if (fixture.fail_release) { return FALSE; }
+        if (fixture.owner) {
+            return FALSE;
+        }
+    } else if (fixture.fail_release) {
+        return FALSE;
+    }
     fixture.owner = owner;
     return TRUE;
 }
@@ -78,7 +95,9 @@ APTR mockObtain(struct Library* base, struct pci_dev* device, ULONG bus, ULONG s
     assert(base == &library && device == &board && bus == 0xe0000000 && size == fixture.size);
     assert(fixture.owner == &state.owner);
     ++fixture.obtains;
-    if (fixture.fail_mapping) { return NULL; }
+    if (fixture.fail_mapping) {
+        return NULL;
+    }
     return (APTR)(uintptr_t)(fixture.address + (fixture.wrong_mapping ? 4 : 0));
 }
 

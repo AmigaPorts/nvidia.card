@@ -23,6 +23,7 @@ add_library(nvidia_hardware OBJECT
     src/display_mode.c
 )
 
+target_include_directories(nvidia_hardware PRIVATE include/private)
 target_link_libraries(nvidia_hardware PRIVATE pcie)
 target_compile_options(nvidia_hardware PRIVATE -Os -m68040 -fomit-frame-pointer
     -ffreestanding -fno-builtin -fno-common -Wall -Wextra -Werror)
@@ -32,6 +33,7 @@ add_executable(nvidia.card
     src/scanout.c
 )
 
+target_include_directories(nvidia.card PRIVATE include/private)
 target_compile_definitions(nvidia.card PRIVATE
     VERSION_STRING="${VERSTRING}"
     LIBRARY_VERSION=${PROJECT_VERSION_MAJOR}
@@ -61,6 +63,7 @@ install(PROGRAMS ${CMAKE_CURRENT_BINARY_DIR}/nvidia.card DESTINATION Libs/Picass
 install(FILES README.md SOURCES.md LICENSE COPYING.MIT COPYING.NVIDIA DESTINATION Nvidia)
 
 add_executable(NvidiaInfo src/probe.c)
+target_include_directories(NvidiaInfo PRIVATE include/private)
 target_compile_definitions(NvidiaInfo PRIVATE VERSION_STRING="${VERSTRING}")
 target_compile_options(NvidiaInfo PRIVATE -Os -m68040 -fomit-frame-pointer
     -ffreestanding -fno-builtin -fno-common -Wall -Wextra -Werror)

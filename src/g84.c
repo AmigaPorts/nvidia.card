@@ -25,8 +25,8 @@ static uint32_t romWord(const struct NvidiaRegisters* registers, unsigned offset
     return value;
 }
 
-static bool readOutputTable(const struct NvidiaRegisters* registers, unsigned rom, unsigned limit,
-    uint64_t vram, struct G84Firmware* firmware)
+static bool readOutputTable(
+    const struct NvidiaRegisters* registers, unsigned rom, unsigned limit, uint64_t vram, struct G84Firmware* firmware)
 {
     unsigned signature = romWord(registers, rom, 2);
 
@@ -46,8 +46,7 @@ static bool readOutputTable(const struct NvidiaRegisters* registers, unsigned ro
     unsigned stride = romByte(registers, rom + dcb + 3);
     unsigned buses = romWord(registers, rom + dcb + 4, 2);
 
-    if (header < 10 || stride < 8 || dcb + header + count * stride > limit ||
-        !buses || buses > limit - 4) {
+    if (header < 10 || stride < 8 || dcb + header + count * stride > limit || !buses || buses > limit - 4) {
         return false;
     }
     unsigned bus_header = romByte(registers, rom + buses + 1);
@@ -72,8 +71,7 @@ static bool readOutputTable(const struct NvidiaRegisters* registers, unsigned ro
         unsigned bus = descriptor >> 4 & 15;
         unsigned heads = descriptor >> 8 & 3;
 
-        if (type != 2 || (descriptor & 0x300000) || !heads || !mask ||
-            (mask & (mask - 1)) || bus >= bus_count) {
+        if (type != 2 || (descriptor & 0x300000) || !heads || !mask || (mask & (mask - 1)) || bus >= bus_count) {
             continue;
         }
         uint32_t wiring = romWord(registers, rom + buses + bus_header + bus * bus_stride, 4);
@@ -92,8 +90,8 @@ static bool readOutputTable(const struct NvidiaRegisters* registers, unsigned ro
     return true;
 }
 
-bool readG84Firmware(const struct NvidiaRegisters* registers, struct G84Firmware* firmware,
-    void (*write32)(void*, uint32_t, uint32_t))
+bool readG84Firmware(
+    const struct NvidiaRegisters* registers, struct G84Firmware* firmware, void (*write32)(void*, uint32_t, uint32_t))
 {
     if (!registers || !registers->read32 || registers->size < 0x800000 || !firmware) {
         return false;
@@ -140,8 +138,7 @@ bool readG84Firmware(const struct NvidiaRegisters* registers, struct G84Firmware
 
     struct G84Firmware result;
     bool valid = false;
-    if (!(registers->read32(registers->context, 0x088050) & 1) &&
-        romWord(registers, 0x300000, 2) == 0xaa55) {
+    if (!(registers->read32(registers->context, 0x088050) & 1) && romWord(registers, 0x300000, 2) == 0xaa55) {
         unsigned bytes = romByte(registers, 0x300002) * 512;
         if (bytes) {
             valid = readOutputTable(registers, 0x300000, bytes < 0x10000 ? bytes : 0x10000, vram, &result);

@@ -20,25 +20,36 @@ static uint32_t read32(void* context, uint32_t offset)
     assert(fixture->reads < sizeof(fixture->offsets) / sizeof(*fixture->offsets));
     fixture->offsets[fixture->reads++] = offset;
     switch (offset) {
-        case 0: return fixture->boot0;
-        case 0x022448: return fixture->count;
-        case 0x612004: return fixture->mask;
+        case 0:
+            return fixture->boot0;
+        case 0x022448:
+            return fixture->count;
+        case 0x612004:
+            return fixture->mask;
     }
     // Independent 1920x1080@60 timing: 148.5 MHz, 2200x1125 total,
     // 88/44/148 horizontal and 4/5/36 vertical front/sync/back intervals.
     for (unsigned head = 0; head < 4; ++head) {
-        assert(fixture->mask & (1U << head) || offset < 0x640400 + head * 0x300 ||
-            offset > 0x640450 + head * 0x300);
+        assert(fixture->mask & (1U << head) || offset < 0x640400 + head * 0x300 || offset > 0x640450 + head * 0x300);
         switch (offset - head * 0x300) {
-            case 0x640404: return 0x141;
-            case 0x640408: return 0x31ec6000;
-            case 0x640414: return (1125U << 16) | 2200;
-            case 0x640418: return (4U << 16) | 43;
-            case 0x64041c: return (40U << 16) | 191;
-            case 0x640420: return (1120U << 16) | 2111;
-            case 0x640450: return 148500000;
+            case 0x640404:
+                return 0x141;
+            case 0x640408:
+                return 0x31ec6000;
+            case 0x640414:
+                return (1125U << 16) | 2200;
+            case 0x640418:
+                return (4U << 16) | 43;
+            case 0x64041c:
+                return (40U << 16) | 191;
+            case 0x640420:
+                return (1120U << 16) | 2111;
+            case 0x640450:
+                return 148500000;
         }
-        if (offset == 0x616340 + head * 0x800) { return 0xffff0000 | (100 + head); }
+        if (offset == 0x616340 + head * 0x800) {
+            return 0xffff0000 | (100 + head);
+        }
         if (offset == 0x616344 + head * 0x800) {
             assert(fixture->offsets[fixture->reads - 2] == offset - 4);
             return 0xffff0000 | (200 + head);
@@ -77,7 +88,7 @@ int main(void)
     assert(readGm206Display(&registers, &display) == NVIDIA_DISPLAY_BAD_HEADS);
     assert(!memcmp(&display, &before, sizeof(display)));
 
-    fixture = (struct Fixture) {.boot0 = 0x126000a1, .count = 4, .mask = 15};
+    fixture = (struct Fixture){.boot0 = 0x126000a1, .count = 4, .mask = 15};
     assert(readGm206Display(&registers, &display) == NVIDIA_DISPLAY_OK);
     assert(fixture.reads == 39);
     assert(display.boot0 == fixture.boot0 && display.head_count == 4 && display.head_mask == 15);
@@ -90,7 +101,7 @@ int main(void)
         assert(head->vblank_start - head->vblank_end == 1080);
         assert(head->vline == 100 + i && head->hline == 200 + i);
     }
-    fixture = (struct Fixture) {.boot0 = 0x126000a1, .count = 4, .mask = 8};
+    fixture = (struct Fixture){.boot0 = 0x126000a1, .count = 4, .mask = 8};
     assert(readGm206Display(&registers, &display) == NVIDIA_DISPLAY_OK);
     assert(fixture.reads == 12);
     assert(!validNvidiaTiming(&display.heads[0]));

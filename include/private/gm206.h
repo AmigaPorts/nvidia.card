@@ -39,8 +39,7 @@ enum NvidiaDisplayResult {
 // Reads GM206's armed display state; does not acknowledge interrupts, change
 // endian mode, reset the GPU, or write display/VRAM registers. Head availability
 // is not a connected-monitor mask. The output is committed only on success.
-enum NvidiaDisplayResult readGm206Display(const struct NvidiaRegisters* registers,
-    struct NvidiaDisplay* display);
+enum NvidiaDisplayResult readGm206Display(const struct NvidiaRegisters* registers, struct NvidiaDisplay* display);
 
 // Checks the raw sync-origin timing intervals. This does not establish that an
 // output is connected, enabled, or progressive; connector/control state must

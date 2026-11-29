@@ -151,8 +151,8 @@ static void setPanning(struct BoardInfo* board asm("a0"), UBYTE* memory asm("a1"
     ULONG pitch = calculatePitch(board, width, 0, NULL, format);
     ULONG offset = (ULONG)memory - (ULONG)board->MemoryBase;
 
-    if (!mode || !bytes || !pitch || offset >= board->MemorySize || x < 0 || y < 0 ||
-        (ULONG)x + mode->Width > width || (offset & (bytes - 1))) {
+    if (!mode || !bytes || !pitch || offset >= board->MemorySize || x < 0 || y < 0 || (ULONG)x + mode->Width > width ||
+        (offset & (bytes - 1))) {
         return;
     }
     ULONG origin_x = (offset & 255) / bytes + x;
