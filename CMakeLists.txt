@@ -67,6 +67,7 @@ target_include_directories(NvidiaInfo PRIVATE include/private)
 target_compile_definitions(NvidiaInfo PRIVATE VERSION_STRING="${VERSTRING}")
 target_compile_options(NvidiaInfo PRIVATE -Os -m68040 -fomit-frame-pointer
     -ffreestanding -fno-builtin -fno-common -Wall -Wextra -Werror)
-target_link_options(NvidiaInfo PRIVATE -nostdlib -nostartfiles -Wl,-e,__start)
+set_property(TARGET NvidiaInfo APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/nvidiainfo.lds")
+target_link_options(NvidiaInfo PRIVATE -nostdlib -nostartfiles "-Wl,-T${CMAKE_CURRENT_SOURCE_DIR}/nvidiainfo.lds")
 target_link_libraries(NvidiaInfo PRIVATE nvidia_hardware pcie gcc)
 install(PROGRAMS ${CMAKE_CURRENT_BINARY_DIR}/NvidiaInfo DESTINATION Nvidia/)

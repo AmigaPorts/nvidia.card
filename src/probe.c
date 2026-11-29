@@ -17,7 +17,7 @@
 
 static LONG probe(struct ExecBase* SysBase);
 
-LONG __attribute__((used, no_reorder)) _start(void)
+LONG __attribute__((used, section(".text.entry"))) _start(void)
 {
     struct ExecBase* SysBase = *(struct ExecBase**)4;
     struct Process* process = (APTR)SysBase->ThisTask;
