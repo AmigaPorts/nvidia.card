@@ -90,6 +90,90 @@ static bool readOutputTable(
     return true;
 }
 
+// Bit zero of the PCI mirror selects the shadow. Keep the caller's selector
+// across both output discovery and diagnostic reads of the physical PROM.
+static bool selectProm(
+    const struct NvidiaRegisters* registers, void (*write32)(void*, uint32_t, uint32_t), uint32_t* selector)
+{
+    *selector = registers->read32(registers->context, 0x088050);
+
+    if (*selector == UINT32_MAX) {
+        return false;
+    }
+    if (!(*selector & 1)) {
+        return true;
+    }
+    if (!write32) {
+        return false;
+    }
+
+    write32(registers->context, 0x088050, *selector & ~1u);
+    if (registers->read32(registers->context, 0x088050) == (*selector & ~1u)) {
+        return true;
+    }
+
+    write32(registers->context, 0x088050, *selector);
+    return false;
+}
+
+static bool restoreProm(
+    const struct NvidiaRegisters* registers, void (*write32)(void*, uint32_t, uint32_t), uint32_t selector)
+{
+    if (selector & 1) {
+        write32(registers->context, 0x088050, selector);
+        return registers->read32(registers->context, 0x088050) == selector;
+    }
+
+    return true;
+}
+
+unsigned copyG84Prom(const struct NvidiaRegisters* registers, void (*write32)(void*, uint32_t, uint32_t),
+    uint8_t* image, unsigned capacity)
+{
+    const unsigned rom = 0x300000;
+
+    if (!registers || !registers->read32 || registers->size < rom + G84_PROM_SIZE || !image ||
+        ((registers->read32(registers->context, 0) >> 20) & 0x1ff) != 0x84) {
+        return 0;
+    }
+
+    uint32_t selector;
+    if (!selectProm(registers, write32, &selector)) {
+        return 0;
+    }
+
+    unsigned size = 0;
+    if (romWord(registers, rom, 2) == 0xaa55) {
+        unsigned legacy = romByte(registers, rom + 2) * 512;
+        unsigned pci = romWord(registers, rom + 0x18, 2);
+
+        // PCIR gives the full PCI image length. The legacy header describes
+        // the portion used during option-ROM initialization and checksumming.
+        if (pci >= 0x1a && pci + 0x18 <= legacy && romWord(registers, rom + pci, 4) == 0x52494350 &&
+            romWord(registers, rom + pci + 4, 2) == 0x10de && romWord(registers, rom + pci + 0x0a, 2) >= 0x18 &&
+            romByte(registers, rom + pci + 0x14) == 0) {
+            unsigned bytes = romWord(registers, rom + pci + 0x10, 2) * 512;
+            if (bytes >= legacy && bytes <= capacity && bytes <= G84_PROM_SIZE) {
+                uint8_t sum = 0;
+                for (unsigned i = 0; i < bytes; i += 4) {
+                    uint32_t word = registers->read32(registers->context, rom + i);
+                    for (unsigned j = 0; j < 4; ++j) {
+                        image[i + j] = word >> (8 * j);
+                        if (i < legacy) {
+                            sum += image[i + j];
+                        }
+                    }
+                }
+                if (!sum) {
+                    size = bytes;
+                }
+            }
+        }
+    }
+
+    return restoreProm(registers, write32, selector) ? size : 0;
+}
+
 bool readG84Firmware(
     const struct NvidiaRegisters* registers, struct G84Firmware* firmware, void (*write32)(void*, uint32_t, uint32_t))
 {
@@ -122,34 +206,22 @@ bool readG84Firmware(
         }
     }
 
-    if (!write32) {
+    uint32_t selector;
+    if (!selectProm(registers, write32, &selector)) {
         return false;
-    }
-
-    // An unposted secondary board can expose its PROM before VRAM is trained.
-    // The G84 PCI configuration mirror selects the physical ROM or its shadow.
-    uint32_t selector = registers->read32(registers->context, 0x088050);
-    if (selector == UINT32_MAX) {
-        return false;
-    }
-    if (selector & 1) {
-        write32(registers->context, 0x088050, selector & ~1u);
     }
 
     struct G84Firmware result;
     bool valid = false;
-    if (!(registers->read32(registers->context, 0x088050) & 1) && romWord(registers, 0x300000, 2) == 0xaa55) {
+    if (romWord(registers, 0x300000, 2) == 0xaa55) {
         unsigned bytes = romByte(registers, 0x300002) * 512;
         if (bytes) {
             valid = readOutputTable(registers, 0x300000, bytes < 0x10000 ? bytes : 0x10000, vram, &result);
         }
     }
 
-    if (selector & 1) {
-        write32(registers->context, 0x088050, selector);
-        if (registers->read32(registers->context, 0x088050) != selector) {
-            return false;
-        }
+    if (!restoreProm(registers, write32, selector)) {
+        return false;
     }
     if (valid) {
         *firmware = result;

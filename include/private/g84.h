@@ -4,6 +4,8 @@
 #include <stdbool.h>
 #include "registers.h"
 
+#define G84_PROM_SIZE 0x100000u
+
 struct G84Output {
     unsigned sor;
     unsigned heads;
@@ -19,3 +21,5 @@ struct G84Firmware {
 
 bool readG84Firmware(
     const struct NvidiaRegisters* registers, struct G84Firmware* firmware, void (*write32)(void*, uint32_t, uint32_t));
+unsigned copyG84Prom(const struct NvidiaRegisters* registers, void (*write32)(void*, uint32_t, uint32_t),
+    uint8_t* image, unsigned capacity);

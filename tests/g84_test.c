@@ -96,6 +96,31 @@ int main(void)
     assert(readG84Firmware(&registers, &firmware, NULL) && firmware.count == 0);
     rom[0x36] = rom[0x37] = 255;
     assert(!readG84Firmware(&registers, &firmware, NULL));
+    static uint8_t image[1024];
+    memset(rom, 0, sizeof(rom));
+    rom[0] = 0x55;
+    rom[1] = 0xaa;
+    rom[2] = 1;
+    rom[0x18] = 0x40;
+    memcpy(rom + 0x40, "PCIR", 4);
+    rom[0x44] = 0xde;
+    rom[0x45] = 0x10;
+    rom[0x4a] = 0x18;
+    rom[0x50] = 2;
+    for (unsigned i = 0; i < 511; ++i) {
+        rom[511] -= rom[i];
+    }
+    rom[600] = 0xfd;
+    assert(copyG84Prom(&registers, NULL, image, sizeof(image)) == 1024);
+    assert(!memcmp(image, rom, sizeof(image)));
+    selector |= 1;
+    assert(!copyG84Prom(&registers, NULL, image, sizeof(image)));
+    assert(copyG84Prom(&registers, writeRegister, image, sizeof(image)) == 1024 && selector == 0x51);
+    assert(!copyG84Prom(&registers, writeRegister, image, sizeof(image) - 1) && selector == 0x51);
+    rom[511] ^= 1;
+    assert(!copyG84Prom(&registers, writeRegister, image, sizeof(image)) && selector == 0x51);
+    rom[0x19] = 0xff;
+    assert(!copyG84Prom(&registers, writeRegister, image, sizeof(image)) && selector == 0x51);
     boot = 0x12600000;
     assert(!readG84Firmware(&registers, &firmware, NULL));
 }

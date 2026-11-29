@@ -71,26 +71,61 @@ static const char* pciFailure(enum NvidiaPciResult result)
     }
 }
 
+static BOOL saveProm(struct ExecBase* SysBase, struct DosLibrary* DOSBase, const struct NvidiaRegisters* registers,
+    BOOL enable_decode, CONST_STRPTR path)
+{
+    UBYTE* image = AllocMem(G84_PROM_SIZE, MEMF_PUBLIC);
+    if (!image) {
+        PutStr("Insufficient memory for the option ROM.\n");
+        return FALSE;
+    }
+
+    unsigned size = copyG84Prom(registers, enable_decode ? writeNvidiaRegister : NULL, image, G84_PROM_SIZE);
+    BOOL saved = FALSE;
+    if (size) {
+        BPTR output = Open(path, MODE_NEWFILE);
+        if (output) {
+            saved = Write(output, image, size) == (LONG)size;
+            if (!Close(output)) {
+                saved = FALSE;
+            }
+        }
+        if (saved) {
+            Printf((CONST_STRPTR) "Saved %lu bytes of G84 firmware to %s.\n", (ULONG)size, (ULONG)path);
+        } else {
+            PutStr("Could not write the complete ROM file.\n");
+        }
+    } else {
+        PutStr("Cannot read a valid G84 PCI option ROM. ENABLE permits selecting the physical PROM.\n");
+    }
+
+    FreeMem(image, G84_PROM_SIZE);
+    return saved;
+}
+
 static LONG probe(struct ExecBase* SysBase)
 {
     struct DosLibrary* DOSBase = (APTR)OpenLibrary("dos.library", 37);
     if (!DOSBase) {
         return RETURN_FAIL;
     }
-    const char* args = (const char*)GetArgStr();
-    while (args && *args == ' ') {
-        ++args;
+    LONG options[2] = {0};
+    struct RDArgs* args = ReadArgs("ENABLE/S,ROM/K", options, NULL);
+    if (!args) {
+        PrintFault(IoErr(), "NvidiaInfo");
+        CloseLibrary((struct Library*)DOSBase);
+        return RETURN_ERROR;
     }
-    const char* option = "ENABLE";
-    while (args && *option && *args == *option) {
-        ++args;
-        ++option;
-    }
-    BOOL enable_decode = !*option && (*args == 0 || *args == '\n' || *args == ' ');
+
+    BOOL enable_decode = options[0] != 0;
+    CONST_STRPTR output_path = (CONST_STRPTR)options[1];
+    BOOL requested_rom = output_path != NULL;
+    BOOL saved_rom = FALSE;
     Printf((CONST_STRPTR) "%s\nNVIDIA register diagnostic.\n", (ULONG)(uintptr_t)version);
     struct Library* PCIEBase = OpenLibrary("pcie.library", 2);
     if (!PCIEBase) {
         PutStr("Cannot open pcie.library version 2.\n");
+        FreeArgs(args);
         CloseLibrary((struct Library*)DOSBase);
         return RETURN_FAIL;
     }
@@ -120,6 +155,11 @@ static LONG probe(struct ExecBase* SysBase)
             Printf((CONST_STRPTR) "  BAR0 logical %08lx size %08lx BOOT0 %08lx\n", (ULONG)(uintptr_t)state->registers,
                 state->register_size, registers.read32(registers.context, 0));
             if (device == 0x0402) {
+                if (output_path) {
+                    saved_rom = saveProm(SysBase, DOSBase, &registers, enable_decode, output_path);
+                    output_path = NULL;
+                }
+
                 struct G84Firmware firmware;
                 if (readG84Firmware(&registers, &firmware, enable_decode ? writeNvidiaRegister : NULL)) {
                     Printf((CONST_STRPTR) "  G84 VRAM %lu MiB, %lu onboard TMDS outputs.\n",
@@ -162,6 +202,11 @@ static LONG probe(struct ExecBase* SysBase)
         PutStr("No NVIDIA display controller found.\n");
         result = RETURN_WARN;
     }
+    if (requested_rom && !saved_rom && result < RETURN_ERROR) {
+        result = RETURN_ERROR;
+    }
+    FreeArgs(args);
+
     if (!retained) {
         CloseLibrary(PCIEBase);
     }
