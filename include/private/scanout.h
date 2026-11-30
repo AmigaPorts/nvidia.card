@@ -25,6 +25,8 @@ struct G84Card {
     unsigned clock_count;
     const struct G84Clock* clock;
     BOOL initialized, channel, failed, visible;
+    ULONG render_base, put, old_engines, old_fifo_irq, old_graph_irq;
+    BOOL drawing;
 };
 
 BOOL readG84Edid(struct G84Card* card, unsigned port, unsigned block, UBYTE* bytes);
@@ -37,3 +39,7 @@ BOOL displayG84(struct G84Card* card, BOOL enabled);
 BOOL switchG84Output(struct G84Card* card, BOOL enabled);
 BOOL blankG84(struct G84Card* card);
 void waitG84(struct G84Card* card, BOOL end);
+
+enum { G84_DRAWING_BYTES = 0x90000 };
+BOOL startG84Drawing(struct G84Card* card);
+void stopG84Drawing(struct G84Card* card);

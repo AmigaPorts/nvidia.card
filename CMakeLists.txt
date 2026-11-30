@@ -35,6 +35,7 @@ target_compile_options(nvidia_hardware PRIVATE -Os -m68040 -fomit-frame-pointer
 add_executable(nvidia.card
     src/main.c
     src/scanout.c
+    src/blitter.c
 )
 
 target_include_directories(nvidia.card PRIVATE include/private)

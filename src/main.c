@@ -75,6 +75,10 @@ static BOOL findCard(struct BoardInfo* board asm("a0"), struct NvidiaBase* base 
             instance->board = board;
             board->MemoryBase = instance->memory;
             board->MemorySize = instance->lut;
+            if (instance->lut >= G84_DRAWING_BYTES + 0x800000) {
+                instance->render_base = (instance->lut - G84_DRAWING_BYTES) & ~0xffffUL;
+                board->MemorySize = instance->render_base;
+            }
             board->RegisterBase = instance->pci.registers;
             board->MemoryIOBase = instance->pci.registers;
             board->MemorySpaceBase = board->MemoryBase;
@@ -305,7 +309,9 @@ static BOOL initCard(
     board->CardBase = &base->card;
     board->ExecBase = base->card.ExecBase;
     board->BoardName = (APTR)board_name;
-    board->BoardType = BT_NoBoard;
+    // Legacy Picasso96 matches saved modes by this value. Keep the temporary
+    // identifier used by installed NVIDIA monitor profiles until one is assigned.
+    board->BoardType = BT_uaegfx;
     board->GraphicsControllerType = GCT_Unknown;
     board->PaletteChipType = PCT_Unknown;
     board->BitsPerCannon = 8;
@@ -336,6 +342,7 @@ static BOOL initCard(
     board->SetClock = setClock;
     board->WaitVerticalSync = waitSync;
     board->GetVSyncState = syncState;
+    startG84Drawing(card);
     card->visible = TRUE;
     publishEdid(card, base->card.ExecBase, board->BoardNum);
     if (board->Flags & BIF_INDISPLAYCHAIN) {
