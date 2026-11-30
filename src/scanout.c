@@ -5,6 +5,7 @@
  */
 #include "scanout.h"
 #include <boardinfo.h>
+#include <exec/memory.h>
 #include <libraries/pcitags.h>
 #define __NOLIBBASE__
 #include <proto/exec.h>
@@ -136,6 +137,36 @@ stop:
     return digital;
 }
 
+static BOOL prepareClocks(struct G84Card* card, const struct G84Firmware* firmware)
+{
+    struct ExecBase* SysBase = card->exec;
+    struct NvidiaRegisters registers = nvidiaRegisterAccess(&card->pci);
+    unsigned capacity = firmware->shadow_offset ? 0x10000 : G84_PROM_SIZE;
+    uint8_t* image = AllocMem(capacity, MEMF_PUBLIC);
+    if (!image) {
+        return FALSE;
+    }
+    unsigned size = capacity;
+    if (firmware->shadow_offset) {
+        for (unsigned i = 0; i < size; i += 4) {
+            uint32_t value = registers.read32(registers.context, firmware->shadow_offset + i);
+            for (unsigned j = 0; j < 4; ++j) {
+                image[i + j] = value >> (8 * j);
+            }
+        }
+    } else {
+        size = copyG84Prom(&registers, writeNvidiaRegister, image, capacity);
+    }
+
+    struct G84Init init;
+    uint32_t strap = registers.read32(registers.context, 0x101000);
+    if (strap != UINT32_MAX && describeG84Init(image, size, (strap >> 2) & 15, &init)) {
+        card->clock_count = calculateG84PixelClocks(image, size, init.pll_table, card->head, card->clocks);
+    }
+    FreeMem(image, capacity);
+    return card->clock_count != 0;
+}
+
 BOOL acquireG84(struct G84Card* card)
 {
     struct ExecBase* SysBase = card->exec;
@@ -191,7 +222,7 @@ BOOL acquireG84(struct G84Card* card)
         if (digitalMonitor(card, firmware.outputs[i].ddc)) {
             card->output = firmware.outputs[i];
             card->head = (card->output.heads & 1) ? 0 : 1;
-            return TRUE;
+            return prepareClocks(card, &firmware);
         }
     }
     return FALSE;
@@ -212,25 +243,6 @@ BOOL releaseG84(struct G84Card* card)
     }
     return !card->pci.board || releaseNvidiaRegisters(&card->pci);
 }
-
-/* Two-stage PLL divisors for standard single-link DVI pixel clocks (27 MHz reference). */
-const struct G84Clock g84Clocks[] = {
-    {25173420, 181, 13, 15, 7, 5},
-    {31500000, 7, 1, 16, 3, 5},
-    {40000000, 64, 9, 10, 3, 4},
-    {49500000, 8, 1, 11, 3, 4},
-    {65000000, 52, 9, 20, 3, 4},
-    {74250000, 4, 1, 11, 1, 4},
-    {78750000, 7, 1, 10, 3, 3},
-    {83496094, 95, 8, 25, 6, 4},
-    {108000000, 4, 1, 8, 1, 3},
-    {119000000, 56, 9, 17, 3, 3},
-    {135000000, 4, 1, 10, 1, 3},
-    {146250000, 10, 1, 13, 3, 3},
-    {148500000, 4, 1, 11, 1, 3},
-    {162000000, 4, 1, 6, 1, 2},
-};
-const unsigned g84ClockCount = sizeof(g84Clocks) / sizeof(g84Clocks[0]);
 
 static void setPixelClock(struct G84Card* card)
 {
@@ -373,9 +385,9 @@ BOOL programG84(struct G84Card* card, struct ModeInfo* mode)
         return FALSE;
     }
     const struct G84Clock* clock = NULL;
-    for (unsigned i = 0; i < g84ClockCount; ++i) {
-        if (mode->PixelClock == g84Clocks[i].hz) {
-            clock = &g84Clocks[i];
+    for (unsigned i = 0; i < card->clock_count; ++i) {
+        if (mode->PixelClock == card->clocks[i].hz) {
+            clock = &card->clocks[i];
             break;
         }
     }

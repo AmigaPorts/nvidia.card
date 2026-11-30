@@ -51,5 +51,29 @@ int main(void)
     mem[24] = 1;
     put32(mem + 31, 0);
     assert(!calculateG84BootPll(image, sizeof(image), 6, 0x4008, 700000, &clock));
+    put32(mem, 0x614900);
+    put32(mem + 4, (300u << 16) | 150);
+    put32(mem + 8, (1000u << 16) | 500);
+    put32(mem + 12, (25u << 16) | 2);
+    put32(mem + 16, (75u << 16) | 27);
+    put32(mem + 20, 0x0202640f);
+    put32(mem + 24, 0xff013208);
+    mem[29] = 6;
+    put32(mem + 31, 27000);
+
+    struct G84Clock pixels[G84_PIXEL_CLOCK_COUNT];
+    assert(calculateG84PixelClocks(image, sizeof(image), 6, 1, pixels) == G84_PIXEL_CLOCK_COUNT);
+    assert(pixels[0].hz == 25191964 && pixels[4].hz == 64968750);
+    for (unsigned i = 0; i < G84_PIXEL_CLOCK_COUNT; ++i) {
+        struct G84Clock clock = pixels[i];
+        uint64_t numerator = UINT64_C(27000000) * clock.na * clock.nb;
+        unsigned divisor = clock.ma * clock.mb << clock.p;
+        assert(clock.ma == 2 && clock.p <= 6 && clock.hz == (numerator + divisor / 2) / divisor);
+        assert(i == 0 || pixels[i - 1].hz < clock.hz);
+    }
+    assert(!calculateG84PixelClocks(image, sizeof(image) - 1, 6, 1, pixels));
+    assert(!calculateG84PixelClocks(image, sizeof(image), 6, 2, pixels));
+    mem[26] = 0;
+    assert(!calculateG84PixelClocks(image, sizeof(image), 6, 1, pixels));
     return 0;
 }

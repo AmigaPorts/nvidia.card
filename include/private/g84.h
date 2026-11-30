@@ -15,6 +15,7 @@ struct G84Output {
 
 struct G84Firmware {
     uint64_t vram;
+    uint32_t shadow_offset;
     unsigned count;
     struct G84Output outputs[4];
 };
@@ -43,3 +44,12 @@ struct G84PllProgram {
 
 bool calculateG84BootPll(
     const uint8_t* image, unsigned size, unsigned table, uint32_t reg, uint32_t khz, struct G84PllProgram* program);
+
+struct G84Clock {
+    uint32_t hz;
+    uint8_t na, ma, nb, mb, p;
+};
+
+#define G84_PIXEL_CLOCK_COUNT 14
+unsigned calculateG84PixelClocks(
+    const uint8_t* image, unsigned size, unsigned table, unsigned head, struct G84Clock clocks[G84_PIXEL_CLOCK_COUNT]);

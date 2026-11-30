@@ -8,11 +8,6 @@
 
 struct ModeInfo;
 
-struct G84Clock {
-    ULONG hz;
-    UBYTE na, ma, nb, mb, p;
-};
-
 struct G84Card {
     struct Node node;
     struct NvidiaPci pci;
@@ -23,6 +18,8 @@ struct G84Card {
     ULONG size, lut;
     struct G84Output output;
     ULONG head, frequency;
+    struct G84Clock clocks[G84_PIXEL_CLOCK_COUNT];
+    unsigned clock_count;
     const struct G84Clock* clock;
     BOOL initialized, channel, failed, visible;
 };
@@ -35,5 +32,3 @@ BOOL panG84(struct G84Card* card, ULONG offset, ULONG pitch, UWORD width, UWORD 
 BOOL displayG84(struct G84Card* card, BOOL enabled);
 BOOL blankG84(struct G84Card* card);
 void waitG84(struct G84Card* card, BOOL end);
-extern const struct G84Clock g84Clocks[];
-extern const unsigned g84ClockCount;

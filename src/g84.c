@@ -202,6 +202,7 @@ bool readG84Firmware(
 
         if (image >= window && image - window <= 0xf0000 && image + 0x10000 <= vram &&
             readOutputTable(registers, 0x700000 + (unsigned)(image - window), 0x10000, vram, firmware)) {
+            firmware->shadow_offset = 0x700000 + (unsigned)(image - window);
             return true;
         }
     }

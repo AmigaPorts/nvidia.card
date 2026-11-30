@@ -183,30 +183,30 @@ static BOOL setSwitch(struct BoardInfo* board asm("a0"), BOOL enabled asm("d0"))
 static LONG resolveClock(struct BoardInfo* board asm("a0"), struct ModeInfo* mode asm("a1"), ULONG requested asm("d0"),
     RGBFTYPE format asm("d7"))
 {
-    (void)board;
-    if (!mode || !requested || !formatDepth(format)) {
+    struct G84Card* card = (APTR)board->CardData[0];
+    if (!card || !card->clock_count || !mode || !requested || !formatDepth(format)) {
         return -1;
     }
     unsigned best = 0;
     ULONG distance = ~0UL;
-    for (unsigned i = 0; i < g84ClockCount; ++i) {
-        ULONG hz = g84Clocks[i].hz;
+    for (unsigned i = 0; i < card->clock_count; ++i) {
+        ULONG hz = card->clocks[i].hz;
         ULONG difference = hz > requested ? hz - requested : requested - hz;
         if (difference < distance) {
             best = i;
             distance = difference;
         }
     }
-    mode->PixelClock = g84Clocks[best].hz;
+    mode->PixelClock = card->clocks[best].hz;
     return best;
 }
 
 static ULONG getClock(struct BoardInfo* board asm("a0"), struct ModeInfo* mode asm("a1"), ULONG index asm("d0"),
     RGBFTYPE format asm("d7"))
 {
-    (void)board;
+    struct G84Card* card = (APTR)board->CardData[0];
     (void)mode;
-    return formatDepth(format) && index < g84ClockCount ? g84Clocks[index].hz : 0;
+    return card && formatDepth(format) && index < card->clock_count ? card->clocks[index].hz : 0;
 }
 
 static void setClock(struct BoardInfo* board asm("a0"))
@@ -267,7 +267,7 @@ static BOOL initCard(
 
         board->MaxHorValue[i] = board->MaxVerValue[i] = supported ? 4095 : 0;
         board->MaxHorResolution[i] = board->MaxVerResolution[i] = supported ? 2048 : 0;
-        board->PixelClockCount[i] = supported ? g84ClockCount : 0;
+        board->PixelClockCount[i] = supported ? card->clock_count : 0;
     }
     board->CardData[0] = (ULONG)card;
     board->SetSwitch = setSwitch;
