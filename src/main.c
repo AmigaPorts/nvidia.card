@@ -19,7 +19,11 @@ LONG __attribute__((used, section(".text.entry"))) doNotExecute(void)
 extern const char rom_end;
 static const char device_name[] = LIBRARY_NAME;
 static const char device_id[] = VERSION_STRING;
-static const char board_name[] = "NVIDIA GeForce 8600 GT";
+static const char board_name[] = "8600 GT";
+
+// rtg.library 40 appends the decimal board number and "-P96Mode" to this name.
+_Static_assert(sizeof(board_name) + sizeof("65535-P96Mode") - 1 <= sizeof(((struct LibResolution*)0)->Name),
+    "Picasso96 preview name must fit the resolution record");
 static const ULONG init_table[];
 
 struct NvidiaBase {

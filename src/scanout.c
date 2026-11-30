@@ -421,7 +421,8 @@ static ULONG pair(ULONG x, ULONG y)
 
 BOOL programG84(struct G84Card* card, struct ModeInfo* mode)
 {
-    if (!mode || (mode->Flags & ~(GMF_HPOLARITY | GMF_VPOLARITY)) || (mode->Depth != 16 && mode->Depth != 32) ||
+    if (!mode || (mode->Flags & ~(GMF_HPOLARITY | GMF_VPOLARITY | GMF_ALWAYSBORDER)) ||
+        (mode->Depth != 16 && mode->Depth != 32) ||
         !mode->Width || !mode->Height || !mode->HorSyncSize || !mode->VerSyncSize) {
         return FALSE;
     }
