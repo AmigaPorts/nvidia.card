@@ -3,6 +3,8 @@
  * Copyright 2012 Red Hat Inc. (see COPYING.MIT)
  * Boot opcode semantics based on Nouveau nvkm/subdev/bios/init.c,
  * NetBSD nouveau_nvkm_subdev_bios_init.c revision 1.3 (Ben Skeggs).
+ * Digital output tables and scripts: Nouveau bios/disp.c and disp/nv50.c at
+ * fe6ff8d5d675c017 (Ben Skeggs, MIT, Copyright 2012 Red Hat Inc.).
  * VGA aperture: Nouveau disp/vga.c at fe6ff8d5d675c017, same license.
  * G84 GPIO drive and mode fields: Nouveau gpio/nv50.c at fe6ff8d5d675c017, same license.
  */
@@ -17,6 +19,8 @@ struct Post {
     unsigned offset;
     unsigned budget;
     bool enabled;
+    bool tmds;
+    unsigned sor;
 };
 
 static unsigned word(const uint8_t* p)
@@ -205,6 +209,20 @@ static bool validReg(uint32_t reg)
     return !(reg & 0xff000003u);
 }
 
+// Display scripts on these internal TMDS transmitters address the SOR relative
+// to its register bank. Keep boot scripts restricted to direct BAR0 offsets.
+static bool scriptRegister(const struct Post* post, uint32_t* reg, unsigned span)
+{
+    if (post->tmds) {
+        if (*reg < 0x4061c000 || *reg > 0x4061c7fc || (*reg & 3) || span > 0x4061c7fc - *reg) {
+            return false;
+        }
+        *reg = (*reg & 0xffffff) + post->sor * 0x800;
+        return true;
+    }
+    return validReg(*reg) && span <= 0xfffffc - *reg;
+}
+
 static bool operation(struct Post* post, const uint8_t* p)
 {
     const struct G84PostIo* io = post->io;
@@ -303,7 +321,7 @@ static bool operation(struct Post* post, const uint8_t* p)
             unsigned stride = *p == 0x58 ? 4 : p[5];
             unsigned count = *p == 0x58 ? p[5] : p[6];
             uint32_t reg = dword(p + 1);
-            if (!validReg(reg) || (count > 1 && ((stride & 3) || stride * (count - 1) > 0xfffffcu - reg))) {
+            if ((count > 1 && (stride & 3)) || !scriptRegister(post, &reg, count ? stride * (count - 1) : 0)) {
                 return false;
             }
             const uint8_t* values = p + (*p == 0x58 ? 6 : 7);
@@ -321,15 +339,16 @@ static bool operation(struct Post* post, const uint8_t* p)
                 io->write(ctx, reg, dword(p + 5) | (reg == 0x200));
             }
             break;
-        case 0x6e: // NV_REG
-            if (!validReg(dword(p + 1))) {
+        case 0x6e: { // NV_REG
+            uint32_t reg = dword(p + 1);
+            if (!scriptRegister(post, &reg, 0)) {
                 return false;
             }
             if (active) {
-                uint32_t reg = dword(p + 1);
                 io->write(ctx, reg, (io->read(ctx, reg) & dword(p + 5)) | dword(p + 9));
             }
             break;
+        }
         case 0x90: // COPY_ZM_REG
             if (!validReg(dword(p + 1)) || !validReg(dword(p + 5))) {
                 return false;
@@ -423,6 +442,9 @@ static bool walk(struct Post* post, unsigned* pc, unsigned depth, bool repeat)
         }
         *pc += bytes;
 
+        if (post->tmds && *p != 0x58 && *p != 0x5b && *p != 0x6e && *p != 0x71) {
+            return false;
+        }
         if (*p == 0x71 || *p == 0x36) {
             return repeat == (*p == 0x36);
         }
@@ -489,4 +511,89 @@ bool runG84Post(const uint8_t* image, unsigned size, unsigned strap, const struc
         *failure = post.offset;
     }
     return ok;
+}
+
+bool runG84TmdsScript(const uint8_t* image, unsigned size, unsigned script, unsigned sor, const struct G84PostIo* io)
+{
+    if (!image || sor > 3 || (io && (!io->read || !io->write))) {
+        return false;
+    }
+    if (!script) {
+        return true;
+    }
+
+    struct Post post = {.image = image, .size = size, .budget = 65536, .enabled = true, .tmds = true, .sor = sor};
+    unsigned pc = script;
+    if (!walk(&post, &pc, 0, false)) {
+        return false;
+    }
+    if (io) {
+        post.io = io;
+        post.budget = 65536;
+        pc = script;
+        return walk(&post, &pc, 0, false);
+    }
+    return true;
+}
+
+bool findG84TmdsScripts(const uint8_t* image, unsigned size, unsigned table, const struct G84Output* output,
+    unsigned head, uint32_t hz, struct G84TmdsScripts* scripts)
+{
+    if (!image || !table || table > size || size - table < 5 || !output || !scripts || head > 1 || output->sor > 3 ||
+        !output->link || output->link > 3 || !(output->heads & (1u << head))) {
+        return false;
+    }
+    const uint8_t* dir = image + table;
+    if (dir[0] < 0x20 || dir[0] > 0x22 || dir[1] < 5 || dir[2] < 2 || dir[4] < 10 ||
+        (unsigned)dir[1] + dir[2] * dir[3] > size - table) {
+        return false;
+    }
+
+    unsigned link = output->link == 2 ? 2 : 1;
+    unsigned mask = (1u << output->sor) | (link << 6) | (0x100u << head);
+    for (unsigned i = 0; i < dir[3]; ++i) {
+        unsigned offset = word(dir + dir[1] + dir[2] * i);
+        if (!offset) {
+            continue;
+        }
+        if (offset > size || dir[4] > size - offset) {
+            return false;
+        }
+        const uint8_t* out = image + offset;
+        unsigned wiring = word(out + 2) | (dir[0] == 0x20 ? 0xc0 : 0);
+        if (word(out) != 2 || (wiring & mask) != mask) {
+            continue;
+        }
+        if (dir[4] + 6u * out[5] > size - offset) {
+            return false;
+        }
+        for (unsigned j = 0; j < out[5]; ++j) {
+            const uint8_t* config = out + dir[4] + 6 * j;
+            if ((config[0] != link && config[0] != 0xff) || config[1] != 0) {
+                continue;
+            }
+            struct G84TmdsScripts result = {.init = word(out + 6)};
+            for (unsigned stage = 0; stage < 2; ++stage) {
+                unsigned cmp = word(config + 2 + stage * 2);
+                while (cmp) {
+                    if (cmp > size || size - cmp < 4) {
+                        return false;
+                    }
+                    if (word(image + cmp) <= hz / 10000) {
+                        result.on[stage] = word(image + cmp + 2);
+                        break;
+                    }
+                    cmp += 4;
+                }
+            }
+            if (!runG84TmdsScript(image, size, result.init, output->sor, NULL) ||
+                !runG84TmdsScript(image, size, result.on[0], output->sor, NULL) ||
+                !runG84TmdsScript(image, size, result.on[1], output->sor, NULL)) {
+                return false;
+            }
+            *scripts = result;
+            return true;
+        }
+    }
+    return false;
 }

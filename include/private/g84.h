@@ -32,6 +32,7 @@ struct G84Init {
     unsigned conditions;
     unsigned macros;
     unsigned last_script;
+    unsigned display_table;
     unsigned groups;
     unsigned group;
 };

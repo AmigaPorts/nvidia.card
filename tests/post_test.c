@@ -203,8 +203,124 @@ static void testGpio(uint8_t* image, unsigned size, const struct G84PostIo* io, 
     assert(failure == 80 && !bus->writes);
 }
 
+static void testTmds(void)
+{
+    // A TV entry precedes the two digital outputs. Only the selected SOR may be written.
+    uint8_t image[160] = {[8] = 0x20,
+        5,
+        2,
+        3,
+        10,
+        24,
+        0,
+        40,
+        0,
+        56,
+        0,
+        [24] = 1,
+        0,
+        3,
+        3,
+        [40] = 2,
+        0,
+        1,
+        3,
+        0,
+        1,
+        90,
+        0,
+        0,
+        0,
+        1,
+        0,
+        76,
+        0,
+        0,
+        0,
+        [56] = 2,
+        0,
+        2,
+        3,
+        0,
+        1,
+        90,
+        0,
+        0,
+        0,
+        1,
+        0,
+        76,
+        0,
+        0,
+        0,
+        [76] = 0xa0,
+        0x0f,
+        110,
+        0,
+        0,
+        0,
+        120,
+        0,
+        [90] = 0x5b,
+        96,
+        0,
+        0x71,
+        [96] = 0x58,
+        0x40,
+        0xc0,
+        0x61,
+        0x40,
+        1,
+        9,
+        0,
+        0,
+        0,
+        0x71,
+        [110] = 0x71,
+        [120] = 0x6e,
+        0x14,
+        0xc0,
+        0x61,
+        0x40,
+        0xff,
+        0xff,
+        0xbf,
+        0xff,
+        0,
+        0,
+        0x40,
+        0,
+        0x71};
+    struct Bus bus = {0};
+    struct G84PostIo io = {.context = &bus, .read = readReg, .write = writeReg};
+    for (unsigned sor = 0; sor < 2; ++sor) {
+        struct G84Output out = {.sor = sor, .heads = 3, .link = 3};
+        struct G84TmdsScripts scripts;
+        assert(findG84TmdsScripts(image, sizeof(image), 8, &out, 1, 40000000, &scripts));
+        assert(scripts.on[0] == 110);
+        assert(findG84TmdsScripts(image, sizeof(image), 8, &out, 0, 25191964, &scripts));
+        assert(scripts.init == 90 && scripts.on[0] == 120 && !scripts.on[1]);
+        assert(runG84TmdsScript(image, sizeof(image), scripts.init, sor, &io));
+        assert(runG84TmdsScript(image, sizeof(image), scripts.on[0], sor, &io));
+        assert(readReg(&bus, 0x61c040 + sor * 0x800) == 9);
+        assert(readReg(&bus, 0x61c014 + sor * 0x800) == 0x400000);
+    }
+
+    struct G84TmdsScripts scripts;
+    struct G84Output out = {.sor = 0, .heads = 3, .link = 3};
+    image[40] = 1;
+    assert(!findG84TmdsScripts(image, sizeof(image), 8, &out, 0, 25191964, &scripts));
+    unsigned writes = bus.writes;
+    image[106] = 0x8e; // A GPIO opcode in an encoder subroutine must fail before the first write.
+    assert(!runG84TmdsScript(image, sizeof(image), 90, 0, &io) && bus.writes == writes);
+    image[106] = 0x71;
+    image[100] = 0; // An absolute address must never escape the SOR bank.
+    assert(!runG84TmdsScript(image, sizeof(image), 90, 0, &io) && bus.writes == writes);
+}
+
 int main(int argc, char** argv)
 {
+    testTmds();
     struct Bus bus = {0};
     struct G84PostIo io = {&bus, readReg, writeReg, readByte, writeByte, delay, &bus};
     unsigned failure = 0;

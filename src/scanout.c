@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: MIT
  * Copyright (c) 2007,2010 NVIDIA Corporation
  * Copyright 2017 Red Hat Inc. (G84 head readback, see COPYING.MIT)
+ * Digital transmitter supervisor: Nouveau disp/nv50.c at fe6ff8d5d675c017,
+ * Copyright 2012 Red Hat Inc. (MIT, see COPYING.MIT).
  * G84 PIO modesetting and DDC wiring from xf86-video-nv 2.1.24. See COPYING.NVIDIA.
  */
 #include "scanout.h"
@@ -137,7 +139,7 @@ stop:
     return digital;
 }
 
-static BOOL prepareClocks(struct G84Card* card, const struct G84Firmware* firmware)
+static BOOL prepareDisplay(struct G84Card* card, const struct G84Firmware* firmware)
 {
     struct ExecBase* SysBase = card->exec;
     struct NvidiaRegisters registers = nvidiaRegisterAccess(&card->pci);
@@ -158,13 +160,30 @@ static BOOL prepareClocks(struct G84Card* card, const struct G84Firmware* firmwa
         size = copyG84Prom(&registers, writeNvidiaRegister, image, capacity);
     }
 
+    // BIT script pointers are 16-bit. Validate against the same bytes retained for modesetting.
+    if (size > 0x10000) {
+        size = 0x10000;
+    }
     struct G84Init init;
     uint32_t strap = registers.read32(registers.context, 0x101000);
     if (strap != UINT32_MAX && describeG84Init(image, size, (strap >> 2) & 15, &init)) {
-        card->clock_count = calculateG84PixelClocks(image, size, init.pll_table, card->head, card->clocks);
+        unsigned count = calculateG84PixelClocks(image, size, init.pll_table, card->head, card->clocks);
+        for (unsigned i = 0; i < count; ++i) {
+            if (findG84TmdsScripts(image, size, init.display_table, &card->output, card->head, card->clocks[i].hz,
+                    &card->scripts[card->clock_count])) {
+                card->clocks[card->clock_count++] = card->clocks[i];
+            }
+        }
+        if (card->clock_count) {
+            card->bios_size = size;
+            card->bios = AllocMem(card->bios_size, MEMF_PUBLIC);
+            if (card->bios) {
+                CopyMem(image, card->bios, card->bios_size);
+            }
+        }
     }
     FreeMem(image, capacity);
-    return card->clock_count != 0;
+    return card->bios != NULL;
 }
 
 BOOL acquireG84(struct G84Card* card)
@@ -222,7 +241,7 @@ BOOL acquireG84(struct G84Card* card)
         if (digitalMonitor(card, firmware.outputs[i].ddc)) {
             card->output = firmware.outputs[i];
             card->head = (card->output.heads & 1) ? 0 : 1;
-            return prepareClocks(card, &firmware);
+            return prepareDisplay(card, &firmware);
         }
     }
     return FALSE;
@@ -233,6 +252,10 @@ BOOL releaseG84(struct G84Card* card)
     struct Library* PCIEBase = card->pci.library;
     struct ExecBase* SysBase = card->exec;
 
+    if (card->bios) {
+        FreeMem(card->bios, card->bios_size);
+        card->bios = NULL;
+    }
     if (card->timer.tr_node.io_Device) {
         CloseDevice(&card->timer.tr_node);
         card->timer.tr_node.io_Device = NULL;
@@ -253,8 +276,13 @@ static void setPixelClock(struct G84Card* card)
     write32(card, 0x614104 + h, (read32(card, 0x614104 + h) & 0xff00ff00) | (ULONG)clock->ma << 16 | clock->na);
     write32(card, 0x614108 + h,
         (read32(card, 0x614108 + h) & 0x8000ff00) | (ULONG)clock->p << 28 | (ULONG)clock->mb << 16 | clock->nb);
-    write32(card, 0x614200 + h, 0);
-    write32(card, 0x614300 + 0x800 * card->output.sor, 0x70000);
+}
+
+static BOOL transmitterScript(struct G84Card* card, unsigned script)
+{
+    struct NvidiaRegisters regs = nvidiaRegisterAccess(&card->pci);
+    struct G84PostIo io = {.context = regs.context, .read = regs.read32, .write = writeNvidiaRegister};
+    return runG84TmdsScript(card->bios, card->bios_size, script, card->output.sor, &io);
 }
 
 static BOOL method(struct G84Card* card, ULONG address, ULONG value)
@@ -271,11 +299,32 @@ static BOOL method(struct G84Card* card, ULONG address, ULONG value)
         ULONG event = events & -events;
 
         if (event) {
-            if (event == 0x20 && card->clock && (read32(card, 0x614200 + card->head * 0x800) & 0xc0) == 0x80) {
-                setPixelClock(card);
+            ULONG supervisor = read32(card, 0x610030);
+            BOOL ok = TRUE;
+            if (card->clock) {
+                const struct G84TmdsScripts* scripts = &card->scripts[card->clock - card->clocks];
+                if (event == 0x20 && (supervisor & (0x200UL << card->head))) {
+                    setPixelClock(card);
+                }
+                if ((supervisor & (0x80UL << card->head)) &&
+                    (read32(card, 0x610b70 + 8 * card->output.sor) & (1UL << card->head))) {
+                    if (event == 0x20) {
+                        ok = transmitterScript(card, scripts->on[0]);
+                        ULONG head_clock = 0x614200 + card->head * 0x800;
+                        ULONG sor_clock = 0x614300 + card->output.sor * 0x800;
+                        write32(card, head_clock, read32(card, head_clock) & ~0xfUL);
+                        write32(card, sor_clock, read32(card, sor_clock) & ~0x707UL);
+                    } else if (event == 0x40) {
+                        ok = transmitterScript(card, scripts->on[1]);
+                    }
+                }
             }
             write32(card, 0x610024, event);
             write32(card, 0x610030, 0x80000000);
+            if (!ok) {
+                card->failed = TRUE;
+                return FALSE;
+            }
         }
         if (ticks(card) - start > card->frequency / 4) {
             card->failed = TRUE;
@@ -335,10 +384,9 @@ BOOL startG84(struct G84Card* card)
         goto failed;
     }
     ULONG sor = 0x61c000 + 0x800 * card->output.sor;
-    write32(card, sor + 0x0c, 0x03010700);
-    write32(card, sor + 0x10, 0x152f);
-    write32(card, sor + 0x14, 0);
-    write32(card, sor + 0x18, 0x00245af8);
+    if (!(read32(card, 0x610b74 + 8 * card->output.sor) & 3) && !transmitterScript(card, card->scripts[0].init)) {
+        goto failed;
+    }
 
     if (!waitBits(card, sor + 4, 0x80000000, 0)) {
         goto failed;
