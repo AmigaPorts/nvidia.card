@@ -26,7 +26,7 @@ struct G84Card {
     const struct G84Clock* clock;
     BOOL initialized, channel, failed, visible;
     ULONG render_base, put, old_engines, old_fifo_irq, old_graph_irq;
-    BOOL drawing;
+    BOOL drawing, triangles;
 };
 
 BOOL readG84Edid(struct G84Card* card, unsigned port, unsigned block, UBYTE* bytes);

@@ -3,7 +3,8 @@
  * G84 PFIFO setup and NV502D packets follow xf86-video-nv 2.1.24,
  * src/g80_driver.c and src/g80_xaa.c.
  */
-#include "scanout.h"
+#include "render.h"
+#include <exec/memory.h>
 #include <boardinfo.h>
 #define __NOLIBBASE__
 #include <proto/exec.h>
@@ -81,23 +82,24 @@ void stopG84Drawing(struct G84Card* card)
     writeReg(card, 0x2140, card->old_fifo_irq);
     writeReg(card, 0x40013c, card->old_graph_irq);
     card->drawing = FALSE;
+    card->triangles = FALSE;
 }
 
-static void word(struct G84Card* card, ULONG value)
+void g84Word(struct G84Card* card, ULONG value)
 {
     store(card, RING + card->put, value);
     card->put += 4;
 }
 
-static void method(struct G84Card* card, ULONG addr, unsigned count)
+void g84Method(struct G84Card* card, ULONG addr, unsigned count)
 {
-    word(card, addr | (count << 18));
+    g84Word(card, addr | (count << 18));
 }
 
 static void set(struct G84Card* card, ULONG addr, ULONG value)
 {
-    method(card, addr, 1);
-    word(card, value);
+    g84Method(card, addr, 1);
+    g84Word(card, value);
 }
 
 static ULONG ticks(struct G84Card* card)
@@ -109,13 +111,13 @@ static ULONG ticks(struct G84Card* card)
     return clock.ev_lo;
 }
 
-static BOOL submit(struct G84Card* card)
+BOOL submitG84Packet(struct G84Card* card, unsigned subchannel)
 {
     // The completion record is written after the drawing methods. CPU access
     // to P96 bitmaps is safe as soon as the synchronous callback returns.
     store(card, NOTIFIER + 8, 0x80000000);
-    set(card, 0x104, 0);
-    set(card, 0x100, 0);
+    set(card, (subchannel << 13) | 0x104, 0);
+    set(card, (subchannel << 13) | 0x100, 0);
     (void)*instance(card, RING + card->put - 4);
     writeReg(card, PUT, card->put);
 
@@ -129,14 +131,14 @@ static BOOL submit(struct G84Card* card)
     return TRUE;
 }
 
-static BOOL begin(struct G84Card* card)
+BOOL beginG84Packet(struct G84Card* card, ULONG bytes)
 {
     if (!card->drawing) {
         return FALSE;
     }
-    // Leave room for the longest callback packet (under 64 words) and a jump.
-    if (card->put >= RING_SIZE - 256) {
-        word(card, 0x20000000);
+    // Reserve a contiguous packet and leave space for a jump to the ring head.
+    if (card->put >= RING_SIZE - bytes) {
+        g84Word(card, 0x20000000);
         (void)*instance(card, RING + card->put - 4);
         card->put = FIRST_PACKET;
         writeReg(card, PUT, card->put);
@@ -152,7 +154,7 @@ static BOOL begin(struct G84Card* card)
     return TRUE;
 }
 
-static BOOL surface(struct G84Card* card, struct RenderInfo* ri, RGBFTYPE format, WORD x, WORD y, WORD w, WORD h)
+BOOL validG84Surface(struct G84Card* card, const struct RenderInfo* ri, RGBFTYPE format, WORD x, WORD y, WORD w, WORD h)
 {
     unsigned bytes = format == RGBFB_R5G6B5PC ? 2 : 4;
     if ((format != RGBFB_R5G6B5PC && format != RGBFB_B8G8R8A8) || !ri || ri->BytesPerRow <= 0 || x < 0 || y < 0 ||
@@ -173,15 +175,15 @@ static void bindSurface(struct G84Card* card, ULONG addr, struct RenderInfo* ri,
     ULONG pitch = ri->BytesPerRow;
     BOOL narrow = format == RGBFB_R5G6B5PC;
 
-    method(card, addr, 2);
-    word(card, narrow ? 0xe8 : 0xcf);
-    word(card, 1);
-    method(card, addr + 0x14, 5);
-    word(card, pitch);
-    word(card, pitch / (narrow ? 2 : 4));
-    word(card, height);
-    word(card, 0);
-    word(card, (ULONG)ri->Memory - (ULONG)card->memory);
+    g84Method(card, addr, 2);
+    g84Word(card, narrow ? 0xe8 : 0xcf);
+    g84Word(card, 1);
+    g84Method(card, addr + 0x14, 5);
+    g84Word(card, pitch);
+    g84Word(card, pitch / (narrow ? 2 : 4));
+    g84Word(card, height);
+    g84Word(card, 0);
+    g84Word(card, (ULONG)ri->Memory - (ULONG)card->memory);
 }
 
 static void fillRect(struct BoardInfo* board asm("a0"), struct RenderInfo* ri asm("a1"), WORD x asm("d0"),
@@ -191,20 +193,20 @@ static void fillRect(struct BoardInfo* board asm("a0"), struct RenderInfo* ri as
     struct G84Card* card = (APTR)board->CardData[0];
     struct ExecBase* SysBase = card->exec;
 
-    if (surface(card, ri, format, x, y, width, height)) {
+    if (validG84Surface(card, ri, format, x, y, width, height)) {
         Forbid();
-        if (begin(card)) {
+        if (beginG84Packet(card, 256)) {
             bindSurface(card, 0x200, ri, format, y + height);
-            method(card, 0x580, 3);
-            word(card, 4);
-            word(card, format == RGBFB_R5G6B5PC ? 0xe8 : 0xcf);
-            word(card, format == RGBFB_R5G6B5PC ? __builtin_bswap16((UWORD)pen) : __builtin_bswap32(pen));
-            method(card, 0x600, 4);
-            word(card, x);
-            word(card, y);
-            word(card, x + width);
-            word(card, y + height);
-            if (submit(card)) {
+            g84Method(card, 0x580, 3);
+            g84Word(card, 4);
+            g84Word(card, format == RGBFB_R5G6B5PC ? 0xe8 : 0xcf);
+            g84Word(card, format == RGBFB_R5G6B5PC ? __builtin_bswap16((UWORD)pen) : __builtin_bswap32(pen));
+            g84Method(card, 0x600, 4);
+            g84Word(card, x);
+            g84Word(card, y);
+            g84Word(card, x + width);
+            g84Word(card, y + height);
+            if (submitG84Packet(card, 0)) {
                 Permit();
                 return;
             }
@@ -217,7 +219,7 @@ static void fillRect(struct BoardInfo* board asm("a0"), struct RenderInfo* ri as
 static BOOL copyRect(struct G84Card* card, struct RenderInfo* src, struct RenderInfo* dst, WORD sx, WORD sy,
     WORD dx, WORD dy, WORD width, WORD height, RGBFTYPE format)
 {
-    if (!surface(card, src, format, sx, sy, width, height) || !surface(card, dst, format, dx, dy, width, height)) {
+    if (!validG84Surface(card, src, format, sx, sy, width, height) || !validG84Surface(card, dst, format, dx, dy, width, height)) {
         return FALSE;
     }
 
@@ -243,29 +245,29 @@ static BOOL copyRect(struct G84Card* card, struct RenderInfo* src, struct Render
     struct ExecBase* SysBase = card->exec;
 
     Forbid();
-    if (!begin(card)) {
+    if (!beginG84Packet(card, 256)) {
         Permit();
         return FALSE;
     }
 
     bindSurface(card, 0x200, dst, format, dst_rows);
     bindSurface(card, 0x230, src, format, src_rows);
-    method(card, 0x8b0, 12);
-    word(card, dx);
-    word(card, dy);
-    word(card, width);
-    word(card, height);
-    word(card, 0);
-    word(card, 1);
-    word(card, 0);
-    word(card, 1);
-    word(card, 0);
-    word(card, sx);
-    word(card, 0);
-    word(card, sy);
+    g84Method(card, 0x8b0, 12);
+    g84Word(card, dx);
+    g84Word(card, dy);
+    g84Word(card, width);
+    g84Word(card, height);
+    g84Word(card, 0);
+    g84Word(card, 1);
+    g84Word(card, 0);
+    g84Word(card, 1);
+    g84Word(card, 0);
+    g84Word(card, sx);
+    g84Word(card, 0);
+    g84Word(card, sy);
 
     // Only an overlapping copy can lose its source on a partial submission.
-    BOOL completed = submit(card);
+    BOOL completed = submitG84Packet(card, 0);
     Permit();
     return completed || same_surface;
 }
@@ -311,6 +313,19 @@ BOOL startG84Drawing(struct G84Card* card)
     store(card, 0x6474, 0x10000);
     dmaObject(card, 0x6480, 0x19003d, 0, card->board->MemorySize - 1);
     dmaObject(card, 0x64a0, 0x19003d, base + NOTIFIER, base + NOTIFIER + 15);
+    bindHandle(card, 5, 0x10064c);
+    bindHandle(card, 6, 0x64e);
+    store(card, 0x64c0, 0x8297);
+    store(card, 0x64d4, 0x10000);
+    dmaObject(card, 0x64e0, 0x19003d, base + 0x12000, base + 0x12fff);
+
+    volatile ULONG* shaders = instance(card, 0x12000);
+    installG84Shaders(shaders);
+
+    struct ExecBase* SysBase = card->exec;
+    ULONG* program = AllocMem(G84_CONTEXT_WORDS * sizeof(*program), MEMF_PUBLIC);
+    unsigned length = program ? generateG84Context(readReg(card, 0x1540), instance(card, 0x20000), program) : 0;
+    card->triangles = length != 0;
     (void)*instance(card, 0x64a0);
 
     card->old_engines = readReg(card, PMC_ENABLE);
@@ -339,10 +354,31 @@ BOOL startG84Drawing(struct G84Card* card)
     writeReg(card, 0x2210, 0x1c001000);
     writeReg(card, 0x340c, (base + 0x1000) >> 10);
     writeReg(card, 0x3410, base >> 12);
-    writeReg(card, 0x400824, 0x4000);
-    writeReg(card, 0x400784, 0x80000000 | (base >> 12));
-    writeReg(card, 0x400320, 4);
-    writeReg(card, 0x40032c, 0x80000000 | (base >> 12));
+    if (card->triangles) {
+        writeReg(card, 0x400324, 0);
+        for (unsigned i = 0; i < length; ++i) {
+            writeReg(card, 0x400328, program[i]);
+        }
+
+        writeReg(card, 0x40008c, 4);
+        for (unsigned i = 0; i < 4; ++i) {
+            writeReg(card, 0x400824 + i * 4, 0);
+        }
+        writeReg(card, 0x40032c, 0);
+        writeReg(card, 0x400330, 0);
+        writeReg(card, 0x402ca8, 0x800);
+        for (unsigned i = 0; i < 32; ++i) {
+            writeReg(card, 0x402c20 + i * 4, 0);
+        }
+    } else {
+        writeReg(card, 0x400824, 0x4000);
+        writeReg(card, 0x400784, 0x80000000 | (base >> 12));
+        writeReg(card, 0x400320, 4);
+        writeReg(card, 0x40032c, 0x80000000 | (base >> 12));
+    }
+    if (program) {
+        FreeMem(program, G84_CONTEXT_WORDS * sizeof(*program));
+    }
     writeReg(card, 0x400500, 0x10001);
     writeReg(card, PULL, 1);
     writeReg(card, PUSH, 1);
@@ -352,14 +388,14 @@ BOOL startG84Drawing(struct G84Card* card)
     card->drawing = TRUE;
     card->put = FIRST_PACKET;
     set(card, 0, 0x80000012);
-    method(card, 0x180, 3);
-    word(card, 0x80000014);
-    word(card, 0x80000013);
-    word(card, 0x80000013);
+    g84Method(card, 0x180, 3);
+    g84Word(card, 0x80000014);
+    g84Word(card, 0x80000013);
+    g84Word(card, 0x80000013);
     set(card, 0x290, 0);
     set(card, 0x2ac, 3);
     set(card, 0x888, 1);
-    if (!submit(card)) {
+    if (!submitG84Packet(card, 0)) {
         return FALSE;
     }
     card->board->FillRect = fillRect;

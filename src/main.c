@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 // G84 Picasso96 driver. Library organization follows VideoCore.card
 // by Michal Schulz (MPL-2.0); all hardware access is through public pcie.library.
-#include "scanout.h"
+#include "render.h"
 
 #include <exec/memory.h>
 #include <exec/resident.h>
@@ -412,5 +412,37 @@ static APTR initLib(struct NvidiaBase* base asm("d0"), BPTR seglist asm("a0"), s
     return base;
 }
 
-static const APTR functions[] = {openLib, closeLib, expungeLib, reserved, findCard, initCard, (APTR)-1};
+static struct G84Card* renderingCard(struct NvidiaBase* base, const struct RenderInfo* surface)
+{
+    if (!surface || !surface->Memory) {
+        return NULL;
+    }
+
+    for (struct Node* node = base->boards.lh_Head; node->ln_Succ; node = node->ln_Succ) {
+        struct G84Card* card = (APTR)node;
+        if (card->initialized && card->drawing && card->triangles &&
+            (ULONG)surface->Memory - (ULONG)card->memory < card->board->MemorySize) {
+            return card;
+        }
+    }
+
+    return NULL;
+}
+
+static BOOL drawTriangles(const struct G84DrawTarget* target asm("a0"), const struct G84ClipVertex* vertices asm("a1"),
+    UWORD count asm("d0"), struct NvidiaBase* base asm("a6"))
+{
+    struct G84Card* card = target ? renderingCard(base, target->surface) : NULL;
+    return card && drawG84Triangles(card, target, vertices, count);
+}
+
+static struct BoardInfo* drawingBoard(const struct RenderInfo* surface asm("a0"), struct NvidiaBase* base asm("a6"))
+{
+    struct G84Card* card = renderingCard(base, surface);
+    return card ? card->board : NULL;
+}
+
+static const APTR functions[] = {
+    openLib, closeLib, expungeLib, reserved, findCard, initCard, drawTriangles, drawingBoard, (APTR)-1
+};
 static const ULONG init_table[] = {sizeof(struct NvidiaBase), (ULONG)functions, 0, (ULONG)initLib};

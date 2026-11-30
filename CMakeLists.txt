@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MPL-2.0
 cmake_minimum_required(VERSION 3.14.0)
-project(nvidia.card LANGUAGES C VERSION 1.0)
+project(nvidia.card LANGUAGES C VERSION 1.1)
 
 set(CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
 
@@ -36,9 +36,11 @@ add_executable(nvidia.card
     src/main.c
     src/scanout.c
     src/blitter.c
+    src/render.c
+    src/nouveau/context.c
 )
 
-target_include_directories(nvidia.card PRIVATE include/private)
+target_include_directories(nvidia.card PRIVATE include include/private)
 target_compile_definitions(nvidia.card PRIVATE
     VERSION_STRING="${VERSTRING}"
     LIBRARY_VERSION=${PROJECT_VERSION_MAJOR}
@@ -65,7 +67,9 @@ add_project_info(
 add_aminet_readme_generator(nvidia.card "nvidia.card.readme")
 
 install(PROGRAMS ${CMAKE_CURRENT_BINARY_DIR}/nvidia.card DESTINATION Libs/Picasso96)
-install(FILES README.md SOURCES.md LICENSE COPYING.MIT COPYING.NVIDIA DESTINATION Nvidia)
+install(FILES README.md SOURCES.md LICENSE COPYING.MIT COPYING.NVIDIA COPYING.NOUVEAU DESTINATION Nvidia)
+
+install(FILES include/nvidia/draw.h DESTINATION include/nvidia)
 
 add_executable(NvidiaInfo src/probe.c)
 target_include_directories(NvidiaInfo PRIVATE include/private)
