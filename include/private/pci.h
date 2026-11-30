@@ -27,3 +27,9 @@ enum NvidiaPciResult claimNvidiaRegisters(
 BOOL releaseNvidiaRegisters(struct NvidiaPci* state);
 struct NvidiaRegisters nvidiaRegisterAccess(struct NvidiaPci* state);
 void writeNvidiaRegister(void* context, uint32_t offset, uint32_t value);
+uint8_t readNvidiaByte(void* context, uint32_t offset);
+void writeNvidiaByte(void* context, uint32_t offset, uint8_t value);
+
+struct ExecBase;
+enum G84ColdResult { G84_COLD_UNAVAILABLE, G84_COLD_ALREADY, G84_COLD_INVALID, G84_COLD_NO_MEMORY, G84_COLD_READY };
+enum G84ColdResult coldStartG84(struct NvidiaPci* pci, struct ExecBase* exec, unsigned* failure);

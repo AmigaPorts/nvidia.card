@@ -3,6 +3,7 @@
  * Copyright 2012 Red Hat Inc. (see COPYING.MIT)
  * Boot opcode semantics based on Nouveau nvkm/subdev/bios/init.c,
  * NetBSD nouveau_nvkm_subdev_bios_init.c revision 1.3 (Ben Skeggs).
+ * VGA aperture: Nouveau disp/vga.c at fe6ff8d5d675c017, same license.
  * G84 GPIO drive and mode fields: Nouveau gpio/nv50.c at fe6ff8d5d675c017, same license.
  */
 #include "post.h"
@@ -94,6 +95,66 @@ static void updateBits(const struct G84PostIo* io, uint32_t reg, uint32_t mask, 
     io->write(io->context, reg, (io->read(io->context, reg) & ~mask) | value);
 }
 
+#define G84_PRMIO 0x601000u
+
+static uint8_t readIndex(const struct G84PostIo* io, unsigned port, unsigned index)
+{
+    io->write_byte(io->context, G84_PRMIO + port, index);
+    return io->read_byte(io->context, G84_PRMIO + port + 1);
+}
+
+static void writeIndex(const struct G84PostIo* io, unsigned port, unsigned index, uint8_t value)
+{
+    io->write_byte(io->context, G84_PRMIO + port, index);
+    io->write_byte(io->context, G84_PRMIO + port + 1, value);
+}
+
+bool readG84BootCrtc(const struct G84PostIo* io, uint8_t* cr00, uint8_t* cr1a)
+{
+    if (!io || !io->read_byte || !io->write_byte || !cr00 || !cr1a) {
+        return false;
+    }
+
+    // A disabled VGA aperture can return the same value for every index.
+    // Check the selector before interpreting two zero data bytes as a cold card.
+    uint32_t selector = G84_PRMIO + 0x3d4;
+    uint8_t saved = io->read_byte(io->context, selector);
+    uint8_t first = readIndex(io, 0x3d4, 0);
+    bool selected = io->read_byte(io->context, selector) == 0;
+    uint8_t second = readIndex(io, 0x3d4, 0x1a);
+    selected = selected && io->read_byte(io->context, selector) == 0x1a;
+    io->write_byte(io->context, selector, saved);
+
+    if (io->read_byte(io->context, selector) != saved || !selected) {
+        return false;
+    }
+    *cr00 = first;
+    *cr1a = second;
+    return true;
+}
+
+static void enableVga(const struct G84PostIo* io)
+{
+    // NV50 display reset sequence used by INIT_IO before setting VGA Enable.
+    updateBits(io, 0x614100, 0xf0800000, 0x00800000);
+    updateBits(io, 0x00e18c, 0x00020000, 0x00020000);
+    updateBits(io, 0x614900, 0xf0800000, 0x00800000);
+    updateBits(io, 0x000200, 0x40000000, 0);
+    io->delay(io->timer, 10000);
+    updateBits(io, 0x00e18c, 0x00020000, 0);
+    updateBits(io, 0x000200, 0x40000000, 0x40000000);
+    io->write(io->context, 0x614100, 0x00800018);
+    io->write(io->context, 0x614900, 0x00800018);
+    io->delay(io->timer, 10000);
+    io->write(io->context, 0x614100, 0x10000018);
+    io->write(io->context, 0x614900, 0x10000018);
+}
+
+static bool indexedPort(unsigned port)
+{
+    return port == 0x3c4 || port == 0x3ce || port == 0x3d4;
+}
+
 static bool resetGpio(const struct Post* post)
 {
     if (post->size < 0x38) {
@@ -137,6 +198,13 @@ static bool resetGpio(const struct Post* post)
     return true;
 }
 
+// G84 main scripts use direct, aligned BAR0 offsets. Encoder-relative
+// addresses need an output context and cannot be used in these scripts.
+static bool validReg(uint32_t reg)
+{
+    return !(reg & 0xff000003u);
+}
+
 static bool operation(struct Post* post, const uint8_t* p)
 {
     const struct G84PostIo* io = post->io;
@@ -153,7 +221,7 @@ static bool operation(struct Post* post, const uint8_t* p)
         case 0x75:   // CONDITION
         case 0x56: { // CONDITION_TIME
             const uint8_t* cond = record(post, post->init.conditions, p[1], 12);
-            if (!cond) {
+            if (!cond || !validReg(dword(cond))) {
                 return false;
             }
             if (active) {
@@ -168,7 +236,7 @@ static bool operation(struct Post* post, const uint8_t* p)
                         break;
                     }
                     if (*p == 0x56) {
-                        io->delay(ctx, 20000);
+                        io->delay(io->timer, 20000);
                     }
                 }
             }
@@ -176,7 +244,7 @@ static bool operation(struct Post* post, const uint8_t* p)
         }
         case 0x6f: { // MACRO
             const uint8_t* macro = record(post, post->init.macros, p[1], 8);
-            if (!macro) {
+            if (!macro || !validReg(dword(macro))) {
                 return false;
             }
             if (active) {
@@ -185,13 +253,16 @@ static bool operation(struct Post* post, const uint8_t* p)
             break;
         }
         case 0x4a: { // IO_RESTRICT_PLL2
+            if (!indexedPort(word(p + 1))) {
+                return false;
+            }
             uint32_t reg = dword(p + 7);
             unsigned first = 0, end = p[6];
             if (io) {
                 if (!active) {
                     return true;
                 }
-                first = (io->read_index(ctx, word(p + 1), p[3]) & p[4]) >> (p[5] < 8 ? p[5] : 8);
+                first = (readIndex(io, word(p + 1), p[3]) & p[4]) >> (p[5] < 8 ? p[5] : 8);
                 if (first >= end) {
                     return true;
                 }
@@ -214,8 +285,11 @@ static bool operation(struct Post* post, const uint8_t* p)
             break;
         }
         case 0x32: // IO_RESTRICT_PROG
+            if (!indexedPort(word(p + 1)) || !validReg(dword(p + 7))) {
+                return false;
+            }
             if (active) {
-                unsigned index = (io->read_index(ctx, word(p + 1), p[3]) & p[4]) >> (p[5] < 8 ? p[5] : 8);
+                unsigned index = (readIndex(io, word(p + 1), p[3]) & p[4]) >> (p[5] < 8 ? p[5] : 8);
                 if (index < p[6]) {
                     uint32_t data = dword(p + 11 + 4 * index);
                     io->write(ctx, dword(p + 7), data);
@@ -229,7 +303,7 @@ static bool operation(struct Post* post, const uint8_t* p)
             unsigned stride = *p == 0x58 ? 4 : p[5];
             unsigned count = *p == 0x58 ? p[5] : p[6];
             uint32_t reg = dword(p + 1);
-            if (count && UINT32_MAX - reg < stride * (count - 1)) {
+            if (!validReg(reg) || (count > 1 && ((stride & 3) || stride * (count - 1) > 0xfffffcu - reg))) {
                 return false;
             }
             const uint8_t* values = p + (*p == 0x58 ? 6 : 7);
@@ -239,23 +313,35 @@ static bool operation(struct Post* post, const uint8_t* p)
             break;
         }
         case 0x7a: // ZM_REG: preserve the PMC enable bit used by Nouveau.
+            if (!validReg(dword(p + 1))) {
+                return false;
+            }
             if (active) {
                 uint32_t reg = dword(p + 1);
                 io->write(ctx, reg, dword(p + 5) | (reg == 0x200));
             }
             break;
         case 0x6e: // NV_REG
+            if (!validReg(dword(p + 1))) {
+                return false;
+            }
             if (active) {
                 uint32_t reg = dword(p + 1);
                 io->write(ctx, reg, (io->read(ctx, reg) & dword(p + 5)) | dword(p + 9));
             }
             break;
         case 0x90: // COPY_ZM_REG
+            if (!validReg(dword(p + 1)) || !validReg(dword(p + 5))) {
+                return false;
+            }
             if (active) {
                 io->write(ctx, dword(p + 5), io->read(ctx, dword(p + 1)));
             }
             break;
         case 0x5f: // COPY_NV_REG
+            if (!validReg(dword(p + 1)) || !validReg(dword(p + 14))) {
+                return false;
+            }
             if (active) {
                 uint32_t data = shift(io->read(ctx, dword(p + 1)), p[5]) & dword(p + 6);
                 uint32_t reg = dword(p + 14);
@@ -263,37 +349,52 @@ static bool operation(struct Post* post, const uint8_t* p)
             }
             break;
         case 0x37: // COPY to an indexed VGA register
+            if (!indexedPort(word(p + 7)) || !validReg(dword(p + 1))) {
+                return false;
+            }
             if (active) {
                 uint8_t value = shift(io->read(ctx, dword(p + 1)), p[5]) & p[6];
                 unsigned port = word(p + 7);
-                io->write_index(ctx, port, p[9], (io->read_index(ctx, port, p[9]) & p[10]) | value);
+                writeIndex(io, port, p[9], (readIndex(io, port, p[9]) & p[10]) | value);
             }
             break;
         case 0x51: // CR_INDEX_ADDR: restore the latch after programming the sequence.
             if (active) {
-                uint8_t saved = io->read_index(ctx, 0x3d4, p[1]);
+                uint8_t saved = readIndex(io, 0x3d4, p[1]);
                 for (unsigned i = 0; i < p[4]; ++i) {
-                    io->write_index(ctx, 0x3d4, p[1], p[3] + i);
-                    io->write_index(ctx, 0x3d4, p[2], p[5 + i]);
+                    writeIndex(io, 0x3d4, p[1], p[3] + i);
+                    writeIndex(io, 0x3d4, p[2], p[5 + i]);
                 }
-                io->write_index(ctx, 0x3d4, p[1], saved);
+                writeIndex(io, 0x3d4, p[1], saved);
             }
             break;
         case 0x52: // CR
             if (active) {
-                io->write_index(ctx, 0x3d4, p[1], (io->read_index(ctx, 0x3d4, p[1]) & p[2]) | p[3]);
+                writeIndex(io, 0x3d4, p[1], (readIndex(io, 0x3d4, p[1]) & p[2]) | p[3]);
             }
             break;
         case 0x53: // ZM_CR
             if (active) {
-                io->write_index(ctx, 0x3d4, p[1], p[2]);
+                writeIndex(io, 0x3d4, p[1], p[2]);
             }
             break;
-        case 0x69: // IO, including the NV50 display enable sequence
-            return !active || io->port_mask(ctx, word(p + 1), p[3], p[4]);
+        case 0x69: { // IO
+            unsigned port = word(p + 1);
+            if (port < 0x3b0 || port > 0x3df) {
+                return false;
+            }
+            if (active) {
+                if (port == 0x3c3 && p[4] == 1) {
+                    enableVga(io);
+                }
+                uint32_t reg = G84_PRMIO + port;
+                io->write_byte(ctx, reg, (io->read_byte(ctx, reg) & p[3]) | p[4]);
+            }
+            break;
+        }
         case 0x74: // TIME
             if (active) {
-                io->delay(ctx, word(p + 1));
+                io->delay(io->timer, word(p + 1));
             }
             break;
         case 0x8e: // GPIO
@@ -377,8 +478,12 @@ bool runG84Post(const uint8_t* image, unsigned size, unsigned strap, const struc
     bool ok = describeG84Init(image, size, strap, &post.init) && bootScripts(&post);
     if (ok && io) {
         post.io = io;
-        ok = io->read && io->write && io->read_index && io->write_index && io->port_mask && io->delay &&
-            bootScripts(&post);
+        ok = io->read && io->write && io->read_byte && io->write_byte && io->delay;
+        if (ok) {
+            // NV50 preinit unlocks extended CRTC registers after deciding to POST.
+            writeIndex(io, 0x3d4, 0x3f, 0x57);
+            ok = bootScripts(&post);
+        }
     }
     if (!ok && failure) {
         *failure = post.offset;

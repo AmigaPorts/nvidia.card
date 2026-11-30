@@ -20,6 +20,10 @@ add_library(nvidia_hardware OBJECT
     src/pci.c
     src/gm206.c
     src/g84.c
+    src/coldstart.c
+    src/devinit.c
+    src/pll.c
+    src/post.c
     src/display_mode.c
 )
 
@@ -62,7 +66,7 @@ add_aminet_readme_generator(nvidia.card "nvidia.card.readme")
 install(PROGRAMS ${CMAKE_CURRENT_BINARY_DIR}/nvidia.card DESTINATION Libs/Picasso96)
 install(FILES README.md SOURCES.md LICENSE COPYING.MIT COPYING.NVIDIA DESTINATION Nvidia)
 
-add_executable(NvidiaInfo src/probe.c src/devinit.c src/pll.c src/post.c)
+add_executable(NvidiaInfo src/probe.c)
 target_include_directories(NvidiaInfo PRIVATE include/private)
 target_compile_definitions(NvidiaInfo PRIVATE VERSION_STRING="${VERSTRING}")
 target_compile_options(NvidiaInfo PRIVATE -Os -m68040 -fomit-frame-pointer

@@ -47,6 +47,10 @@ void mockWriteConfig(struct Library*, UBYTE, UWORD, struct pci_dev*);
 #define pci_logic_to_physic_addr(a,d) mockTranslate(PCIEBase,a,d)
 #define ObtainPCIRegion(d,a,n) mockObtain(PCIEBase,d,a,n)
 #define ReleasePCIRegion(d,a) mockRelease(PCIEBase,d,a)
+UBYTE mockByteRead(struct Library*, APTR);
+void mockByteWrite(struct Library*, APTR, UBYTE);
+#define pci_inb(a) mockByteRead(PCIEBase,a)
+#define pci_outb(v,a) mockByteWrite(PCIEBase,a,v)
 #define pci_inl(a) mockRead(PCIEBase,a)
 #define pci_outl(v,a) mockMmioWrite(PCIEBase,a,v)
 """,

@@ -122,6 +122,19 @@ void mockMmioWrite(struct Library* base, APTR address, ULONG value)
     assert(fixture.owner == &state.owner && value == 0x50);
 }
 
+UBYTE mockByteRead(struct Library* base, APTR address)
+{
+    assert(base == &library && fixture.owner == &state.owner);
+    assert((uintptr_t)address == fixture.address + 0x6013d5);
+    return 0x87;
+}
+
+void mockByteWrite(struct Library* base, APTR address, UBYTE value)
+{
+    assert(base == &library && fixture.owner == &state.owner);
+    assert((uintptr_t)address == fixture.address + 0x6013d4 && value == 0x1a);
+}
+
 static void reset(void)
 {
     memset(&fixture, 0, sizeof(fixture));
@@ -178,6 +191,10 @@ int main(void)
     assert(claimNvidiaRegisters(&library, &board, &state, FALSE) == NVIDIA_PCI_OK);
     assert(claimNvidiaRegisters(&library, &board, &state, FALSE) == NVIDIA_PCI_INVALID);
     struct NvidiaRegisters registers = nvidiaRegisterAccess(&state);
+    writeNvidiaByte(&state, 0x6013d4, 0x1a);
+    assert(readNvidiaByte(&state, 0x6013d5) == 0x87);
+    assert(readNvidiaByte(&state, fixture.size) == UINT8_MAX);
+    writeNvidiaByte(&state, fixture.size, 0x88);
     writeNvidiaRegister(&state, 0x088050, 0x50);
     writeNvidiaRegister(&state, UINT32_MAX - 3, 0);
     assert(registers.read32(registers.context, 0) == 0x126000a1);

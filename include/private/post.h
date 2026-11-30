@@ -7,11 +7,14 @@ struct G84PostIo {
     void* context;
     uint32_t (*read)(void* context, uint32_t reg);
     void (*write)(void* context, uint32_t reg, uint32_t value);
-    uint8_t (*read_index)(void* context, unsigned port, unsigned index);
-    void (*write_index)(void* context, unsigned port, unsigned index, uint8_t value);
-    bool (*port_mask)(void* context, unsigned port, uint8_t preserve, uint8_t value);
-    void (*delay)(void* context, unsigned microseconds);
+    uint8_t (*read_byte)(void* context, uint32_t reg);
+    void (*write_byte)(void* context, uint32_t reg, uint8_t value);
+    void (*delay)(void* timer, unsigned microseconds);
+    void* timer;
 };
+
+/* NV50 devinit inspects CR00 and CR1A before deciding whether to POST. */
+bool readG84BootCrtc(const struct G84PostIo* io, uint8_t* cr00, uint8_t* cr1a);
 
 /* With no I/O backend, validate all boot paths without accessing the GPU. */
 bool runG84Post(const uint8_t* image, unsigned size, unsigned strap, const struct G84PostIo* io, unsigned* failure);

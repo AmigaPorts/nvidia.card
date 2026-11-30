@@ -9,8 +9,25 @@ struct Bus {
         uint32_t reg, value;
     } words[512];
     unsigned count, writes;
-    uint8_t cr[256], misc;
+    uint8_t cr[256], selector, misc;
+    bool stuck, trace;
+    struct {
+        char op;
+        uint32_t reg, value;
+    } events[64];
+    unsigned events_count;
 };
+
+static void event(struct Bus* bus, char op, uint32_t reg, uint32_t value)
+{
+    if (bus->trace) {
+        unsigned i = bus->events_count++;
+        assert(i < 64);
+        bus->events[i].op = op;
+        bus->events[i].reg = reg;
+        bus->events[i].value = value;
+    }
+}
 
 static uint32_t readReg(void* context, uint32_t reg)
 {
@@ -26,6 +43,7 @@ static uint32_t readReg(void* context, uint32_t reg)
 static void writeReg(void* context, uint32_t reg, uint32_t value)
 {
     struct Bus* bus = context;
+    event(bus, 'W', reg, value);
     ++bus->writes;
     unsigned i = 0;
     while (i < bus->count && bus->words[i].reg != reg) {
@@ -39,30 +57,70 @@ static void writeReg(void* context, uint32_t reg, uint32_t value)
     bus->words[i].value = value;
 }
 
-static uint8_t readIndex(void* context, unsigned port, unsigned index)
+static uint8_t readByte(void* context, uint32_t reg)
 {
-    assert(port == 0x3d4 && index < 256);
-    return ((struct Bus*)context)->cr[index];
-}
-
-static void writeIndex(void* context, unsigned port, unsigned index, uint8_t value)
-{
-    assert(port == 0x3d4 && index < 256);
-    ((struct Bus*)context)->cr[index] = value;
-}
-
-static bool maskPort(void* context, unsigned port, uint8_t preserve, uint8_t value)
-{
-    assert(port == 0x3c3);
     struct Bus* bus = context;
-    bus->misc = (bus->misc & preserve) | value;
-    return true;
+    assert(reg == 0x6013d4 || reg == 0x6013d5 || reg == 0x6013c3);
+    uint8_t value = reg == 0x6013c3 ? bus->misc : reg == 0x6013d4 ? bus->selector : bus->cr[bus->selector];
+    event(bus, 'r', reg, value);
+    return value;
+}
+
+static void writeByte(void* context, uint32_t reg, uint8_t value)
+{
+    struct Bus* bus = context;
+    event(bus, 'w', reg, value);
+    if (reg == 0x6013d4) {
+        if (!bus->stuck) {
+            bus->selector = value;
+        }
+    } else if (reg == 0x6013d5) {
+        bus->cr[bus->selector] = value;
+    } else {
+        assert(reg == 0x6013c3);
+        bus->misc = value;
+    }
 }
 
 static void delay(void* context, unsigned us)
 {
-    (void)context;
-    (void)us;
+    event(context, 'D', 0, us);
+}
+
+static void testVga(uint8_t* image, unsigned size, const struct G84PostIo* io, struct Bus* bus)
+{
+    bus->selector = 0x88;
+    bus->cr[0] = 0x5f;
+    bus->cr[0x1a] = 0x21;
+    uint8_t horizontal = 0, repaint = 0;
+    assert(readG84BootCrtc(io, &horizontal, &repaint));
+    assert(horizontal == 0x5f && repaint == 0x21 && bus->selector == 0x88);
+    bus->stuck = true;
+    assert(!readG84BootCrtc(io, &horizontal, &repaint) && bus->selector == 0x88);
+    bus->stuck = false;
+
+    const uint8_t script[] = {0x69, 0xc3, 3, 0xf0, 1, 0x53, 0x3f, 0x57, 0x71};
+    memcpy(image + 80, script, sizeof(script));
+    image[46] = 0;
+    bus->misc = 0x90;
+    bus->trace = true;
+    unsigned failure;
+    assert(runG84Post(image, size, 0, io, &failure));
+
+    const uint32_t registers[] = {0x6013d4, 0x6013d5, 0x614100, 0xe18c, 0x614900, 0x200, 0, 0xe18c, 0x200, 0x614100,
+        0x614900, 0, 0x614100, 0x614900, 0x6013c3, 0x6013c3, 0x6013d4, 0x6013d5};
+    const uint32_t values[] = {0x3f, 0x57, 0x800000, 0x20000, 0x800000, 0, 10000, 0, 0x40000000, 0x800018, 0x800018,
+        10000, 0x10000018, 0x10000018, 0x90, 0x91, 0x3f, 0x57};
+    const char operations[] = "wwWWWWDWWWWDWWrwww";
+    assert(bus->events_count == sizeof(operations) - 1);
+    for (unsigned i = 0; i < bus->events_count; ++i) {
+        assert(bus->events[i].op == operations[i] && bus->events[i].reg == registers[i] &&
+            bus->events[i].value == values[i]);
+    }
+    bus->events_count = 0;
+    image[82] = 0x1f;
+    assert(!runG84Post(image, size, 0, io, &failure) && failure == 80 && !bus->events_count);
+    bus->trace = false;
 }
 
 static void testBootClock(const struct G84PostIo* io, struct Bus* bus)
@@ -148,7 +206,7 @@ static void testGpio(uint8_t* image, unsigned size, const struct G84PostIo* io, 
 int main(int argc, char** argv)
 {
     struct Bus bus = {0};
-    struct G84PostIo io = {&bus, readReg, writeReg, readIndex, writeIndex, maskPort, delay};
+    struct G84PostIo io = {&bus, readReg, writeReg, readByte, writeByte, delay, &bus};
     unsigned failure = 0;
     /* BIT I/M directory, script table, MMIO condition, main, subroutine and final script. */
     uint8_t image[192] = {
@@ -252,6 +310,7 @@ int main(int argc, char** argv)
     assert(!runG84Post(image, sizeof(image), 0, &io, &failure));
     assert(bus.writes == 0 && failure == 112);
 
+    testVga(image, sizeof(image), &io, &bus);
     testGpio(image, sizeof(image), &io, &bus);
     testBootClock(&io, &bus);
 

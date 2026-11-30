@@ -127,15 +127,16 @@ static LONG probe(struct ExecBase* SysBase)
     if (!DOSBase) {
         return RETURN_FAIL;
     }
-    LONG options[2] = {0};
-    struct RDArgs* args = ReadArgs("ENABLE/S,ROM/K", options, NULL);
+    LONG options[3] = {0};
+    struct RDArgs* args = ReadArgs("ENABLE/S,ROM/K,POST/S", options, NULL);
     if (!args) {
         PrintFault(IoErr(), "NvidiaInfo");
         CloseLibrary((struct Library*)DOSBase);
         return RETURN_ERROR;
     }
 
-    BOOL enable_decode = options[0] != 0;
+    BOOL post = options[2] != 0;
+    BOOL enable_decode = options[0] || post;
     CONST_STRPTR output_path = (CONST_STRPTR)options[1];
     BOOL requested_rom = output_path != NULL;
     BOOL saved_rom = FALSE;
@@ -173,11 +174,40 @@ static LONG probe(struct ExecBase* SysBase)
             Printf((CONST_STRPTR) "  BAR0 logical %08lx size %08lx BOOT0 %08lx\n", (ULONG)(uintptr_t)state->registers,
                 state->register_size, registers.read32(registers.context, 0));
             if (device == 0x0402) {
+                if (enable_decode && registers.size >= 0x6013d6 &&
+                    ((registers.read32(registers.context, 0) >> 20) & 0x1ff) == 0x84) {
+                    struct G84PostIo io = {
+                        .context = state, .read_byte = readNvidiaByte, .write_byte = writeNvidiaByte};
+                    uint8_t horizontal, repaint;
+                    if (readG84BootCrtc(&io, &horizontal, &repaint)) {
+                        Printf((CONST_STRPTR) "  G84 VGA CR00 %02lx CR1A %02lx.\n", (ULONG)horizontal, (ULONG)repaint);
+                    } else {
+                        PutStr("  G84 VGA index latch unavailable.\n");
+                    }
+                }
                 if (output_path) {
                     saved_rom = saveProm(SysBase, DOSBase, &registers, enable_decode, output_path);
                     output_path = NULL;
                 }
 
+                if (post) {
+                    unsigned offset = 0;
+                    enum G84ColdResult cold = coldStartG84(state, SysBase, &offset);
+                    if (cold == G84_COLD_READY) {
+                        PutStr("  Cold initialization completed; VRAM is available.\n");
+                    } else if (cold == G84_COLD_ALREADY) {
+                        PutStr("  Card already has CRTC or memory configuration; skipped POST.\n");
+                    } else {
+                        if (cold == G84_COLD_INVALID) {
+                            Printf((CONST_STRPTR) "  Firmware script rejected at %04lx.\n", (ULONG)offset);
+                        } else if (cold == G84_COLD_NO_MEMORY) {
+                            PutStr("  Firmware scripts completed; VRAM size unavailable.\n");
+                        } else {
+                            PutStr("  Cannot start the board firmware.\n");
+                        }
+                        result = RETURN_ERROR;
+                    }
+                }
                 struct G84Firmware firmware;
                 if (readG84Firmware(&registers, &firmware, enable_decode ? writeNvidiaRegister : NULL)) {
                     Printf((CONST_STRPTR) "  G84 VRAM %lu MiB, %lu onboard TMDS outputs.\n",

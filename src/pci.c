@@ -114,3 +114,23 @@ void writeNvidiaRegister(void* context, uint32_t offset, uint32_t value)
     struct Library* PCIEBase = state->library;
     pci_outl(value, (UBYTE*)state->registers + offset);
 }
+
+uint8_t readNvidiaByte(void* context, uint32_t offset)
+{
+    struct NvidiaPci* state = context;
+    if (!state || !state->library || !state->registers || offset >= state->register_size) {
+        return UINT8_MAX;
+    }
+    struct Library* PCIEBase = state->library;
+    return pci_inb((UBYTE*)state->registers + offset);
+}
+
+void writeNvidiaByte(void* context, uint32_t offset, uint8_t value)
+{
+    struct NvidiaPci* state = context;
+    if (!state || !state->library || !state->registers || offset >= state->register_size) {
+        return;
+    }
+    struct Library* PCIEBase = state->library;
+    pci_outb(value, (UBYTE*)state->registers + offset);
+}
