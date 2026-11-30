@@ -94,49 +94,54 @@ static int transferByte(struct G84Card* card, ULONG bus, unsigned data, BOOL rec
     return result;
 }
 
-static BOOL digitalMonitor(struct G84Card* card, unsigned port)
+static BOOL ddcStart(struct G84Card* card, ULONG bus)
 {
-    static const ULONG ports[] = {0xe138, 0xe150, 0xe168, 0xe180, 0xe254, 0xe274, 0xe764, 0xe780, 0xe79c, 0xe7b8};
-    static const UBYTE header[] = {0, 255, 255, 255, 255, 255, 255, 0};
-    ULONG bus = ports[port];
-    BOOL digital = FALSE;
-
+    ddcLines(card, bus, 2);
     if (!ddcLines(card, bus, 3) || !(read32(card, bus) & 2)) {
         return FALSE;
     }
     ddcLines(card, bus, 1);
-    ddcLines(card, bus, 0);
-    if (transferByte(card, bus, 0xa0, FALSE, FALSE) < 0 || transferByte(card, bus, 0, FALSE, FALSE) < 0) {
-        goto stop;
+    return ddcLines(card, bus, 0);
+}
+
+BOOL readG84Edid(struct G84Card* card, unsigned port, unsigned block, UBYTE* bytes)
+{
+    static const ULONG ports[] = {0xe138, 0xe150, 0xe168, 0xe180, 0xe254, 0xe274, 0xe764, 0xe780, 0xe79c, 0xe7b8};
+    if (port >= sizeof(ports) / sizeof(ports[0]) || block > 255) {
+        return FALSE;
     }
-    ddcLines(card, bus, 2);
-    if (!ddcLines(card, bus, 3)) {
-        goto stop;
-    }
-    ddcLines(card, bus, 1);
-    ddcLines(card, bus, 0);
-    if (transferByte(card, bus, 0xa1, FALSE, FALSE) < 0) {
-        goto stop;
+    ULONG bus = ports[port];
+    if (!ddcLines(card, bus, 3) || !(read32(card, bus) & 2)) {
+        return FALSE;
     }
 
-    UBYTE sum = 0;
-    for (unsigned i = 0; i < 128; ++i) {
-        int byte = transferByte(card, bus, 255, TRUE, i == 127);
-        if (byte < 0 || (i < sizeof(header) && byte != header[i])) {
-            digital = FALSE;
-            break;
-        }
-        sum += byte;
-        if (i == 20) {
-            digital = (byte & 128) != 0;
-        }
+    BOOL ok = TRUE;
+    if (block >= 2) {
+        ok = ddcStart(card, bus) && transferByte(card, bus, 0x60, FALSE, FALSE) >= 0 &&
+            transferByte(card, bus, block / 2, FALSE, FALSE) >= 0;
     }
-    digital = digital && !sum;
-stop:
+    ok = ok && ddcStart(card, bus) && transferByte(card, bus, 0xa0, FALSE, FALSE) >= 0 &&
+        transferByte(card, bus, (block & 1) * 128, FALSE, FALSE) >= 0 && ddcStart(card, bus) &&
+        transferByte(card, bus, 0xa1, FALSE, FALSE) >= 0;
+    UBYTE sum = 0;
+    for (unsigned i = 0; ok && i < 128; ++i) {
+        int value = transferByte(card, bus, 255, TRUE, i == 127);
+        ok = value >= 0;
+        bytes[i] = value;
+        sum += bytes[i];
+    }
     ddcLines(card, bus, 0);
     ddcLines(card, bus, 1);
     ddcLines(card, bus, 3);
-    return digital;
+    return ok && !sum;
+}
+
+static BOOL digitalMonitor(struct G84Card* card, unsigned port)
+{
+    UBYTE bytes[128];
+    return readG84Edid(card, port, 0, bytes) && !bytes[0] && bytes[1] == 255 && bytes[2] == 255 &&
+        bytes[3] == 255 && bytes[4] == 255 && bytes[5] == 255 && bytes[6] == 255 && !bytes[7] &&
+        (bytes[20] & 128);
 }
 
 static BOOL prepareDisplay(struct G84Card* card, const struct G84Firmware* firmware)

@@ -9,6 +9,8 @@
 
 #define __NOLIBBASE__
 #include <proto/exec.h>
+#include <proto/dos.h>
+#include <dos/var.h>
 #include <proto/pcie.h>
 
 LONG __attribute__((used, section(".text.entry"))) doNotExecute(void)
@@ -19,7 +21,8 @@ LONG __attribute__((used, section(".text.entry"))) doNotExecute(void)
 extern const char rom_end;
 static const char device_name[] = LIBRARY_NAME;
 static const char device_id[] = VERSION_STRING;
-static const char board_name[] = "8600 GT";
+#define BOARD_NAME "8600 GT"
+static const char board_name[] = BOARD_NAME;
 
 // rtg.library 40 appends the decimal board number and "-P96Mode" to this name.
 _Static_assert(sizeof(board_name) + sizeof("65535-P96Mode") - 1 <= sizeof(((struct LibResolution*)0)->Name),
@@ -245,6 +248,48 @@ static BOOL syncState(struct BoardInfo* board asm("a0"), BOOL expected asm("d0")
     return blankG84((APTR)board->CardData[0]);
 }
 
+// Publish the raw E-EDID for preferences tools in volatile ENV: only.
+static void publishEdid(struct G84Card* card, struct ExecBase* SysBase, unsigned unit)
+{
+    struct DosLibrary* DOSBase = (APTR)OpenLibrary("dos.library", 37);
+    if (!DOSBase) {
+        return;
+    }
+    static const char hex[] = "0123456789abcdef";
+    char name[] = "P96-" BOARD_NAME "-0000.edid";
+    for (unsigned i = 0; i < 4; ++i) {
+        name[sizeof(name) - 7 - i] = hex[(unit >> (4 * i)) & 15];
+    }
+
+    UBYTE first[128];
+    UBYTE* data = NULL;
+    BOOL ok = readG84Edid(card, card->output.ddc, 0, first) && !first[0] && !first[7] && first[18] == 1;
+    for (unsigned i = 1; ok && i < 7; ++i) {
+        ok = first[i] == 255;
+    }
+    if (ok) {
+        unsigned blocks = (unsigned)first[126] + 1;
+        data = AllocVec(blocks * 128, MEMF_PUBLIC);
+        ok = data != NULL;
+        if (ok) {
+            CopyMem(first, data, 128);
+            for (unsigned i = 1; ok && i < blocks; ++i) {
+                ok = readG84Edid(card, card->output.ddc, i, data + 128 * i);
+            }
+            if (ok) {
+                ok = SetVar(name, (CONST_STRPTR)data, blocks * 128, GVF_GLOBAL_ONLY | GVF_BINARY_VAR);
+            }
+        }
+    }
+    if (!ok) {
+        DeleteVar(name, GVF_GLOBAL_ONLY);
+    }
+    if (data) {
+        FreeVec(data);
+    }
+    CloseLibrary((APTR)DOSBase);
+}
+
 static BOOL initCard(
     struct BoardInfo* board asm("a0"), const char** tool_types asm("a1"), struct NvidiaBase* base asm("a6"))
 {
@@ -290,6 +335,7 @@ static BOOL initCard(
     board->WaitVerticalSync = waitSync;
     board->GetVSyncState = syncState;
     card->visible = TRUE;
+    publishEdid(card, base->card.ExecBase, board->BoardNum);
     card->initialized = TRUE;
     return TRUE;
 }

@@ -27,6 +27,7 @@ struct G84Card {
     BOOL initialized, channel, failed, visible;
 };
 
+BOOL readG84Edid(struct G84Card* card, unsigned port, unsigned block, UBYTE* bytes);
 BOOL acquireG84(struct G84Card* card);
 BOOL releaseG84(struct G84Card* card);
 BOOL startG84(struct G84Card* card);
