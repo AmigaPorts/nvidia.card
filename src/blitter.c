@@ -214,41 +214,78 @@ static void fillRect(struct BoardInfo* board asm("a0"), struct RenderInfo* ri as
     board->FillRectDefault(board, ri, x, y, width, height, pen, mask, format);
 }
 
+static BOOL copyRect(struct G84Card* card, struct RenderInfo* src, struct RenderInfo* dst, WORD sx, WORD sy,
+    WORD dx, WORD dy, WORD width, WORD height, RGBFTYPE format)
+{
+    if (!surface(card, src, format, sx, sy, width, height) || !surface(card, dst, format, dx, dy, width, height)) {
+        return FALSE;
+    }
+
+    ULONG src_rows = (ULONG)sy + height;
+    ULONG dst_rows = (ULONG)dy + height;
+    BOOL same_surface = src->Memory == dst->Memory && src->BytesPerRow == dst->BytesPerRow;
+
+    // NV502D can handle overlap within one surface. Differing views of the
+    // same memory may require a copy direction the engine cannot infer.
+    if (same_surface) {
+        src_rows = src_rows > dst_rows ? src_rows : dst_rows;
+        dst_rows = src_rows;
+    } else {
+        ULONG src_base = (ULONG)src->Memory - (ULONG)card->memory;
+        ULONG dst_base = (ULONG)dst->Memory - (ULONG)card->memory;
+
+        if (src_base + (ULONG)sy * src->BytesPerRow < dst_base + dst_rows * dst->BytesPerRow &&
+            dst_base + (ULONG)dy * dst->BytesPerRow < src_base + src_rows * src->BytesPerRow) {
+            return FALSE;
+        }
+    }
+
+    struct ExecBase* SysBase = card->exec;
+
+    Forbid();
+    if (!begin(card)) {
+        Permit();
+        return FALSE;
+    }
+
+    bindSurface(card, 0x200, dst, format, dst_rows);
+    bindSurface(card, 0x230, src, format, src_rows);
+    method(card, 0x8b0, 12);
+    word(card, dx);
+    word(card, dy);
+    word(card, width);
+    word(card, height);
+    word(card, 0);
+    word(card, 1);
+    word(card, 0);
+    word(card, 1);
+    word(card, 0);
+    word(card, sx);
+    word(card, 0);
+    word(card, sy);
+
+    // Only an overlapping copy can lose its source on a partial submission.
+    BOOL completed = submit(card);
+    Permit();
+    return completed || same_surface;
+}
+
 static void blitRect(struct BoardInfo* board asm("a0"), struct RenderInfo* ri asm("a1"), WORD sx asm("d0"),
     WORD sy asm("d1"), WORD dx asm("d2"), WORD dy asm("d3"), WORD width asm("d4"), WORD height asm("d5"),
     UBYTE mask asm("d6"), RGBFTYPE format asm("d7"))
 {
-    struct G84Card* card = (APTR)board->CardData[0];
-    struct ExecBase* SysBase = card->exec;
-
-    if (surface(card, ri, format, sx, sy, width, height) && surface(card, ri, format, dx, dy, width, height)) {
-        Forbid();
-        if (begin(card)) {
-            ULONG rows = (sy > dy ? sy : dy) + height;
-
-            bindSurface(card, 0x200, ri, format, rows);
-            bindSurface(card, 0x230, ri, format, rows);
-            method(card, 0x8b0, 12);
-            word(card, dx);
-            word(card, dy);
-            word(card, width);
-            word(card, height);
-            word(card, 0);
-            word(card, 1);
-            word(card, 0);
-            word(card, 1);
-            word(card, 0);
-            word(card, sx);
-            word(card, 0);
-            word(card, sy);
-            // A timed-out overlapping copy may already have overwritten its source.
-            submit(card);
-            Permit();
-            return;
-        }
-        Permit();
+    if (!copyRect((APTR)board->CardData[0], ri, ri, sx, sy, dx, dy, width, height, format)) {
+        board->BlitRectDefault(board, ri, sx, sy, dx, dy, width, height, mask, format);
     }
-    board->BlitRectDefault(board, ri, sx, sy, dx, dy, width, height, mask, format);
+}
+
+static void blitComplete(struct BoardInfo* board asm("a0"), struct RenderInfo* src asm("a1"),
+    struct RenderInfo* dst asm("a2"), WORD sx asm("d0"), WORD sy asm("d1"), WORD dx asm("d2"), WORD dy asm("d3"),
+    WORD width asm("d4"), WORD height asm("d5"), UBYTE op asm("d6"), RGBFTYPE format asm("d7"))
+{
+    if (op != 12 || !copyRect((APTR)board->CardData[0], src, dst, sx, sy, dx, dy, width, height, format)) {
+        board->BlitRectNoMaskCompleteDefault(board, src, dst, sx, sy, dx, dy, width, height, op, format);
+    }
 }
 
 BOOL startG84Drawing(struct G84Card* card)
@@ -327,5 +364,6 @@ BOOL startG84Drawing(struct G84Card* card)
     }
     card->board->FillRect = fillRect;
     card->board->BlitRect = blitRect;
+    card->board->BlitRectNoMaskComplete = blitComplete;
     return TRUE;
 }
