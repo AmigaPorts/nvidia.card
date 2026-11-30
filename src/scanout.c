@@ -409,21 +409,29 @@ BOOL programG84(struct G84Card* card, struct ModeInfo* mode)
         headMethod(card, 0x8c0, 0) && headMethod(card, 0x8c8, pair(x, y)) && headMethod(card, 0x8d4, 0) &&
         headMethod(card, 0x8d8, pair(x, y)) && headMethod(card, 0x8dc, pair(x, y)) &&
         headMethod(card, 0x880, 0x05000000) && headMethod(card, 0x860, 0) && headMethod(card, 0x864, 0) &&
-        headMethod(card, 0x840, 0xc0000000) && headMethod(card, 0x844, card->lut >> 8) && headMethod(card, 0x85c, 1) &&
-        method(card, 0x600 + 0x40 * card->output.sor, route) && displayG84(card, card->visible);
+        method(card, 0x600 + 0x40 * card->output.sor, route) && (!card->visible || displayG84(card, TRUE));
 }
 
 BOOL displayG84(struct G84Card* card, BOOL enabled)
 {
+    if (card->clock) {
+        // Commit the scanout surface and its color lookup table together.
+        // A blank head has neither DMA context bound.
+        if (!headMethod(card, 0x840, enabled ? 0xc0000000 : 0) ||
+            !headMethod(card, 0x844, enabled ? card->lut >> 8 : 0) || !headMethod(card, 0x85c, enabled ? 1 : 0) ||
+            !headMethod(card, 0x874, enabled ? 1 : 0) || !method(card, 0x80, 0)) {
+            return FALSE;
+        }
+    }
     card->visible = enabled;
-    return !card->clock || (headMethod(card, 0x874, enabled ? 1 : 0) && method(card, 0x80, 0));
+    return TRUE;
 }
 
 BOOL panG84(struct G84Card* card, ULONG offset, ULONG pitch, UWORD width, UWORD height, UWORD x, UWORD y)
 {
     return card->clock && !(offset & 255) && headMethod(card, 0x860, offset >> 8) &&
         headMethod(card, 0x868, pair(width, height)) && headMethod(card, 0x86c, pitch | 0x100000) &&
-        headMethod(card, 0x8c0, pair(x, y)) && method(card, 0x80, 0);
+        headMethod(card, 0x8c0, pair(x, y)) && (!card->visible || method(card, 0x80, 0));
 }
 
 BOOL blankG84(struct G84Card* card)
