@@ -94,7 +94,7 @@ static BOOL saveProm(struct ExecBase* SysBase, struct DosLibrary* DOSBase, const
                     (ULONG)init.script_table, (ULONG)init.scripts, (ULONG)init.group, (ULONG)init.groups);
                 unsigned failure;
                 if (runG84Post(image, size, strap, NULL, &failure)) {
-                    PutStr("Boot scripts decoded through the final script.\n");
+                    PutStr("Boot scripts and requested PLL settings validated.\n");
                 } else {
                     Printf((CONST_STRPTR) "Cannot decode boot scripts at ROM offset %04lx.\n", (ULONG)failure);
                 }

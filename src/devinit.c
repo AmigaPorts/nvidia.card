@@ -37,13 +37,19 @@ bool describeG84Init(const uint8_t* image, unsigned size, unsigned strap, struct
         struct G84Init init = {0};
         for (unsigned i = 0; i < count; ++i) {
             const uint8_t* token = header + length + i * stride;
-            if (token[0] != 'I' && token[0] != 'M') {
+            if (token[0] != 'I' && token[0] != 'M' && token[0] != 'C') {
                 continue;
             }
 
             unsigned bytes = readWord(token + 2);
             unsigned offset = readWord(token + 4);
             if (!offset) {
+                continue;
+            }
+            if (token[0] == 'C') {
+                if (token[1] == 1 && bytes >= 10 && offset < size && bytes <= size - offset) {
+                    init.pll_table = readWord(image + offset + 8);
+                }
                 continue;
             }
             if (token[1] != 1 || offset >= size || bytes > size - offset) {

@@ -27,6 +27,7 @@ unsigned copyG84Prom(const struct NvidiaRegisters* registers, void (*write32)(vo
 struct G84Init {
     unsigned script_table;
     unsigned scripts;
+    unsigned pll_table;
     unsigned conditions;
     unsigned macros;
     unsigned last_script;
@@ -35,3 +36,10 @@ struct G84Init {
 };
 
 bool describeG84Init(const uint8_t* image, unsigned size, unsigned strap, struct G84Init* result);
+
+struct G84PllProgram {
+    uint32_t mask, control, coefficient;
+};
+
+bool calculateG84BootPll(
+    const uint8_t* image, unsigned size, unsigned table, uint32_t reg, uint32_t khz, struct G84PllProgram* program);

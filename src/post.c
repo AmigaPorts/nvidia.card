@@ -135,15 +135,40 @@ static bool operation(struct Post* post, const uint8_t* p)
             }
             break;
         }
+        case 0x4a: { // IO_RESTRICT_PLL2
+            uint32_t reg = dword(p + 7);
+            unsigned first = 0, end = p[6];
+            if (io) {
+                if (!active) {
+                    return true;
+                }
+                first = (io->read_index(ctx, word(p + 1), p[3]) & p[4]) >> (p[5] < 8 ? p[5] : 8);
+                if (first >= end) {
+                    return true;
+                }
+                end = first + 1;
+            }
+            for (unsigned i = first; i < end; ++i) {
+                uint32_t khz = dword(p + 11 + 4 * i);
+                if (i > first && khz == dword(p + 7 + 4 * i)) {
+                    continue;
+                }
+                struct G84PllProgram clock;
+                if (!calculateG84BootPll(post->image, post->size, post->init.pll_table, reg, khz, &clock)) {
+                    return false;
+                }
+                if (active) {
+                    io->write(ctx, reg, (io->read(ctx, reg) & ~clock.mask) | clock.control);
+                    io->write(ctx, reg + 4, clock.coefficient);
+                }
+            }
+            break;
+        }
         case 0x32: // IO_RESTRICT_PROG
-        case 0x4a: // IO_RESTRICT_PLL2
             if (active) {
                 unsigned index = (io->read_index(ctx, word(p + 1), p[3]) & p[4]) >> (p[5] < 8 ? p[5] : 8);
                 if (index < p[6]) {
                     uint32_t data = dword(p + 11 + 4 * index);
-                    if (*p == 0x4a) {
-                        return io->pll(ctx, dword(p + 7), data);
-                    }
                     io->write(ctx, dword(p + 7), data);
                 }
             }
@@ -303,7 +328,7 @@ bool runG84Post(const uint8_t* image, unsigned size, unsigned strap, const struc
     bool ok = describeG84Init(image, size, strap, &post.init) && bootScripts(&post);
     if (ok && io) {
         post.io = io;
-        ok = io->read && io->write && io->read_index && io->write_index && io->port_mask && io->pll && io->gpio_reset &&
+        ok = io->read && io->write && io->read_index && io->write_index && io->port_mask && io->gpio_reset &&
             io->delay && bootScripts(&post);
     }
     if (!ok && failure) {

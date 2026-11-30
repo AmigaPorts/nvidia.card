@@ -8,7 +8,7 @@ struct Bus {
     struct {
         uint32_t reg, value;
     } words[512];
-    unsigned count, writes, clocks, resets;
+    unsigned count, writes, resets;
     uint8_t cr[256], misc;
 };
 
@@ -59,14 +59,6 @@ static bool maskPort(void* context, unsigned port, uint8_t preserve, uint8_t val
     return true;
 }
 
-static bool clockRequest(void* context, uint32_t reg, uint32_t khz)
-{
-    struct Bus* bus = context;
-    assert(reg && khz);
-    ++bus->clocks;
-    return true;
-}
-
 static bool resetGpio(void* context)
 {
     ++((struct Bus*)context)->resets;
@@ -79,10 +71,58 @@ static void delay(void* context, unsigned us)
     (void)us;
 }
 
+static void testBootClock(const struct G84PostIo* io, struct Bus* bus)
+{
+    uint8_t image[256] = {0};
+    const uint8_t bit[] = {0xff, 0xb8, 'B', 'I', 'T', 0, 0, 1, 12, 6, 3, 0};
+    const uint8_t tokens[] = {'I', 1, 2, 0, 32, 0, 'M', 1, 5, 0, 40, 0, 'C', 1, 10, 0, 48, 0};
+    const uint8_t write[] = {0x7a, 8, 0x40, 0, 0, 0xfe, 0xff, 0xff, 0xff};
+    const uint8_t pll[] = {0x4a, 0xd4, 3, 0x88, 1, 0, 2, 8, 0x40, 0, 0};
+    const uint8_t frequencies[] = {0x60, 0xae, 0x0a, 0, 0xd0, 0xdd, 0x06, 0};
+    const uint8_t header[] = {0x21, 4, 35, 1};
+    const uint8_t vco[] = {8, 0x40, 0, 0, 0x26, 2, 0x4c, 4};
+    const uint8_t inputs[] = {14, 0, 0, 0, 75, 0, 0, 0};
+    const uint8_t divisors[] = {8, 255, 1, 255, 1, 1, 1, 1, 0, 7, 3};
+    const uint8_t reference[] = {0xe0, 0xa5, 1, 0};
+
+    memcpy(image, bit, sizeof(bit));
+    memcpy(image + 12, tokens, sizeof(tokens));
+    image[32] = 64;
+    image[42] = 1;
+    image[56] = 160;
+    image[64] = 80;
+    memcpy(image + 80, write, sizeof(write));
+    memcpy(image + 89, pll, sizeof(pll));
+    memcpy(image + 100, frequencies, sizeof(frequencies));
+    image[108] = 0x71;
+
+    memcpy(image + 160, header, sizeof(header));
+    memcpy(image + 164, vco, sizeof(vco));
+    memcpy(image + 176, inputs, sizeof(inputs));
+    memcpy(image + 184, divisors, sizeof(divisors));
+    memcpy(image + 195, reference, sizeof(reference));
+    for (unsigned i = 0; i < 11; ++i) {
+        image[11] -= image[i];
+    }
+    unsigned failure;
+    assert(runG84Post(image, sizeof(image), 0, io, &failure));
+    assert(readReg(bus, 0x4008) == 0xfe18fffe && readReg(bus, 0x400c) == 0x0d02);
+    bus->cr[0x88] = 1;
+    assert(runG84Post(image, sizeof(image), 0, io, &failure));
+    assert(readReg(bus, 0x4008) == 0xfe59fffe && readReg(bus, 0x400c) == 0x1903);
+
+    // Reject an invalid alternate frequency before touching any register.
+    bus->cr[0x88] = 0;
+    image[107] = 255;
+    bus->writes = 0;
+    assert(!runG84Post(image, sizeof(image), 0, io, &failure));
+    assert(failure == 89 && bus->writes == 0);
+}
+
 int main(int argc, char** argv)
 {
     struct Bus bus = {0};
-    struct G84PostIo io = {&bus, readReg, writeReg, readIndex, writeIndex, maskPort, clockRequest, resetGpio, delay};
+    struct G84PostIo io = {&bus, readReg, writeReg, readIndex, writeIndex, maskPort, resetGpio, delay};
     unsigned failure = 0;
     /* BIT I/M directory, script table, MMIO condition, main, subroutine and final script. */
     uint8_t image[160] = {
@@ -186,6 +226,8 @@ int main(int argc, char** argv)
     assert(!runG84Post(image, sizeof(image), 0, &io, &failure));
     assert(bus.writes == 0 && failure == 112);
 
+    testBootClock(&io, &bus);
+
     if (argc == 2) {
         static uint8_t rom[G84_PROM_SIZE];
         FILE* file = fopen(argv[1], "rb");
@@ -200,8 +242,8 @@ int main(int argc, char** argv)
                 fprintf(stderr, "strap %u: failed at %#x\n", strap, failure);
                 return 1;
             }
-            printf("strap %u: %u MMIO writes, %u clocks, %u GPIO resets; 0x1008a0 = %08x\n", strap, bus.writes - 1,
-                bus.clocks, bus.resets, readReg(&bus, 0x1008a0));
+            printf("strap %u: %u MMIO writes, %u GPIO resets; 0x1008a0 = %08x\n", strap, bus.writes - 1, bus.resets,
+                readReg(&bus, 0x1008a0));
         }
     }
     return 0;
