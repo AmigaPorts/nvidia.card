@@ -344,6 +344,20 @@ static BOOL headMethod(struct G84Card* card, ULONG addr, ULONG value)
     return method(card, addr + 0x400 * card->head, value);
 }
 
+BOOL switchG84Output(struct G84Card* card, BOOL enabled)
+{
+    ULONG sor = 0x61c000 + 0x800 * card->output.sor;
+
+    if (!waitBits(card, sor + 4, 0x80000000, 0)) {
+        return FALSE;
+    }
+    ULONG power = read32(card, sor + 4);
+    if ((power & 1) != (ULONG)!!enabled) {
+        write32(card, sor + 4, (power & ~1UL) | 0x80000000 | !!enabled);
+    }
+    return waitBits(card, sor + 0x30, 0x10000000, 0);
+}
+
 BOOL startG84(struct G84Card* card)
 {
     struct Library* PCIEBase = card->pci.library;
@@ -388,16 +402,11 @@ BOOL startG84(struct G84Card* card)
     if (!waitBits(card, 0x610200, 0x40000000, 0x40000000)) {
         goto failed;
     }
-    ULONG sor = 0x61c000 + 0x800 * card->output.sor;
     if (!(read32(card, 0x610b74 + 8 * card->output.sor) & 3) && !transmitterScript(card, card->scripts[0].init)) {
         goto failed;
     }
 
-    if (!waitBits(card, sor + 4, 0x80000000, 0)) {
-        goto failed;
-    }
-    write32(card, sor + 4, read32(card, sor + 4) | 0x80000001);
-    if (!waitBits(card, sor + 0x30, 0x10000000, 0)) {
+    if (!switchG84Output(card, !(card->board->Flags & BIF_INDISPLAYCHAIN) || card->board->MoniSwitch)) {
         goto failed;
     }
     for (unsigned i = 0; i <= 256; ++i) {

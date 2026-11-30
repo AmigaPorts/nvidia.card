@@ -181,10 +181,13 @@ static BOOL setDisplay(struct BoardInfo* board asm("a0"), BOOL enabled asm("d0")
 
 static BOOL setSwitch(struct BoardInfo* board asm("a0"), BOOL enabled asm("d0"))
 {
-    // The external DVI connector is independent of the onboard VGA signal.
-    (void)board;
-    (void)enabled;
-    return TRUE;
+    BOOL previous = board->MoniSwitch;
+    struct G84Card* card = (APTR)board->CardData[0];
+
+    if (!(board->Flags & BIF_INDISPLAYCHAIN) || switchG84Output(card, enabled)) {
+        board->MoniSwitch = !!enabled;
+    }
+    return previous;
 }
 
 static LONG resolveClock(struct BoardInfo* board asm("a0"), struct ModeInfo* mode asm("a1"), ULONG requested asm("d0"),
@@ -306,8 +309,7 @@ static BOOL initCard(
     board->GraphicsControllerType = GCT_Unknown;
     board->PaletteChipType = PCT_Unknown;
     board->BitsPerCannon = 8;
-    board->Flags &=
-        ~(0xffffUL | BIF_HIRESSPRITE | BIF_INDISPLAYCHAIN | BIF_SYSTEM2SCREENBLITS | BIF_PALETTESWITCH | BIF_DACSWITCH);
+    board->Flags &= ~(0xffffUL | BIF_HIRESSPRITE | BIF_SYSTEM2SCREENBLITS | BIF_PALETTESWITCH | BIF_DACSWITCH);
     board->Flags |= BIF_GRANTDIRECTACCESS;
     board->RGBFormats = RGBFF_R5G6B5PC | RGBFF_B8G8R8A8;
     board->SoftSpriteFlags = board->RGBFormats;
@@ -336,6 +338,9 @@ static BOOL initCard(
     board->GetVSyncState = syncState;
     card->visible = TRUE;
     publishEdid(card, base->card.ExecBase, board->BoardNum);
+    if (board->Flags & BIF_INDISPLAYCHAIN) {
+        setSwitch(board, FALSE);
+    }
     card->initialized = TRUE;
     return TRUE;
 }

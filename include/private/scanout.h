@@ -34,5 +34,6 @@ BOOL startG84(struct G84Card* card);
 BOOL programG84(struct G84Card* card, struct ModeInfo* mode);
 BOOL panG84(struct G84Card* card, ULONG offset, ULONG pitch, UWORD width, UWORD height, UWORD x, UWORD y);
 BOOL displayG84(struct G84Card* card, BOOL enabled);
+BOOL switchG84Output(struct G84Card* card, BOOL enabled);
 BOOL blankG84(struct G84Card* card);
 void waitG84(struct G84Card* card, BOOL end);
