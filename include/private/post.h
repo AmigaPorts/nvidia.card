@@ -10,7 +10,6 @@ struct G84PostIo {
     uint8_t (*read_index)(void* context, unsigned port, unsigned index);
     void (*write_index)(void* context, unsigned port, unsigned index, uint8_t value);
     bool (*port_mask)(void* context, unsigned port, uint8_t preserve, uint8_t value);
-    bool (*gpio_reset)(void* context);
     void (*delay)(void* context, unsigned microseconds);
 };
 

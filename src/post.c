@@ -3,6 +3,7 @@
  * Copyright 2012 Red Hat Inc. (see COPYING.MIT)
  * Boot opcode semantics based on Nouveau nvkm/subdev/bios/init.c,
  * NetBSD nouveau_nvkm_subdev_bios_init.c revision 1.3 (Ben Skeggs).
+ * G84 GPIO drive and mode fields: Nouveau gpio/nv50.c at fe6ff8d5d675c017, same license.
  */
 #include "post.h"
 #include <stddef.h>
@@ -88,6 +89,54 @@ static uint32_t shift(uint32_t value, unsigned bits)
     return bits < 32 ? value >> bits : bits > 224 ? value << (256 - bits) : 0;
 }
 
+static void updateBits(const struct G84PostIo* io, uint32_t reg, uint32_t mask, uint32_t value)
+{
+    io->write(io->context, reg, (io->read(io->context, reg) & ~mask) | value);
+}
+
+static bool resetGpio(const struct Post* post)
+{
+    if (post->size < 0x38) {
+        return false;
+    }
+    unsigned dcb = word(post->image + 0x36);
+    const uint8_t* header = record(post, dcb, 0, 12);
+    if (!header || header[0] != 0x40 || header[1] < 12 || header[1] > post->size - dcb ||
+        dword(header + 6) != 0x4edcbdcb) {
+        return false;
+    }
+    unsigned table = word(header + 10);
+    if (!table) {
+        return true;
+    }
+    const uint8_t* gpio = record(post, table, 0, 4);
+    if (!gpio || gpio[0] != 0x40 || gpio[1] < 4 || gpio[3] < 4 ||
+        (unsigned)gpio[1] + gpio[2] * gpio[3] > post->size - table) {
+        return false;
+    }
+    if (!post->io || !post->enabled) {
+        return true;
+    }
+
+    static const uint32_t drive[] = {0xe104, 0xe108, 0xe280, 0xe284};
+    for (unsigned i = 0; i < gpio[2]; ++i) {
+        const uint8_t* entry = gpio + gpio[1] + i * gpio[3];
+        if (entry[1] == 0xff) {
+            continue;
+        }
+        unsigned line = entry[0] & 31;
+        unsigned flags = entry[3];
+        unsigned logic = (flags >> ((flags & 1) ? 5 : 3)) & 3;
+        unsigned shift = (line & 7) * 4;
+        updateBits(post->io, drive[line >> 3], 3u << shift, (logic ^ 2u) << shift);
+
+        unsigned bit = line & 15;
+        uint32_t mode = ((flags >> 1) & 1u) | ((flags & 4u) << 14);
+        updateBits(post->io, line < 16 ? 0xe100 : 0xe28c, 0x10001u << bit, mode << bit);
+    }
+    return true;
+}
+
 static bool operation(struct Post* post, const uint8_t* p)
 {
     const struct G84PostIo* io = post->io;
@@ -158,7 +207,7 @@ static bool operation(struct Post* post, const uint8_t* p)
                     return false;
                 }
                 if (active) {
-                    io->write(ctx, reg, (io->read(ctx, reg) & ~clock.mask) | clock.control);
+                    updateBits(io, reg, clock.mask, clock.control);
                     io->write(ctx, reg + 4, clock.coefficient);
                 }
             }
@@ -248,7 +297,7 @@ static bool operation(struct Post* post, const uint8_t* p)
             }
             break;
         case 0x8e: // GPIO
-            return !active || io->gpio_reset(ctx);
+            return resetGpio(post);
         case 0x63: // COMPUTE_MEM has no meminit callback on NV50/G84.
             break;
         default:
@@ -328,8 +377,8 @@ bool runG84Post(const uint8_t* image, unsigned size, unsigned strap, const struc
     bool ok = describeG84Init(image, size, strap, &post.init) && bootScripts(&post);
     if (ok && io) {
         post.io = io;
-        ok = io->read && io->write && io->read_index && io->write_index && io->port_mask && io->gpio_reset &&
-            io->delay && bootScripts(&post);
+        ok = io->read && io->write && io->read_index && io->write_index && io->port_mask && io->delay &&
+            bootScripts(&post);
     }
     if (!ok && failure) {
         *failure = post.offset;

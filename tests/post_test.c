@@ -8,7 +8,7 @@ struct Bus {
     struct {
         uint32_t reg, value;
     } words[512];
-    unsigned count, writes, resets;
+    unsigned count, writes;
     uint8_t cr[256], misc;
 };
 
@@ -56,12 +56,6 @@ static bool maskPort(void* context, unsigned port, uint8_t preserve, uint8_t val
     assert(port == 0x3c3);
     struct Bus* bus = context;
     bus->misc = (bus->misc & preserve) | value;
-    return true;
-}
-
-static bool resetGpio(void* context)
-{
-    ++((struct Bus*)context)->resets;
     return true;
 }
 
@@ -119,13 +113,45 @@ static void testBootClock(const struct G84PostIo* io, struct Bus* bus)
     assert(failure == 89 && bus->writes == 0);
 }
 
+static void testGpio(uint8_t* image, unsigned size, const struct G84PostIo* io, struct Bus* bus)
+{
+    // Two active lines use different register banks. The middle entry is unused.
+    const uint8_t table[] = {0x40, 4, 3, 4, 7, 1, 0, 0x1c, 8, 0xff, 0, 0, 31, 2, 0, 0x63};
+    image[0x36] = 144;
+    image[144] = 0x40;
+    image[145] = 12;
+    image[150] = 0xcb;
+    image[151] = 0xbd;
+    image[152] = 0xdc;
+    image[153] = 0x4e;
+    image[154] = 164;
+    memcpy(image + 164, table, sizeof(table));
+    image[80] = 0x8e;
+    image[81] = 0x71;
+    image[46] = 0;
+
+    writeReg(bus, 0xe104, UINT32_MAX);
+    writeReg(bus, 0xe28c, UINT32_MAX);
+    bus->writes = 0;
+    unsigned failure;
+    assert(runG84Post(image, size, 0, io, &failure));
+    assert(bus->writes == 4);
+    assert(readReg(bus, 0xe104) == 0xdfffffff && readReg(bus, 0xe100) == 0x00800000);
+    assert(readReg(bus, 0xe284) == 0x10000000 && readReg(bus, 0xe28c) == 0x7fffffff);
+
+    bus->writes = 0;
+    image[166] = 250;
+    assert(!runG84Post(image, size, 0, io, &failure));
+    assert(failure == 80 && !bus->writes);
+}
+
 int main(int argc, char** argv)
 {
     struct Bus bus = {0};
-    struct G84PostIo io = {&bus, readReg, writeReg, readIndex, writeIndex, maskPort, resetGpio, delay};
+    struct G84PostIo io = {&bus, readReg, writeReg, readIndex, writeIndex, maskPort, delay};
     unsigned failure = 0;
     /* BIT I/M directory, script table, MMIO condition, main, subroutine and final script. */
-    uint8_t image[160] = {
+    uint8_t image[192] = {
         0xff,
         0xb8,
         'B',
@@ -226,6 +252,7 @@ int main(int argc, char** argv)
     assert(!runG84Post(image, sizeof(image), 0, &io, &failure));
     assert(bus.writes == 0 && failure == 112);
 
+    testGpio(image, sizeof(image), &io, &bus);
     testBootClock(&io, &bus);
 
     if (argc == 2) {
@@ -242,8 +269,7 @@ int main(int argc, char** argv)
                 fprintf(stderr, "strap %u: failed at %#x\n", strap, failure);
                 return 1;
             }
-            printf("strap %u: %u MMIO writes, %u GPIO resets; 0x1008a0 = %08x\n", strap, bus.writes - 1, bus.resets,
-                readReg(&bus, 0x1008a0));
+            printf("strap %u: %u MMIO writes; 0x1008a0 = %08x\n", strap, bus.writes - 1, readReg(&bus, 0x1008a0));
         }
     }
     return 0;
