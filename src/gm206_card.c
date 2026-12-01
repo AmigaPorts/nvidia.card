@@ -56,7 +56,7 @@ struct Gm206Card {
     struct Gm206Blob gr_files[GM206_GR_FILE_COUNT];
     struct SignalSemaphore engine_lock;
     uint32_t userd;
-    BOOL ce_ready, fill_ready, gr_ready, gr_config_valid;
+    BOOL ce_ready, fill_ready, gr_ready, overlap_ready, gr_config_valid;
     struct Gm206Output output;
     struct Gm206DisplayDirectory directory;
     struct NvidiaMode mode;
@@ -185,6 +185,39 @@ static void reserveEngines(struct Gm206Card* card, struct Gm206VramRange* displa
     card->userd = first + acr + ce;
 }
 
+static BOOL completeGraphics(struct Gm206Card* card, enum Gm206Submit status);
+
+static enum Gm206Submit copyOverlap(struct Gm206Card* card, const struct Gm206Surface* src,
+    const struct Gm206Surface* dst, struct Gm206Rect rect, unsigned dx, unsigned dy, bool initialize)
+{
+    uint32_t packet[GM206_2D_INIT_WORDS + GM206_2D_COPY_WORDS + 7];
+    unsigned count = 0;
+    if (initialize) {
+        if (!encodeGm2062dInit(packet, GM206_2D_INIT_WORDS)) {
+            return GM206_NOT_SUBMITTED;
+        }
+        count = GM206_2D_INIT_WORDS;
+    }
+    if (!encodeGm206Copy(src, dst, rect, dx, dy, packet + count, GM206_2D_COPY_WORDS)) {
+        return GM206_NOT_SUBMITTED;
+    }
+    count += GM206_2D_COPY_WORDS;
+
+    // Finish the 902D copy before the B197 subchannel releases the queue fence.
+    struct Gm206Queue* queue = &card->gr_queue;
+    uint32_t seq = nextGm206Sequence(queue);
+    packet[count++] = 0x20010000 | (GM206_2D_SUBCHANNEL << 13) | (0x110 >> 2);
+    packet[count++] = 0;
+    packet[count++] = 0x20040000 | (0x1b00 >> 2);
+    packet[count++] = queue->fence_va >> 32;
+    packet[count++] = queue->fence_va;
+    packet[count++] = seq;
+    packet[count++] = 0x1000f010;
+
+    enum Gm206Submit result = submitGm206Queue(queue, packet, count, seq);
+    return completeGraphics(card, result) ? GM206_COMPLETED : result;
+}
+
 static BOOL verifyGraphics(struct Gm206Card* card)
 {
     enum { OFFSET = 0x30000, WIDTH = 64, HEIGHT = 8, PITCH = WIDTH * 4, BYTES = PITCH * HEIGHT };
@@ -274,6 +307,36 @@ static BOOL prepareVertexStream(struct Gm206Card* card)
     return TRUE;
 }
 
+static BOOL verifyOverlap(struct Gm206Card* card)
+{
+    enum { OFFSET = 0x30000, WIDTH = 64, HEIGHT = 8, PITCH = WIDTH * 4, BYTES = PITCH * HEIGHT };
+    struct Gm206GrContext* ctx = &card->gr_context;
+    struct Gm206Surface surface = {ctx->scratch_va + OFFSET, BYTES, PITCH, WIDTH, HEIGHT, GM206_A8R8G8B8};
+    struct Gm206Rect rect = {1, 2, 5, 4};
+    uint32_t first = ctx->scratch + OFFSET;
+    for (unsigned y = 0; y < HEIGHT; ++y) {
+        for (unsigned x = 0; x < 8; ++x) {
+            writeVram(card, first + y * PITCH + x * 4, 0x4ab60000 | (y * 8 + x));
+        }
+    }
+    if (copyOverlap(card, &surface, &surface, rect, 2, 3, true) != GM206_COMPLETED) {
+        return FALSE;
+    }
+
+    for (unsigned y = 0; y < HEIGHT; ++y) {
+        for (unsigned x = 0; x < 8; ++x) {
+            unsigned pixel = y * 8 + x;
+            if (x >= 2 && x < 7 && y >= 3 && y < 7) {
+                pixel -= 9;
+            }
+            if (readVram(card, first + y * PITCH + x * 4) != (0x4ab60000 | pixel)) {
+                return FALSE;
+            }
+        }
+    }
+    return TRUE;
+}
+
 static void openEngines(struct Gm206Card* card)
 {
     struct Gm206HdmiIo* io = &card->output.display;
@@ -295,6 +358,7 @@ static void openEngines(struct Gm206Card* card)
         uploadGm206TexturePrograms(&card->memory, card->gr_context.scratch + TEXTURE_PROGRAM) &&
         prepareVertexStream(card)) {
         card->gr_ready = openGm206GrQueue(&card->gr_queue, &card->fifo, &card->gr_context) && verifyGraphics(card);
+        card->overlap_ready = card->gr_ready && verifyOverlap(card);
         if (!card->gr_ready && card->gr_queue.fifo && !closeGm206Queue(&card->gr_queue)) {
             abortGm206GrQueue(&card->gr_queue);
         }
@@ -1244,8 +1308,18 @@ static BOOL copyPixels(struct Gm206Card* card, struct RenderInfo* source, struct
     enum Gm206Submit result = GM206_NOT_SUBMITTED;
     if (card->ce_ready) {
         struct Gm206Rect rect = {.x = sx, .y = sy, .width = width, .height = height};
-        result = copyGm206Ce(&card->ce, &src, &dst, rect, dx, dy);
-        finishDrawing(card, result);
+        // For small copies the shorter CE submission costs less than switching to 902D.
+        ULONG transfer_bytes = (ULONG)width * height * (format == RGBFB_R5G6B5PC ? 2 : 4);
+        if (card->gr_ready && card->overlap_ready && transfer_bytes >= 64 * 1024 &&
+            src.address == dst.address && src.pitch == dst.pitch &&
+            sx < dx + width && dx < sx + width && sy < dy + height && dy < sy + height) {
+            // Moving overlapping pixels uses the 2D engine's ordered traversal.
+            result = copyOverlap(card, &src, &dst, rect, dx, dy, false);
+        }
+        if (result == GM206_NOT_SUBMITTED) {
+            result = copyGm206Ce(&card->ce, &src, &dst, rect, dx, dy);
+            finishDrawing(card, result);
+        }
     }
     ReleaseSemaphore(&card->engine_lock);
     return result != GM206_NOT_SUBMITTED;
