@@ -60,4 +60,33 @@ static inline BOOL nvidiaDrawProgram(struct Library* card, const struct NvidiaPr
         LP1(0x4e, BOOL, DrawProgram, const struct NvidiaProgramDraw*, draw, a0, , card);
 }
 
+/* RGBA8 bytes in card memory. Wrap and filter fields use public GL enums. */
+struct NvidiaSampler2D {
+    APTR rgba;
+    ULONG pitch;
+    UWORD width, height;
+    UWORD wrap_s, wrap_t, min_filter, mag_filter;
+};
+
+/* Each stage's dense array follows its own sampler indices in the linked image. */
+struct NvidiaProgramSamplers {
+    const struct NvidiaSampler2D* vertex;
+    const struct NvidiaSampler2D* fragment;
+    UWORD vertex_count, fragment_count;
+};
+
+static inline BOOL nvidiaHasSamplerInterface(const struct Library* card)
+{
+    return card && (card->lib_Version > 1 || (card->lib_Version == 1 && card->lib_Revision >= 4)) &&
+        card->lib_NegSize >= 84;
+}
+
+static inline BOOL nvidiaDrawSampledProgram(struct Library* card, const struct NvidiaProgramDraw* draw,
+    const struct NvidiaProgramSamplers* samplers)
+{
+    return nvidiaHasSamplerInterface(card) &&
+        LP2(0x54, BOOL, DrawSampledProgram, const struct NvidiaProgramDraw*, draw, a0,
+            const struct NvidiaProgramSamplers*, samplers, a1, , card);
+}
+
 #endif

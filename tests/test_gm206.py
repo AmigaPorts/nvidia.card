@@ -9,7 +9,7 @@ import tempfile
 root = Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory(prefix="nvidia-gm206-") as directory:
     for source in (
-        "program", "gm206", "gm206_2d", "gm206_ce", "gm206_vm", "gm206_hdmi", "gm206_firmware", "gm206_gr_firmware",
+        "program", "gm206_program_layout", "gm206", "gm206_2d", "gm206_ce", "gm206_vm", "gm206_hdmi", "gm206_firmware", "gm206_gr_firmware",
         "gm206_acr", "gm206_gr", "gm206_grctx", "gm206_3d", "gm206_texture",
         "gm206_vram", "gm206_channel", "gm206_output", "gm206_post", "display_mode", "g84", "devinit", "pll", "post",
     ):

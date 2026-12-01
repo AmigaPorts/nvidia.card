@@ -50,6 +50,32 @@ static uint32_t method(unsigned address, unsigned count)
     return UINT32_C(0x20000000) | count << 16 | address >> 2;
 }
 
+unsigned encodeGm206SamplerPools(uint64_t image, uint64_t sampler, uint32_t* words, unsigned capacity)
+{
+    const uint64_t limit = UINT64_C(1) << 40;
+    if (!words || ((image | sampler) & 511) || image > limit - 1024 || sampler > limit - 1024) {
+        return 0;
+    }
+
+    /* Each stage owns 16 descriptors. Linked mode selects the sampler from the
+     * image index. The selected stage's CB1 supplies that index for TEX. */
+    const uint32_t packet[] = {
+        method(0x0f10, 1), 1,
+        method(0x1574, 3), (uint32_t)(image >> 32), (uint32_t)image, 31,
+        method(0x155c, 3), (uint32_t)(sampler >> 32), (uint32_t)sampler, 31,
+        method(0x1234, 1), 1, method(0x2608, 1), 1,
+        method(0x1330, 1), 0, method(0x1334, 1), 0, method(0x1338, 1), 0
+    };
+    unsigned size = sizeof(packet) / sizeof(*packet);
+    if (capacity < size) {
+        return 0;
+    }
+    for (unsigned i = 0; i < size; ++i) {
+        words[i] = packet[i];
+    }
+    return size;
+}
+
 unsigned encodeGm206ProgramBinding(const struct Gm206ProgramLayout* layout,
     uint64_t base, unsigned vertex_registers, unsigned fragment_registers,
     const struct Gm206UniformBinding* uniforms, unsigned count, uint32_t* words,

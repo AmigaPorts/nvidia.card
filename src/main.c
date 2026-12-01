@@ -481,11 +481,17 @@ static void deleteProgram(struct NvidiaProgramHandle* program asm("a0"), struct 
 
 static BOOL drawProgram(const struct NvidiaProgramDraw* draw asm("a0"), struct NvidiaBase* base asm("a6"))
 {
-    return drawGm206Program(&base->gm206_boards, draw);
+    return drawGm206Program(&base->gm206_boards, draw, NULL);
+}
+
+static BOOL drawSampledProgram(const struct NvidiaProgramDraw* draw asm("a0"),
+    const struct NvidiaProgramSamplers* samplers asm("a1"), struct NvidiaBase* base asm("a6"))
+{
+    return samplers && drawGm206Program(&base->gm206_boards, draw, samplers);
 }
 
 static const APTR functions[] = {
     openLib, closeLib, expungeLib, reserved, findCard, initCard, drawTriangles, drawingBoard, render,
-    programTarget, createProgram, deleteProgram, drawProgram, (APTR)-1
+    programTarget, createProgram, deleteProgram, drawProgram, drawSampledProgram, (APTR)-1
 };
 static const ULONG init_table[] = {sizeof(struct NvidiaBase), (ULONG)functions, 0, (ULONG)initLib};

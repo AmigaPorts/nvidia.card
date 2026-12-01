@@ -111,7 +111,8 @@ static bool uniformFits(uint32_t offset, uint32_t slots, uint32_t bytes)
         (!(offset & 15) && offset <= bytes && slots <= (bytes - offset) / 16);
 }
 
-static bool validSymbol(const struct NvidiaProgram* program, uint32_t index, uint32_t strings_size)
+static bool validSymbol(const struct NvidiaProgram* program, uint32_t index, uint32_t strings_size,
+    struct NvidiaProgramSymbol* symbol)
 {
     const uint8_t* row = program->symbols + index * SYMBOL_BYTES;
     uint32_t name = readWord(row + 4);
@@ -123,25 +124,33 @@ static bool validSymbol(const struct NvidiaProgram* program, uint32_t index, uin
         ++name;
     }
 
-    struct NvidiaProgramSymbol symbol;
-    getNvidiaProgramSymbol(program, index, &symbol);
-    unsigned slots = elementSlots(symbol.type);
-    if (name == strings_size || !slots || !symbol.array_size ||
-        symbol.array_size > UINT32_MAX / slots || symbol.location > INT32_MAX) {
+    getNvidiaProgramSymbol(program, index, symbol);
+    if (symbol->kind == NVIDIA_SAMPLER) {
+        return name < strings_size && symbol->type == 0x8b5e && /* GL_SAMPLER_2D */
+            symbol->array_size && symbol->array_size <= 16 &&
+            symbol->location <= (uint32_t)INT32_MAX - (symbol->array_size - 1) &&
+            (symbol->vertex != UINT32_MAX || symbol->fragment != UINT32_MAX) &&
+            (symbol->vertex == UINT32_MAX || symbol->vertex <= 16 - symbol->array_size) &&
+            (symbol->fragment == UINT32_MAX || symbol->fragment <= 16 - symbol->array_size);
+    }
+
+    unsigned slots = elementSlots(symbol->type);
+    if (name == strings_size || !slots || !symbol->array_size ||
+        symbol->array_size > UINT32_MAX / slots || symbol->location > INT32_MAX) {
         return false;
     }
 
-    slots *= symbol.array_size;
-    if (symbol.kind == NVIDIA_ATTRIBUTE) {
-        return symbol.fragment == UINT32_MAX && symbol.vertex < 16 &&
-            slots <= 16 - symbol.vertex && symbol.location < 16 && slots <= 16 - symbol.location;
+    slots *= symbol->array_size;
+    if (symbol->kind == NVIDIA_ATTRIBUTE) {
+        return symbol->fragment == UINT32_MAX && symbol->vertex < 16 &&
+            slots <= 16 - symbol->vertex && symbol->location < 16 && slots <= 16 - symbol->location;
     }
 
-    return symbol.kind == NVIDIA_UNIFORM &&
-        symbol.array_size - 1 <= (uint32_t)INT32_MAX - symbol.location &&
-        (symbol.vertex != UINT32_MAX || symbol.fragment != UINT32_MAX) &&
-        uniformFits(symbol.vertex, slots, program->vertex.uniform_bytes) &&
-        uniformFits(symbol.fragment, slots, program->fragment.uniform_bytes);
+    return symbol->kind == NVIDIA_UNIFORM &&
+        symbol->array_size - 1 <= (uint32_t)INT32_MAX - symbol->location &&
+        (symbol->vertex != UINT32_MAX || symbol->fragment != UINT32_MAX) &&
+        uniformFits(symbol->vertex, slots, program->vertex.uniform_bytes) &&
+        uniformFits(symbol->fragment, slots, program->fragment.uniform_bytes);
 }
 
 bool readNvidiaProgram(const void* buffer, size_t size, struct NvidiaProgram* result)
@@ -178,9 +187,21 @@ bool readNvidiaProgram(const void* buffer, size_t size, struct NvidiaProgram* re
 
     program.symbols = data + ranges[2].offset;
     program.strings = (const char*)data + ranges[3].offset;
+    uint32_t used_vertex = 0, used_fragment = 0;
     for (uint32_t i = 0; i < program.symbol_count; ++i) {
-        if (!validSymbol(&program, i, ranges[3].size)) {
+        struct NvidiaProgramSymbol symbol;
+        if (!validSymbol(&program, i, ranges[3].size, &symbol)) {
             return false;
+        }
+        if (symbol.kind == NVIDIA_SAMPLER) {
+            uint32_t mask = (UINT32_C(1) << symbol.array_size) - 1;
+            uint32_t vertex = symbol.vertex == UINT32_MAX ? 0 : mask << symbol.vertex;
+            uint32_t fragment = symbol.fragment == UINT32_MAX ? 0 : mask << symbol.fragment;
+            if ((used_vertex & vertex) || (used_fragment & fragment)) {
+                return false;
+            }
+            used_vertex |= vertex;
+            used_fragment |= fragment;
         }
     }
 

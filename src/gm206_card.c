@@ -33,7 +33,9 @@
 enum {
     CLIP_PROGRAM = 0, TEXTURE_PROGRAM = 0x800,
     IMAGE_DESCRIPTORS = 0x1000, SAMPLER_DESCRIPTORS = 0x1200,
-    TEXTURE_HANDLES = 0x1400, VERTEX_DATA = 0x2000,
+    TEXTURE_HANDLES = 0x1400,
+    PROGRAM_IMAGES = 0x1000, PROGRAM_SAMPLERS = 0x1400,
+    VERTEX_HANDLES = 0x1800, FRAGMENT_HANDLES = 0x1900, VERTEX_DATA = 0x2000,
     VERTEX_BYTES = (NVIDIA_TRIANGLE_BATCH_MAX * 36 + 4095) & ~4095,
     VERTEX_ALLOCATION = VERTEX_BYTES + 4095
 };
@@ -42,6 +44,7 @@ struct NvidiaProgramHandle {
     struct NvidiaProgramHandle* next;
     APTR storage;
     uint32_t base, uniform[2], uniform_bytes[2], registers[2];
+    UBYTE sampler_count[2];
     struct Gm206ProgramLayout layout;
 };
 
@@ -1163,10 +1166,11 @@ BOOL drawGm206Triangles(struct List* boards, const struct G84DrawTarget* target,
 }
 
 static BOOL submitProgram(struct Gm206Card* card, const struct NvidiaProgramDraw* draw,
-    const struct Gm206Surface* tiled, struct Gm206Rect rect, struct Gm206GrState* gr);
+    const struct Gm206Surface* tiled, struct Gm206Rect rect, struct Gm206GrState* gr,
+    const struct NvidiaProgramSamplers* samplers);
 
 static BOOL renderCommand(struct Gm206Card* card, const struct G84RenderCommand* command,
-    const struct NvidiaProgramDraw* programmable)
+    const struct NvidiaProgramDraw* programmable, const struct NvidiaProgramSamplers* samplers)
 {
     const struct G84RenderState* state = command->state;
     const struct G84DrawTarget* target = &state->target;
@@ -1237,7 +1241,7 @@ static BOOL renderCommand(struct Gm206Card* card, const struct G84RenderCommand*
         gr.blend_color[i] = floatBits(state->blend_color[i]);
     }
     if (programmable) {
-        return submitProgram(card, programmable, &tiled, rect, &gr);
+        return submitProgram(card, programmable, &tiled, rect, &gr, samplers);
     }
     struct Gm206TextureBindings textures;
     if (state->textures[0].rgba) {
@@ -1286,7 +1290,7 @@ BOOL renderGm206(struct List* boards, const struct G84RenderCommand* command)
 
     struct ExecBase* SysBase = card->exec;
     ObtainSemaphore(&card->engine_lock);
-    BOOL ok = card->gr_ready && card->ce_ready && renderCommand(card, command, NULL);
+    BOOL ok = card->gr_ready && card->ce_ready && renderCommand(card, command, NULL, NULL);
     ReleaseSemaphore(&card->engine_lock);
     return ok;
 }
@@ -1472,6 +1476,17 @@ struct NvidiaProgramHandle* createGm206Program(struct List* boards, const struct
         FreeVec(program);
         return NULL;
     }
+    for (unsigned i = 0; i < image.symbol_count; ++i) {
+        struct NvidiaProgramSymbol symbol;
+        if (getNvidiaProgramSymbol(&image, i, &symbol) && symbol.kind == NVIDIA_SAMPLER) {
+            uint32_t slot[2] = {symbol.vertex, symbol.fragment};
+            for (unsigned stage = 0; stage < 2; ++stage) {
+                if (slot[stage] != UINT32_MAX && program->sampler_count[stage] < slot[stage] + symbol.array_size) {
+                    program->sampler_count[stage] = slot[stage] + symbol.array_size;
+                }
+            }
+        }
+    }
     program->layout = layout;
     program->uniform[0] = program->base + vertex_cb;
     program->uniform[1] = program->base + fragment_cb;
@@ -1533,8 +1548,80 @@ static unsigned encodeAttributes(uint32_t* words, unsigned slots, uint64_t addre
     return n;
 }
 
+/* Linked TIC/TSC indices are local to the descriptor pool, while the
+ * compiler addresses a separate CB1 handle table in each shader stage. */
+static BOOL describeSampler(struct Gm206Card* card, const struct NvidiaSampler2D* view,
+    struct Gm206TextureDescriptor* descriptor)
+{
+    uint32_t offset = (ULONG)view->rgba - (ULONG)card->board->MemoryBase;
+    if (!view->rgba || offset >= card->board->MemorySize ||
+        (view->min_filter != 0x2600 && view->min_filter != 0x2601) ||
+        (view->mag_filter != 0x2600 && view->mag_filter != 0x2601)) {
+        return FALSE;
+    }
+
+    struct Gm206Texture texture = {
+        .address = card->channel.pixels + offset, .bytes = card->board->MemorySize - offset,
+        .width = view->width, .height = view->height, .pitch = view->pitch,
+        .min_linear = view->min_filter == 0x2601, .mag_linear = view->mag_filter == 0x2601
+    };
+    if (!describeGm206Texture(&texture, descriptor)) {
+        return FALSE;
+    }
+
+    UWORD wrap[2] = {view->wrap_s, view->wrap_t};
+    for (unsigned i = 0; i < 2; ++i) {
+        unsigned field;
+        switch (wrap[i]) {
+            case 0x2901: field = 0; break; /* GL_REPEAT */
+            case 0x8370: field = 1; break; /* GL_MIRRORED_REPEAT */
+            case 0x812f: field = 2; break; /* GL_CLAMP_TO_EDGE */
+            default: return FALSE;
+        }
+        descriptor->sampler[0] |= field << (3 * i);
+    }
+    return TRUE;
+}
+
+static BOOL bindSamplers(struct Gm206Card* card, const struct NvidiaProgramHandle* program,
+    const struct NvidiaProgramSamplers* samplers, struct Gm206UniformBinding* uniforms, unsigned* count)
+{
+    if (!samplers) {
+        return !program->sampler_count[0] && !program->sampler_count[1];
+    }
+    const struct NvidiaSampler2D* views[2] = {samplers->vertex, samplers->fragment};
+    unsigned sizes[2] = {samplers->vertex_count, samplers->fragment_count};
+    struct Gm206GrContext* ctx = &card->gr_context;
+
+    for (unsigned stage = 0; stage < 2; ++stage) {
+        unsigned size = sizes[stage];
+        if (size != program->sampler_count[stage] || size > 16 || (size && !views[stage])) {
+            return FALSE;
+        }
+        unsigned handles = stage ? FRAGMENT_HANDLES : VERTEX_HANDLES;
+        for (unsigned i = 0; i < size; ++i) {
+            struct Gm206TextureDescriptor descriptor;
+            if (!describeSampler(card, &views[stage][i], &descriptor)) {
+                return FALSE;
+            }
+            unsigned index = 16 * stage + i;
+            for (unsigned j = 0; j < 8; ++j) {
+                writeVram(card, ctx->scratch + PROGRAM_IMAGES + 32 * index + 4 * j, descriptor.image[j]);
+                writeVram(card, ctx->scratch + PROGRAM_SAMPLERS + 32 * index + 4 * j, descriptor.sampler[j]);
+            }
+            writeVram(card, ctx->scratch + handles + 4 * i, index);
+        }
+        if (size) {
+            uniforms[(*count)++] = (struct Gm206UniformBinding){ctx->scratch_va + handles, 256, 1,
+                stage ? GM206_FRAGMENT_STAGE : GM206_VERTEX_STAGE};
+        }
+    }
+    return TRUE;
+}
+
 static BOOL submitProgram(struct Gm206Card* card, const struct NvidiaProgramDraw* draw,
-    const struct Gm206Surface* tiled, struct Gm206Rect rect, struct Gm206GrState* gr)
+    const struct Gm206Surface* tiled, struct Gm206Rect rect, struct Gm206GrState* gr,
+    const struct NvidiaProgramSamplers* samplers)
 {
     struct NvidiaProgramHandle* program = card->programs;
     while (program && program != draw->program) {
@@ -1549,6 +1636,23 @@ static BOOL submitProgram(struct Gm206Card* card, const struct NvidiaProgramDraw
     }
     if (!draw->vertices) {
         return TRUE;
+    }
+
+    struct Gm206UniformBinding uniforms[4];
+    unsigned count = 0;
+    if (!bindSamplers(card, program, samplers, uniforms, &count)) {
+        return FALSE;
+    }
+
+    uint32_t binding[96];
+    unsigned capacity = sizeof(binding) / sizeof(*binding);
+    unsigned texture_words = 0;
+    if (count) {
+        texture_words = encodeGm206SamplerPools(card->gr_context.scratch_va + PROGRAM_IMAGES,
+            card->gr_context.scratch_va + PROGRAM_SAMPLERS, binding, capacity);
+        if (!texture_words) {
+            return FALSE;
+        }
     }
 
     unsigned stride = 16 * draw->slots;
@@ -1567,8 +1671,6 @@ static BOOL submitProgram(struct Gm206Card* card, const struct NvidiaProgramDraw
         stream = physical;
     }
 
-    struct Gm206UniformBinding uniforms[2];
-    unsigned count = 0;
     const ULONG* values[2] = {draw->vertex_uniforms, draw->fragment_uniforms};
     for (unsigned stage = 0; stage < 2; ++stage) {
         unsigned size = program->uniform_bytes[stage];
@@ -1581,9 +1683,11 @@ static BOOL submitProgram(struct Gm206Card* card, const struct NvidiaProgramDraw
         }
     }
 
-    uint32_t binding[64];
     unsigned n = encodeGm206ProgramBinding(&program->layout, program->base, program->registers[0],
-        program->registers[1], uniforms, count, binding, sizeof(binding) / sizeof(*binding));
+        program->registers[1], uniforms, count, binding + texture_words, capacity - texture_words);
+    if (n) {
+        n += texture_words;
+    }
     gr->program_binding = binding;
     gr->program_words = n + encodeAttributes(binding + n, draw->slots, stream, bytes);
     gr->program_stride = stride;
@@ -1627,7 +1731,8 @@ static BOOL submitProgram(struct Gm206Card* card, const struct NvidiaProgramDraw
     return ok;
 }
 
-BOOL drawGm206Program(struct List* boards, const struct NvidiaProgramDraw* draw)
+BOOL drawGm206Program(struct List* boards, const struct NvidiaProgramDraw* draw,
+    const struct NvidiaProgramSamplers* samplers)
 {
     if (!draw || !draw->state || !draw->program) {
         return FALSE;
@@ -1639,7 +1744,7 @@ BOOL drawGm206Program(struct List* boards, const struct NvidiaProgramDraw* draw)
     struct G84RenderCommand command = {.state = draw->state, .operation = NVIDIA_RENDER_DRAW};
     struct ExecBase* SysBase = card->exec;
     ObtainSemaphore(&card->engine_lock);
-    BOOL ok = card->gr_ready && card->ce_ready && renderCommand(card, &command, draw);
+    BOOL ok = card->gr_ready && card->ce_ready && renderCommand(card, &command, draw, samplers);
     ReleaseSemaphore(&card->engine_lock);
     return ok;
 }

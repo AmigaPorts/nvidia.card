@@ -8,7 +8,8 @@
 
 enum NvidiaSymbolKind {
     NVIDIA_ATTRIBUTE = 1,
-    NVIDIA_UNIFORM = 2
+    NVIDIA_UNIFORM = 2,
+    NVIDIA_SAMPLER = 3
 };
 
 struct NvidiaProgramStage {
@@ -24,7 +25,7 @@ struct NvidiaProgramSymbol {
     uint32_t type;          /* GLES type enum. */
     uint32_t array_size;
     uint32_t location;      /* Public GLES location. */
-    uint32_t vertex;        /* Attribute slot, or byte offset in the stage's CB0. */
+    uint32_t vertex;        /* Attribute slot, uniform CB0 byte offset, or sampler handle index. */
     uint32_t fragment;      /* UINT32_MAX means the stage does not use this symbol. */
 };
 

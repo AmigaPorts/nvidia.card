@@ -23,6 +23,8 @@ struct Gm206UniformBinding {
     enum Gm206ProgramStage stage;
 };
 
+unsigned encodeGm206SamplerPools(uint64_t image, uint64_t sampler, uint32_t* words, unsigned capacity);
+
 /* Encode ordinary B197 shader state. The caller has already pinned the program
  * and every constant buffer in the queue's address space through completion. */
 unsigned encodeGm206ProgramBinding(const struct Gm206ProgramLayout* layout,

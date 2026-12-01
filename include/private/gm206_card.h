@@ -28,9 +28,11 @@ BOOL renderGm206(struct List* boards, const struct G84RenderCommand* command);
 
 struct NvidiaProgramDraw;
 struct NvidiaProgramHandle;
+struct NvidiaProgramSamplers;
 
 ULONG programTargetGm206(struct List* boards, const struct RenderInfo* surface);
 struct NvidiaProgramHandle* createGm206Program(struct List* boards, const struct RenderInfo* surface,
     const void* data, ULONG bytes);
 void deleteGm206Program(struct List* boards, struct NvidiaProgramHandle* program);
-BOOL drawGm206Program(struct List* boards, const struct NvidiaProgramDraw* draw);
+BOOL drawGm206Program(struct List* boards, const struct NvidiaProgramDraw* draw,
+    const struct NvidiaProgramSamplers* samplers);

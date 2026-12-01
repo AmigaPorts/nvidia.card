@@ -116,6 +116,29 @@ int main(int argc, char** argv)
     rejectedWord(file, SYMBOLS + 28 + 20, 1);
     rejectedWord(file, STRINGS + 4, 0x6d617478);
 
+    /* Two array elements may fill the last handles in one stage and use
+     * different handles in the other, independently of numeric uniforms. */
+    unsigned sampler = SYMBOLS + 28;
+    word(file, sampler, NVIDIA_SAMPLER);
+    word(file, sampler + 8, 0x8b5e);
+    word(file, sampler + 12, 2);
+    word(file, sampler + 20, 14);
+    word(file, sampler + 24, 0);
+    assert(readNvidiaProgram(file, SIZE, &program));
+    rejectedWord(file, sampler + 8, 0x8b52);
+    rejectedWord(file, sampler + 12, 0);
+    rejectedWord(file, sampler + 12, 17);
+    rejectedWord(file, sampler + 20, 15);
+    rejectedWord(file, sampler + 24, 15);
+    word(file, sampler + 20, UINT32_MAX);
+    assert(readNvidiaProgram(file, SIZE, &program));
+    rejectedWord(file, sampler + 24, UINT32_MAX);
+    word(file, SYMBOLS, NVIDIA_SAMPLER);
+    word(file, SYMBOLS + 8, 0x8b5e);
+    word(file, SYMBOLS + 16, 0);
+    assert(readNvidiaProgram(file, SIZE, &program));
+    rejectedWord(file, SYMBOLS + 24, 1);
+
     for (int i = 1; i < argc; ++i) {
         checkCompilerOutput(argv[i]);
     }
