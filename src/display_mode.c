@@ -80,7 +80,7 @@ bool encodeGm206Mode(unsigned head, const struct NvidiaMode* mode, void* buffer,
     putWord(&p, ((mode->vsync_end - mode->vsync_start - 1) << 16) | (mode->hsync_end - mode->hsync_start - 1));
     putWord(&p, (vblank_end << 16) | hblank_end);
     putWord(&p, ((vblank_end + mode->height) << 16) | (hblank_end + mode->width));
-    putWord(&p, 0); // No second field in a progressive mode.
+    putWord(&p, 1); // Progressive second-field blanking: start 1, end 0.
     putMethod(&p, 0x042c + offset, 2);
     putWord(&p, 0);
     putWord(&p, 0xffffff00);

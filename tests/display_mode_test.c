@@ -24,7 +24,7 @@ int main(void)
         .output_depth = 24};
     // Golden GM206 core-channel stream for progressive 1080p60 on head 0.
     // Values are GPU method words, not host-endian array bytes.
-    static const uint32_t expected[] = {0x00180410, 0, 0x04650898, 0x0004002b, 0x002800bf, 0x0460083f, 0, 0x0008042c, 0,
+    static const uint32_t expected[] = {0x00180410, 0, 0x04650898, 0x0004002b, 0x002800bf, 0x0460083f, 1, 0x0008042c, 0,
         0xffffff00, 0x000c0450, 148500000, 0x00200000, 148500000, 0x00040494, 0, 0x000404b8, 0x04380780, 0x000c04c0,
         0x04380780, 0x04380780, 0x04380780, 0x00080404, 0x00000141, 0x31ec6000};
     _Static_assert(sizeof(expected) == GM206_MODE_COMMAND_BYTES, "complete mode packet");
