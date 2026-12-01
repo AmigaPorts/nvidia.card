@@ -252,13 +252,18 @@ bool drainGm206Queue(struct Gm206Queue* q)
     }
     struct Gm206Fifo* f = q->fifo;
     uint32_t control = f->userd + q->slot * 0x200;
-    for (unsigned i = 0; i < 20000; ++i) {
+    // Short blits often finish within a handful of PCI reads. Give the
+    // semaphore a chance to arrive before waiting a full timer interval.
+    const unsigned fast_polls = 16;
+    for (unsigned i = 0; i < fast_polls + 20000; ++i) {
         if (load(f, q->fence) == q->sequence && load(f, control + 0x88) == q->put) {
             q->pending = false;
             q->stalled = false;
             return true;
         }
-        f->io.delay(f->io.timer, 100);
+        if (i >= fast_polls) {
+            f->io.delay(f->io.timer, 100);
+        }
     }
     q->stalled = true;
     return false;

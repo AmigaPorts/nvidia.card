@@ -177,8 +177,45 @@ static void checkColumns(struct Gpu* gpu, struct Gm206Ce* ce, unsigned x1, unsig
     assert(!memcmp(expected, pixels, sizeof(expected)));
 }
 
+struct FencePoll {
+    unsigned reads, fetches, delays;
+    unsigned release_read, fetch_read;
+};
+
+static uint32_t delayedRead(void* context, uint32_t address)
+{
+    struct FencePoll* poll = context;
+    if (address == USERD + 0x88) {
+        return ++poll->fetches >= poll->fetch_read ? 6 : 5;
+    }
+    assert(address == PRIVATE);
+    return ++poll->reads >= poll->release_read ? 91 : 90;
+}
+
+static void countDelay(void* context, unsigned us)
+{
+    struct FencePoll* poll = context;
+    assert(us == 100);
+    ++poll->delays;
+}
+
+static void checkFencePoll(unsigned release_read, unsigned fetch_read, unsigned delays)
+{
+    struct FencePoll poll = {.release_read = release_read, .fetch_read = fetch_read};
+    struct Gm206Fifo fifo = {.userd = USERD, .memory.bar1 = {&poll, BAR1, delayedRead},
+        .io.timer = &poll, .io.delay = countDelay};
+    struct Gm206Queue queue = {.fifo = &fifo, .pending = true, .fence = PRIVATE, .put = 6, .sequence = 91};
+    assert(drainGm206Queue(&queue));
+    assert(!queue.pending && !queue.stalled && poll.delays == delays);
+    assert(poll.reads == release_read + fetch_read - 1);
+}
+
 int main(void)
 {
+    checkFencePoll(1, 1, 0);   // Already complete.
+    checkFencePoll(4, 3, 0);   // Fence becomes visible before GP_GET.
+    checkFencePoll(17, 3, 2);  // A delayed job returns to the timer poll.
+
     struct Gpu gpu = {calloc(BAR0 / 4, 4), calloc(BAR1 / 4, 4), 0, 0, false, false};
     assert(gpu.regs && gpu.vram);
     const struct Gm206HdmiIo io = {{&gpu, BAR0, rd}, wr, &gpu, delay};
