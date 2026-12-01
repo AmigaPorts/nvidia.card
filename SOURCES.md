@@ -23,3 +23,5 @@ The G84 3D context generator uses Nouveau's [ctxnv50.c and ctxnv40.h](https://gi
 Shader setup follows [xf86-video-nouveau 1.0.18](https://www.x.org/releases/individual/driver/xf86-video-nouveau-1.0.18.tar.xz).
 Both use the [MIT license](COPYING.NOUVEAU).
 Tiled surfaces, blending and texture-cache control follow [Mesa’s NV50 driver](https://android.googlesource.com/platform/external/mesa3d/+/224e91e39836d3ca31f80df2e0379e55c70574f8/src/gallium/drivers/nouveau/nv50/) under the same MIT license.
+
+GM206 color and depth layouts were checked against Mesa’s MIT-licensed [NIL page kinds](https://gitlab.freedesktop.org/mesa/mesa/-/blob/0826d58109e70c0e78eadec7ebe441c28441edc2/src/nouveau/nil/image.rs) and [NVK render targets](https://gitlab.freedesktop.org/mesa/mesa/-/blob/0826d58109e70c0e78eadec7ebe441c28441edc2/src/nouveau/vulkan/nvk_cmd_draw.c), by Collabora and Red Hat.

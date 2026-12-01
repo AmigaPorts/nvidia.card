@@ -18,6 +18,7 @@ bool openGm206GrQueue(struct Gm206Queue* queue, struct Gm206Fifo* fifo, const st
 
     uint32_t gr_run = 16, gr_reset = 32, unsupported = 0;
     uint32_t copy_engines[16] = {0};
+    unsigned run_engines[16] = {0};
     uint32_t engine = 32, run = 32, reset = 32, type = UINT32_MAX;
     for (unsigned i = 0; i < 64; ++i) {
         uint32_t data = r->read32(r->context, 0x22700 + i * 4);
@@ -44,6 +45,7 @@ bool openGm206GrQueue(struct Gm206Queue* queue, struct Gm206Fifo* fifo, const st
             continue;
         }
         if (run < 16 && engine < 16) {
+            run_engines[run] |= 1u << engine;
             if (!type && reset < 32 && gr_run == 16) {
                 gr_run = run;
                 gr_reset = reset;
@@ -81,6 +83,7 @@ bool openGm206GrQueue(struct Gm206Queue* queue, struct Gm206Fifo* fifo, const st
             openGm206Queue(queue, fifo, &ctx->vm, ctx->queue, ctx->entries_va, gr_run, p, gr_reset, ctx->image_va);
         if (queue->fifo) {
             queue->pmc_restore |= needed;
+            queue->gr_engines = run_engines[gr_run];
         } else if (needed) {
             fifo->io.write32(r->context, 0x200, enabled);
         }
@@ -99,7 +102,7 @@ static bool validTarget(const struct Gm206Surface* s, struct Gm206Rect rect, uin
     const uint64_t limit = UINT64_C(1) << 40;
     if (!s || !sequence || !rect.width || !rect.height ||
         (s->format != GM206_A8R8G8B8 && s->format != GM206_R5G6B5) ||
-        (s->address & 255) || s->address >= limit || (s->pitch & 31) || (s->pitch >> 28) ||
+        s->address >= limit || (s->pitch >> 28) ||
         s->pitch < (unsigned)s->width * (s->format == GM206_R5G6B5 ? 2 : 4) ||
         s->bytes > limit - s->address || (uint64_t)s->pitch * s->height > s->bytes ||
         (unsigned)rect.x + rect.width > s->width || (unsigned)rect.y + rect.height > s->height ||
@@ -109,35 +112,121 @@ static bool validTarget(const struct Gm206Surface* s, struct Gm206Rect rect, uin
     return true;
 }
 
-size_t encodeGm206GrClear(const struct Gm206Surface* s, struct Gm206Rect rect,
-    const uint32_t color[4], uint64_t fence, uint32_t sequence, uint32_t* words, size_t capacity)
+static bool validFactor(unsigned factor)
 {
-    if (!color || !words || !validTarget(s, rect, fence, sequence)) {
+    return factor <= 1 || (factor >= 0x300 && factor <= 0x308) || (factor >= 0x8001 && factor <= 0x8004);
+}
+
+static bool validEquation(unsigned op)
+{
+    return op >= 0x8006 && op <= 0x800b && op != 0x8009;
+}
+
+static bool validState(const struct Gm206Surface* s, const struct Gm206GrState* state)
+{
+    if (!state) {
+        return !((s->address | s->pitch) & 127);
+    }
+    const uint64_t limit = UINT64_C(1) << 40;
+    uint32_t rows = (s->height + 7u) & ~7u;
+    if ((s->address & 4095) || (s->pitch & 63) || (uint64_t)s->pitch * rows > s->bytes || state->channels > 15) {
+        return false;
+    }
+    if ((state->alpha_func && (state->alpha_func < 0x200 || state->alpha_func > 0x207)) ||
+        (state->depth_func && (state->depth_func < 0x200 || state->depth_func > 0x207)) ||
+        (state->blend && (!validEquation(state->equation_rgb) || !validEquation(state->equation_alpha) ||
+            !validFactor(state->src_rgb) || !validFactor(state->dst_rgb) ||
+            !validFactor(state->src_alpha) || !validFactor(state->dst_alpha)))) {
+        return false;
+    }
+    if (!state->depth) {
+        return !state->clear_depth && !state->depth_func;
+    }
+    uint64_t bytes = (uint64_t)state->depth_pitch * rows;
+    return (state->depth_bits == 16 || state->depth_bits == 32) && !(state->depth & 4095) &&
+        !(state->depth_pitch & 63) && state->depth_pitch >= s->width * (state->depth_bits / 8u) &&
+        state->depth < limit && bytes <= limit - state->depth &&
+        (s->address + s->bytes <= state->depth || state->depth + bytes <= s->address);
+}
+
+static size_t renderPacket(uint32_t* out, size_t capacity, const uint32_t* head, size_t count,
+    const uint32_t* body, size_t body_count)
+{
+    if (count + body_count > capacity) {
         return 0;
     }
+    for (size_t i = 0; i < count; ++i) {
+        out[i] = head[i];
+    }
+    for (size_t i = 0; i < body_count; ++i) {
+        out[count + i] = body[i];
+    }
+    return count + body_count;
+}
+
+static unsigned bindTarget(const struct Gm206Surface* s, const struct Gm206GrState* state, uint32_t* words)
+{
+    bool depth = state && state->depth;
+    unsigned rows = (s->height + 7u) & ~7u;
+    // The width register specifies the row stride in bytes for pitch layout
+    // and in elements for block layout. The clip still uses the visible width.
+    unsigned width = s->pitch;
+    if (state) {
+        width /= s->format == GM206_R5G6B5 ? 2 : 4;
+    }
+
     const uint32_t packet[] = {
         method(0, 1), 0xb197,
         method(0x0138, 1), 1, method(0x1558, 1), 1,
-        method(0x121c, 1), 1, method(0x1538, 1), 0,
-        method(0x0800, 9), (uint32_t)(s->address >> 32), (uint32_t)s->address, s->pitch,
-        s->height, s->format, 0x1000, 1, 0, 0,
+        method(0x121c, 1), 1, method(0x1538, 1), depth,
+        method(0x0800, 9), (uint32_t)(s->address >> 32), (uint32_t)s->address, width,
+        s->height, s->format, state ? 0u : 0x1000u, 1, state ? s->pitch * rows / 4 : 0, 0,
+        method(0x19e0, 1), 0, // Color is allocated without compression tags.
         method(0x0ff4, 2), (uint32_t)s->width << 16, (uint32_t)s->height << 16,
+    };
+    unsigned length = sizeof(packet) / sizeof(*packet);
+    for (unsigned i = 0; i < length; ++i) {
+        words[i] = packet[i];
+    }
+    if (depth) {
+        const uint32_t target[] = {
+            method(0x0fe0, 5), (uint32_t)(state->depth >> 32), (uint32_t)state->depth,
+            state->depth_bits == 16 ? 0x13u : 0x0au, 0, state->depth_pitch * rows / 4,
+            method(0x1228, 3), state->depth_pitch / (state->depth_bits / 8), s->height, 1,
+            method(0x19cc, 1), 0
+        };
+        for (unsigned i = 0; i < sizeof(target) / sizeof(*target); ++i) {
+            words[length++] = target[i];
+        }
+    }
+    return length;
+}
+
+size_t encodeGm206TiledClear(const struct Gm206Surface* s, struct Gm206Rect rect, const struct Gm206GrState* state,
+    const uint32_t color[4], uint64_t fence, uint32_t sequence, uint32_t* words, size_t capacity)
+{
+    if (!color || !words || !validTarget(s, rect, fence, sequence) || !validState(s, state)) {
+        return 0;
+    }
+    uint32_t setup[64];
+    unsigned setup_count = bindTarget(s, state, setup);
+    const uint32_t packet[] = {
         method(0x0d6c, 2), ((uint32_t)(rect.x + rect.width) << 16) | rect.x,
         ((uint32_t)(rect.y + rect.height) << 16) | rect.y,
         method(0x10f8, 1), 0x10,
         method(0x0d80, 4), color[0], color[1], color[2], color[3],
-        method(0x19d0, 1), 0x3c,
+        method(0x0d90, 1), state ? state->depth_value : 0,
+        method(0x19d0, 1), state ? (state->channels << 2) | state->clear_depth : 0x3c,
         method(0x0110, 1), 0,
         method(0x1b00, 4), (uint32_t)(fence >> 32), (uint32_t)fence, sequence, 0x1000f010
     };
-    size_t count = sizeof(packet) / sizeof(*packet);
-    if (count > capacity) {
-        return 0;
-    }
-    for (size_t i = 0; i < count; ++i) {
-        words[i] = packet[i];
-    }
-    return count;
+    return renderPacket(words, capacity, setup, setup_count, packet, sizeof(packet) / sizeof(*packet));
+}
+
+size_t encodeGm206GrClear(const struct Gm206Surface* s, struct Gm206Rect rect,
+    const uint32_t color[4], uint64_t fence, uint32_t sequence, uint32_t* words, size_t capacity)
+{
+    return encodeGm206TiledClear(s, rect, NULL, color, fence, sequence, words, capacity);
 }
 
 
@@ -182,52 +271,121 @@ bool uploadGm206ClipPrograms(const struct Gm206Memory* mem, uint32_t offset)
     return true;
 }
 
-size_t encodeGm206Triangles(const struct Gm206Surface* s, struct Gm206Rect rect, const uint32_t viewport[6],
+size_t encodeGm206TiledTriangles(const struct Gm206Surface* s, struct Gm206Rect rect, const struct Gm206GrState* state, const uint32_t viewport[6],
     uint64_t programs, uint64_t vertex_data, unsigned vertices, uint64_t fence, uint32_t sequence,
     uint32_t* words, size_t capacity)
 {
     const uint64_t limit = UINT64_C(1) << 40;
-    uint64_t bytes = (uint64_t)vertices * 20;
-    if (!words || !viewport || !vertices || vertices % 3 || !validTarget(s, rect, fence, sequence) ||
+    const struct Gm206TextureBindings* textures = state ? state->textures : NULL;
+    uint64_t bytes = (uint64_t)vertices * (textures ? 36 : 20);
+    if (!words || !viewport || !vertices || vertices % 3 || !validTarget(s, rect, fence, sequence) || !validState(s, state) ||
         (programs & 255) || programs > limit - 512 || (vertex_data & 3) || vertex_data >= limit ||
         bytes > limit - vertex_data) {
         return 0;
     }
     uint64_t end = vertex_data + bytes - 1;
-    const uint32_t packet[] = {
-        method(0, 1), 0xb197,
-        method(0x0138, 1), 1, method(0x1558, 1), 1,
-        method(0x121c, 1), 1, method(0x1538, 1), 0,
-        method(0x0800, 9), (uint32_t)(s->address >> 32), (uint32_t)s->address, s->pitch,
-        s->height, s->format, 0x1000, 1, 0, 0,
-        method(0x0ff4, 2), (uint32_t)s->width << 16, (uint32_t)s->height << 16,
+    uint32_t setup[64];
+    unsigned setup_count = bindTarget(s, state, setup);
+    unsigned mask = state ? state->channels : 15;
+    uint32_t blend[4] = {0};
+    if (state && state->blend) {
+        for (unsigned i = 0; i < 4; ++i) {
+            blend[i] = state->blend_color[i];
+        }
+    }
+    const uint32_t raster[] = {
         method(0x0c00, 4), (uint32_t)s->width << 16, (uint32_t)s->height << 16, 0, 0x3f800000,
         method(0x0e00, 3), 1, ((uint32_t)(rect.x + rect.width) << 16) | rect.x,
         ((uint32_t)(rect.y + rect.height) << 16) | rect.y,
         method(0x0a00, 7), viewport[0], viewport[1], viewport[2], viewport[3], viewport[4], viewport[5], 0x6420,
         method(0x192c, 1), 1, method(0x193c, 1), 0, method(0x13ac, 1), 0,
         method(0x037c, 1), 1, method(0x0dac, 2), 0x1b02, 0x1b02,
-        method(0x12cc, 1), 0, method(0x12ec, 1), 0, method(0x1360, 1), 0,
-        method(0x1918, 1), 0, method(0x1a00, 1), 0x1111, method(0x0fac, 1), 1,
+        method(0x12cc, 1), state && state->depth_func,
+        method(0x12e8, 2), state && state->depth_write, state && state->alpha_func,
+        method(0x130c, 3), state && state->depth_func ? state->depth_func : 0x207u,
+        state ? state->alpha_ref : 0, state && state->alpha_func ? state->alpha_func : 0x207u,
+        method(0x0dc8, 1), state && state->polygon_offset,
+        method(0x156c, 1), state ? state->offset_factor : 0, method(0x15bc, 1), state ? state->offset_units : 0,
+        method(0x131c, 4), blend[0], blend[1], blend[2], blend[3],
+        method(0x133c, 6), 1, state && state->blend ? state->equation_rgb : 0x8006u,
+        0x4000 | (state && state->blend ? state->src_rgb : 1), 0x4000 | (state && state->blend ? state->dst_rgb : 0),
+        state && state->blend ? state->equation_alpha : 0x8006u, 0x4000 | (state && state->blend ? state->src_alpha : 1),
+        method(0x1358, 3), 0x4000 | (state && state->blend ? state->dst_alpha : 0), 1, state && state->blend,
+        method(0x1918, 1), 0, method(0x1a00, 1), (mask & 1) | ((mask & 2) << 3) | ((mask & 4) << 6) | ((mask & 8) << 9), method(0x0fac, 1), 1,
         method(0x11e0, 4), 0x88888888, 0x88888888, 0x88888888, 0x88888888,
+    };
+    const uint32_t clip_input[] = {
         method(0x1608, 2), (uint32_t)(programs >> 32), (uint32_t)programs,
         method(0x021c, 1), 0x1011,
         method(0x2040, 4), 0x11, VERTEX_START, 0, 8,
         method(0x2140, 4), 0x51, FRAGMENT_START, 0, 8,
         // Interleaved XYZW float followed by normalized RGBA8.
-        method(0x1160, 2), 0x38200000, 0x11400800,
+        method(0x1160, 3), 0x38200000, 0x11400800, 0x38200040,
         method(0x1c00, 3), 0x1014, (uint32_t)(vertex_data >> 32), (uint32_t)vertex_data,
         method(0x1f00, 2), (uint32_t)(end >> 32), (uint32_t)end,
+    };
+    const uint32_t draw[] = {
         method(0x1618, 1), 4, method(0x0d74, 2), 0, vertices, method(0x1614, 1), 0,
         method(0x0110, 1), 0,
         method(0x1b00, 4), (uint32_t)(fence >> 32), (uint32_t)fence, sequence, 0x1000f010
     };
-    size_t count = sizeof(packet) / sizeof(*packet);
-    if (count > capacity) {
+    uint32_t texture_input[64];
+    const uint32_t* input = clip_input;
+    size_t input_words = sizeof(clip_input) / sizeof(*clip_input);
+    if (textures) {
+        input_words = encodeGm206TexturedInput(textures, programs, vertex_data, vertices, texture_input, 64);
+        if (!input_words) {
+            return 0;
+        }
+        input = texture_input;
+    }
+    size_t raster_words = sizeof(raster) / sizeof(*raster);
+    size_t draw_words = sizeof(draw) / sizeof(*draw);
+    if (setup_count + raster_words + input_words + draw_words > capacity) {
         return 0;
     }
-    for (size_t i = 0; i < count; ++i) {
-        words[i] = packet[i];
+    size_t n = renderPacket(words, capacity, setup, setup_count, raster, raster_words);
+    return n + renderPacket(words + n, capacity - n, input, input_words, draw, draw_words);
+}
+
+size_t encodeGm206Triangles(const struct Gm206Surface* s, struct Gm206Rect rect, const uint32_t viewport[6],
+    uint64_t programs, uint64_t vertex_data, unsigned vertices, uint64_t fence, uint32_t sequence,
+    uint32_t* words, size_t capacity)
+{
+    return encodeGm206TiledTriangles(s, rect, NULL, viewport, programs, vertex_data, vertices, fence, sequence, words, capacity);
+}
+
+
+// B0B5 can resolve a pitch-linear P96 bitmap to or from a one-GOB
+// Maxwell color target. Widths below are in bytes; remapping is disabled.
+size_t encodeGm206ColorTransfer(const struct Gm206Surface* linear, const struct Gm206Surface* tiled,
+    bool store, uint64_t fence, uint32_t sequence, uint32_t* words, size_t capacity)
+{
+    if (!linear || !tiled || !words || linear->width != tiled->width || linear->height != tiled->height ||
+        linear->format != tiled->format) {
+        return 0;
     }
-    return count;
+    struct Gm206Rect all = {0, 0, linear->width, linear->height};
+    if (!validTarget(linear, all, fence, sequence) || !validTarget(tiled, all, fence, sequence) ||
+        (tiled->address & 4095) || tiled->pitch & 63 ||
+        (linear->address < tiled->address + tiled->bytes && tiled->address < linear->address + linear->bytes)) {
+        return 0;
+    }
+    unsigned rows = (tiled->height + 7u) & ~7u;
+    if ((uint64_t)rows * tiled->pitch > tiled->bytes) {
+        return 0;
+    }
+    const struct Gm206Surface* source = store ? tiled : linear;
+    const struct Gm206Surface* dest = store ? linear : tiled;
+    unsigned bytes = linear->width * (linear->format == GM206_R5G6B5 ? 2 : 4);
+    const uint32_t sub = 4u << 13;
+    const uint32_t packet[] = {
+        method(0, 1) | sub, 0xb0b5,
+        method(0x240, 3) | sub, (uint32_t)(fence >> 32), (uint32_t)fence, sequence,
+        method(store ? 0x728 : 0x70c, 6) | sub, 0x1000, tiled->pitch, rows, 1, 0, 0,
+        method(0x400, 8) | sub, (uint32_t)(source->address >> 32), (uint32_t)source->address,
+        (uint32_t)(dest->address >> 32), (uint32_t)dest->address, source->pitch, dest->pitch,
+        bytes, linear->height, method(0x300, 1) | sub, 0x20e | (store ? 0x100 : 0x80)
+    };
+    return renderPacket(words, capacity, packet, sizeof(packet) / sizeof(*packet), NULL, 0);
 }

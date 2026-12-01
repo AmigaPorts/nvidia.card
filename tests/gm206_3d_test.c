@@ -51,7 +51,7 @@ static void testTriangles(void)
                 break;
             case 0x1160:
                 // Stream zero holds four floats at offset 0 and four UNORM8s at offset 16.
-                assert(n == 2 && data[0] == 0x38200000 && data[1] == 0x11400800);
+                assert(n == 3 && data[0] == 0x38200000 && data[1] == 0x11400800 && data[2] == 0x38200040);
                 format = true;
                 break;
             case 0x2040:
@@ -104,6 +104,71 @@ static void testTriangles(void)
     assert(packet[0] == 123);
 }
 
+static bool findWord(const uint32_t* packet, size_t count, unsigned sub, unsigned address, uint32_t expected)
+{
+    for (size_t i = 0; i < count;) {
+        uint32_t header = packet[i++];
+        unsigned first = (header & 0x1fff) * 4;
+        unsigned n = (header >> 16) & 0x1fff;
+        assert(header >> 29 == 1 && n <= count - i && n);
+        if (((header >> 13) & 7) == sub && address >= first && address < first + n * 4) {
+            return packet[i + (address - first) / 4] == expected;
+        }
+        i += n;
+    }
+    return false;
+}
+
+static void testTiled(void)
+{
+    const struct Gm206Surface linear = {0x10000, 256 * 39, 256, 101, 39, GM206_R5G6B5};
+    struct Gm206Surface tiled = {0x20000, 256 * 40, 256, 101, 39, GM206_R5G6B5};
+    uint32_t packet[256];
+    for (unsigned store = 0; store < 2; ++store) {
+        size_t n = encodeGm206ColorTransfer(&linear, &tiled, store, 0x1000, 7, packet, 256);
+        unsigned tile = store ? 0x728 : 0x70c;
+        assert(n && findWord(packet, n, 4, tile, 0x1000) && findWord(packet, n, 4, tile + 4, 256));
+        assert(findWord(packet, n, 4, tile + 8, 40) && findWord(packet, n, 4, 0x418, 202));
+        assert(findWord(packet, n, 4, 0x41c, 39) && findWord(packet, n, 4, 0x300, store ? 0x30e : 0x28e));
+        assert(findWord(packet, n, 4, 0x404, store ? tiled.address : linear.address));
+        assert(findWord(packet, n, 4, 0x40c, store ? linear.address : tiled.address));
+    }
+    const struct Gm206Rect rect = {3, 5, 6, 9};
+    struct Gm206Surface short_pitch = linear;
+    short_pitch.width = 16;
+    short_pitch.pitch = 32;
+    short_pitch.bytes = short_pitch.pitch * short_pitch.height;
+    const uint32_t short_color[4] = {0};
+    assert(!encodeGm206GrClear(&short_pitch, (struct Gm206Rect){0,0,1,1}, short_color, 0x1000, 7, packet, 256));
+
+    struct Gm206GrState state = {.depth = 0x30000, .depth_pitch = 256, .depth_bits = 16,
+        .channels = 5, .clear_depth = true, .depth_value = 0x3f800000,
+        .depth_func = 0x203, .depth_write = true, .alpha_func = 0x204,
+        .blend = true, .src_rgb = 0x302, .dst_rgb = 0x303, .src_alpha = 1, .dst_alpha = 0,
+        .equation_rgb = 0x8006, .equation_alpha = 0x8006, .alpha_ref = 0x3f000000};
+    const uint32_t color[] = {0, 0x3f800000, 0, 0};
+    size_t n = encodeGm206TiledClear(&tiled, rect, &state, color, 0x1000, 8, packet, 256);
+    assert(n && findWord(packet, n, 0, 0x808, 128) && findWord(packet, n, 0, 0x814, 0));
+    assert(findWord(packet, n, 0, 0xff4, 101u << 16) && findWord(packet, n, 0, 0x19e0, 0));
+    assert(findWord(packet, n, 0, 0xfe4, 0x30000) && findWord(packet, n, 0, 0xfe8, 0x13));
+    assert(findWord(packet, n, 0, 0x1228, 128) && findWord(packet, n, 0, 0x1230, 1));
+    assert(findWord(packet, n, 0, 0xd90, 0x3f800000) && findWord(packet, n, 0, 0x19d0, 0x15));
+    state.depth_bits = 32;
+    state.depth_pitch = 448;
+    const uint32_t view[6] = {0};
+    n = encodeGm206TiledTriangles(&tiled, rect, &state, view, 0x100000, 0x101000, 3, 0x1000, 9, packet, 256);
+    assert(findWord(packet, n, 0, 0x808, 128) && findWord(packet, n, 0, 0x1228, 112));
+    assert(findWord(packet, n, 0, 0xfe8, 0x0a) && findWord(packet, n, 0, 0x19e0, 0));
+    assert(n && findWord(packet, n, 0, 0x12cc, 1) && findWord(packet, n, 0, 0x12e8, 1));
+    assert(findWord(packet, n, 0, 0x130c, 0x203) && findWord(packet, n, 0, 0x1314, 0x204));
+    assert(findWord(packet, n, 0, 0x1344, 0x4302) && findWord(packet, n, 0, 0x1348, 0x4303));
+    assert(findWord(packet, n, 0, 0x1a00, 0x101));
+    state.depth = tiled.address;
+    assert(!encodeGm206TiledClear(&tiled, rect, &state, color, 0x1000, 8, packet, 256));
+    tiled.bytes--;
+    assert(!encodeGm206ColorTransfer(&linear, &tiled, true, 0x1000, 7, packet, 256));
+}
+
 int main(void)
 {
     struct Gm206Surface s = {UINT64_C(0x100100000), 4096, 128, 32, 32, GM206_A8R8G8B8};
@@ -144,5 +209,6 @@ int main(void)
     r.x = 28;
     assert(!encodeGm206GrClear(&s, r, color, s.address + 4096, 1, packet, 64));
     testTriangles();
+    testTiled();
     puts("GM206 B197 clear, triangle fetch, shader placement and completion packets passed.");
 }

@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { BASE = 0x10000, MEM_BYTES = 0x400000, REG_BYTES = 0x510000 };
+enum { BASE = 0x10000, MEM_BYTES = 0x500000, REG_BYTES = 0x510000 };
 static uint32_t memory[MEM_BYTES / 4], registers[REG_BYTES / 4];
 static uint32_t expected_instance, image_offset;
 static unsigned writes, saves;
@@ -89,14 +89,14 @@ int main(int argc, char** argv)
     registers[0x500c34 / 4] = registers[0x508c34 / 4] = 12;
     expected_instance = BASE;
     image_offset = BASE + 6 * 4096 + 0x40000 + 0x80000;
-    uint32_t bytes = sizeGm206GrContext(&gr, 16);
+    uint32_t bytes = sizeGm206GrContext(&gr, 16, (struct Gm206VramRange){0});
     struct Gm206VramRange range = {BASE, bytes};
     struct Gm206GrContext ctx = {0};
 
     memset(memory, 0xab, sizeof(memory));
-    assert(!buildGm206GrContext(&ctx, &gr, &io, &mem, (struct Gm206VramRange){BASE, bytes - 1}, files));
+    assert(!buildGm206GrContext(&ctx, &gr, &io, &mem, (struct Gm206VramRange){BASE, bytes - 1}, (struct Gm206VramRange){0}, files));
     assert(!writes);
-    assert(buildGm206GrContext(&ctx, &gr, &io, &mem, range, files));
+    assert(buildGm206GrContext(&ctx, &gr, &io, &mem, range, (struct Gm206VramRange){0}, files));
     assert(saves == 1 && ctx.ready && !ctx.bound && ctx.patch_count == 36);
     assert(memory[(ctx.image + 0x100) / 4] == 0x98765123 && memory[(ctx.image + 0x10) / 4] == 36);
     assert(memory[(BASE - 4) / 4] == 0xabababab && memory[(BASE + bytes) / 4] == 0xabababab);
@@ -106,8 +106,38 @@ int main(int argc, char** argv)
     assert(memory[ctx.patches / 4] == 0x40800c && memory[(ctx.image + 0x18) / 4] == 1);
 
     ctx = (struct Gm206GrContext){0};
+    struct Gm206VramRange pixels = {4096, BASE - 4096};
+    struct Gm206VramRange combined = {BASE, sizeGm206GrContext(&gr, 16, pixels)};
+    assert(combined.size == bytes + 4 * 0x20000);
+    image_offset += combined.size - bytes;
+    assert(buildGm206GrContext(&ctx, &gr, &io, &mem, combined, pixels, files));
+    uint32_t first_table = (memory[(ctx.tables + 4) / 4] & ~1u) << 8;
+    assert(memory[first_table / 4] == 0);
+    for (unsigned page = 1; page < BASE / 4096; ++page) {
+        assert(memory[(first_table + page * 8) / 4] == (page << 4 | 1));
+    }
+    assert(memory[(first_table + BASE / 4096 * 8) / 4] == 0);
+
+    // All four views cover exactly the same P96 pages. Their storage
+    // kind changes the layout interpreted by the GPU memory controller.
+    const uint64_t aliases[] = {GM206_COLOR_VA, GM206_Z16_VA, GM206_ZF32_VA};
+    const uint32_t kinds[] = {0xfe, 0x01, 0x7b};
+    for (unsigned i = 0; i < 3; ++i) {
+        uint32_t pde = ctx.tables + (aliases[i] >> 26) * 8;
+        uint32_t table = (memory[pde / 4 + 1] & ~1u) << 8;
+        assert(table && memory[table / 4] == 0);
+        for (unsigned page = 1; page < BASE / 4096; ++page) {
+            assert(memory[table / 4 + 2 * page] == (page << 4 | 1));
+            assert(memory[table / 4 + 2 * page + 1] == (kinds[i] << 4));
+        }
+        assert(memory[table / 4 + 2 * (BASE / 4096)] == 0);
+    }
+
+
+    ctx = (struct Gm206GrContext){0};
+    image_offset -= combined.size - bytes;
     fail_save = true;
-    assert(!buildGm206GrContext(&ctx, &gr, &io, &mem, range, files));
+    assert(!buildGm206GrContext(&ctx, &gr, &io, &mem, range, (struct Gm206VramRange){0}, files));
     assert(ctx.bound && !ctx.ready && memory[(BASE + 0x214) / 4] == 1);
     if (argc == 2) {
         free((void*)files[GM206_GR_CTX].bytes);

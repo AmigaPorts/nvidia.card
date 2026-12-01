@@ -9,9 +9,19 @@ struct Gm206Memory {
     void (*write32)(void*, uint32_t, uint32_t);
 };
 
+// The GPU uses a page kind as well as a target layout to interpret tiled VRAM.
+enum Gm206PageKind {
+    GM206_PITCH = 0, GM206_Z16 = 0x01, GM206_ZF32 = 0x7b, GM206_BLOCK = 0xfe
+};
+
+#define GM206_COLOR_VA (UINT64_C(2) << 32)
+#define GM206_Z16_VA   (UINT64_C(3) << 32)
+#define GM206_ZF32_VA  (UINT64_C(4) << 32)
+
 struct Gm206VmMapping {
     uint64_t va, physical, size;
     bool privileged;
+    enum Gm206PageKind kind;
 };
 
 struct Gm206Vm {

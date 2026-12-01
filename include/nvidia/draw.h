@@ -54,8 +54,8 @@ static inline struct BoardInfo* nvidiaDrawingBoard(struct Library* card, const s
 
 /* Revision 1.2 adds tiled 3D surfaces. The caller owns the card memory and
  * retains it until the synchronous command completes. Tile mode 0 uses one
- * 64-byte by 4-row GOB on Tesla. Allocate ceil(pitch/64)*64 by
- * ceil(height/4)*4 for each plane, rounding both the start and size up to
+ * 64-byte by 4-row GOB on Tesla or one 64-byte by 8-row GOB on Maxwell.
+ * Round pitch to 64 bytes, height to a whole GOB, and each plane start and size to
  * 4 KiB. G84 depth storage uses 32-bit floating-point samples. */
 struct G84TextureView {
     APTR rgba; /* RGBA8 bytes in card-owned, 256-byte-aligned VRAM */

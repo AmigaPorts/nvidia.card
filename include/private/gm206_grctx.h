@@ -15,10 +15,10 @@ struct Gm206GrContext {
 
 // Includes the firmware-sized image, global graphics buffers, one private
 // channel, and its offscreen working memory. Zero means unsupported geometry.
-uint32_t sizeGm206GrContext(const struct Gm206Gr* gr, unsigned big_page_shift);
+uint32_t sizeGm206GrContext(const struct Gm206Gr* gr, unsigned big_page_shift, struct Gm206VramRange pixels);
 
 // The card owner supplies an unoccupied BAR1 range and exclusive FECS access.
 // On a bind or save timeout keep the range pinned until GR is quiesced.
 bool buildGm206GrContext(struct Gm206GrContext* context, const struct Gm206Gr* gr,
-    const struct Gm206HdmiIo* io, const struct Gm206Memory* memory, struct Gm206VramRange owned,
+    const struct Gm206HdmiIo* io, const struct Gm206Memory* memory, struct Gm206VramRange owned, struct Gm206VramRange pixels,
     const struct Gm206Blob files[GM206_GR_FILE_COUNT]);

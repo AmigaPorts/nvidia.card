@@ -18,6 +18,7 @@ struct Gm206Queue {
     uint32_t instance, runlist_page, entries, push, fence;
     uint64_t entries_va, push_va, fence_va;
     unsigned slot, runlist, pbdma, put;
+    unsigned gr_engines;
     uint32_t format_before, timeout_before, pmc_bit, pmc_restore, sequence;
     bool bound, stalled, pending;
 };
@@ -47,4 +48,6 @@ bool drainGm206Queue(struct Gm206Queue* queue);
 bool closeGm206Queue(struct Gm206Queue* queue);
 // Restricted to one independently resettable CE on a dedicated runlist.
 bool abortGm206CopyQueue(struct Gm206Queue* queue, unsigned engine);
+// GR has exclusive use of its runlist and can have a copy engine sharing it.
+bool abortGm206GrQueue(struct Gm206Queue* queue);
 bool closeGm206Fifo(struct Gm206Fifo* fifo);

@@ -351,9 +351,9 @@ static bool clearChannelFaults(const struct Gm206Queue* q)
     return true;
 }
 
-bool abortGm206CopyQueue(struct Gm206Queue* q, unsigned engine)
+static bool abortQueue(struct Gm206Queue* q, unsigned engines, uint32_t reset, bool restore)
 {
-    if (!q || !q->bound || engine >= 16) {
+    if (!q || !q->bound || !engines || !reset) {
         return false;
     }
     struct Gm206Fifo* f = q->fifo;
@@ -367,7 +367,7 @@ bool abortGm206CopyQueue(struct Gm206Queue* q, unsigned engine)
         return false;
     }
 
-    // Stop new work before resetting the one TOP-routed engine the card owns.
+    // Stop new work before resetting the TOP-routed engines this channel owns.
     // Leave it blocked in reset if any acknowledgment fails.
     q->stalled = true;
     setReg(f, channel + 4, control | 0x800);
@@ -375,15 +375,19 @@ bool abortGm206CopyQueue(struct Gm206Queue* q, unsigned engine)
     if (reg(f, 0x2630) != (blocked | runmask)) {
         return false;
     }
-    setReg(f, PMC, pmc & ~q->pmc_bit);
-    if (reg(f, PMC) != (pmc & ~q->pmc_bit) || !clearChannelFaults(q) || !runlist(q, 0)) {
+    setReg(f, PMC, pmc & ~reset);
+    if (reg(f, PMC) != (pmc & ~reset) || !clearChannelFaults(q) || !runlist(q, 0)) {
         return false;
     }
 
     setReg(f, PREEMPT, q->slot);
-    if (!waitClear(f, PREEMPT, 1u << 20) ||
-        !waitClear(f, 0x2640 + 8 * engine, 0x8000e000u)) {
+    if (!waitClear(f, PREEMPT, 1u << 20)) {
         return false;
+    }
+    for (unsigned engine = 0; engine < 16; ++engine) {
+        if ((engines & (1u << engine)) && !waitClear(f, 0x2640 + 8 * engine, 0x8000e000u)) {
+            return false;
+        }
     }
     setReg(f, channel, 0);
     if (reg(f, channel) & 0x80000000u) {
@@ -393,8 +397,20 @@ bool abortGm206CopyQueue(struct Gm206Queue* q, unsigned engine)
     q->pending = false;
     setReg(f, 0x262c, runmask);
     setReg(f, 0x2630, reg(f, 0x2630) & ~runmask);
-    if (!(q->pmc_restore & q->pmc_bit)) {
+    if (restore && !(q->pmc_restore & q->pmc_bit)) {
         setReg(f, PMC, reg(f, PMC) | q->pmc_bit);
     }
     return closeGm206Queue(q);
+}
+
+bool abortGm206CopyQueue(struct Gm206Queue* q, unsigned engine)
+{
+    return q && !q->gr_engines && engine < 16 && abortQueue(q, 1u << engine, q->pmc_bit, true);
+}
+
+bool abortGm206GrQueue(struct Gm206Queue* q)
+{
+    // B197 is the only class dispatched on this queue. Block its runlist
+    // and reset GR and the companion engines originally enabled by us.
+    return q && q->gr_engines && abortQueue(q, q->gr_engines, q->pmc_bit | q->pmc_restore, false);
 }

@@ -444,13 +444,14 @@ static BOOL drawTriangles(const struct G84DrawTarget* target asm("a0"), const st
     UWORD count asm("d0"), struct NvidiaBase* base asm("a6"))
 {
     struct G84Card* card = target ? renderingCard(base, target->surface) : NULL;
-    return card && drawG84Triangles(card, target, vertices, count);
+    return card ? drawG84Triangles(card, target, vertices, count) :
+        drawGm206Triangles(&base->gm206_boards, target, vertices, count);
 }
 
 static struct BoardInfo* drawingBoard(const struct RenderInfo* surface asm("a0"), struct NvidiaBase* base asm("a6"))
 {
     struct G84Card* card = renderingCard(base, surface);
-    return card ? card->board : NULL;
+    return card ? card->board : gm206DrawingBoard(&base->gm206_boards, surface);
 }
 
 static BOOL render(const struct G84RenderCommand* command asm("a0"), struct NvidiaBase* base asm("a6"))
@@ -459,7 +460,7 @@ static BOOL render(const struct G84RenderCommand* command asm("a0"), struct Nvid
         return FALSE;
     }
     struct G84Card* card = renderingCard(base, command->state->target.surface);
-    return card && renderG84(card, command);
+    return card ? renderG84(card, command) : renderGm206(&base->gm206_boards, command);
 }
 
 static const APTR functions[] = {

@@ -93,14 +93,21 @@ static uint32_t attributeBytes(const struct Gm206Gr* gr)
     return 32 * (0x600 + 0x1800) * gr->total_tpcs;
 }
 
-static uint32_t tableBytes(unsigned shift)
+static uint32_t tableBytes(unsigned shift, struct Gm206VramRange pixels)
 {
-    return (8u << (30 - shift)) + (8u << (shift - 2));
+    uint32_t tables = 1;
+    if (pixels.size) {
+        uint64_t first = pixels.start >> (shift + 10);
+        uint64_t last = (pixels.start + pixels.size - 1) >> (shift + 10);
+        tables += 4 * (last - first + 1);
+    }
+    return (8u << (30 - shift)) + tables * (8u << (shift - 2));
 }
 
-uint32_t sizeGm206GrContext(const struct Gm206Gr* gr, unsigned shift)
+uint32_t sizeGm206GrContext(const struct Gm206Gr* gr, unsigned shift, struct Gm206VramRange pixels)
 {
-    if (!gr || !gr->powered || gr->context_bytes < 0x100 || (gr->context_bytes & 3) ||
+    if ((pixels.start | pixels.size) & (PAGE - 1) || pixels.start > PRIVATE_VA || pixels.size > PRIVATE_VA - pixels.start ||
+        !gr || !gr->powered || gr->context_bytes < 0x100 || (gr->context_bytes & 3) ||
         (shift != 16 && shift != 17) || !gr->gpcs || gr->gpcs > 2 || !gr->total_tpcs || gr->total_tpcs > 8) {
         return 0;
     }
@@ -118,7 +125,7 @@ uint32_t sizeGm206GrContext(const struct Gm206Gr* gr, unsigned shift)
         }
     }
     uint64_t image = ((uint64_t)gr->context_bytes + PAGE - 1) & ~(uint64_t)(PAGE - 1);
-    uint64_t size = (1 + QUEUE_PAGES + 1) * PAGE + tableBytes(shift) +
+    uint64_t size = (1 + QUEUE_PAGES + 1) * PAGE + tableBytes(shift, pixels) +
         GOLDEN_PREFIX + image + POOL_BYTES + BUNDLE_BYTES + attributeBytes(gr) + SCRATCH_BYTES;
     return total == gr->total_tpcs && size < (1u << (shift + 10)) ? (uint32_t)size : 0;
 }
@@ -383,7 +390,8 @@ static bool programContext(struct Gm206GrContext* ctx, const struct Gm206Gr* gr,
 }
 
 bool buildGm206GrContext(struct Gm206GrContext* ctx, const struct Gm206Gr* gr, const struct Gm206HdmiIo* io,
-    const struct Gm206Memory* mem, struct Gm206VramRange owned, const struct Gm206Blob files[GM206_GR_FILE_COUNT])
+    const struct Gm206Memory* mem, struct Gm206VramRange owned, struct Gm206VramRange pixels,
+    const struct Gm206Blob files[GM206_GR_FILE_COUNT])
 {
     if (!ctx || ctx->bound || ctx->ready || !io || !io->write32 || !io->delay || !io->registers.read32 ||
         io->registers.size < 0x510000 || !mem || !mem->write32 || !mem->bar1.read32 || !files || !validTables(files)) {
@@ -391,15 +399,17 @@ bool buildGm206GrContext(struct Gm206GrContext* ctx, const struct Gm206Gr* gr, c
     }
 
     unsigned shift = gm206VmBigPageShift(&io->registers);
-    uint32_t need = sizeGm206GrContext(gr, shift);
+    uint32_t need = sizeGm206GrContext(gr, shift, pixels);
     struct GrBuffers buffers = {0};
     if (!need || (owned.start & (PAGE - 1)) || owned.size < need || owned.start > mem->bar1.size ||
-        need > mem->bar1.size - owned.start || !readPpcs(&buffers, gr, io)) {
+        need > mem->bar1.size - owned.start || pixels.start > mem->bar1.size || pixels.size > mem->bar1.size - pixels.start ||
+        (pixels.size && pixels.start < owned.start + need && owned.start < pixels.start + pixels.size) ||
+        !readPpcs(&buffers, gr, io)) {
         return false;
     }
 
     uint32_t start = (uint32_t)owned.start;
-    uint32_t page_tables = tableBytes(shift);
+    uint32_t page_tables = tableBytes(shift, pixels);
     uint32_t table = start + (1 + QUEUE_PAGES) * PAGE;
     uint32_t working = table + page_tables;
     uint32_t image_size = (gr->context_bytes + PAGE - 1) & ~(PAGE - 1);
@@ -411,13 +421,19 @@ bool buildGm206GrContext(struct Gm206GrContext* ctx, const struct Gm206Gr* gr, c
     uint32_t scratch = buffers.attributes + attributeBytes(gr);
     uint64_t entries_va = PRIVATE_VA + scratch + SCRATCH_BYTES;
     const struct Gm206VmMapping mappings[] = {
-        {PRIVATE_VA, working, patches, false},
-        {PRIVATE_VA + patches, working + patches, PAGE + POOL_BYTES + BUNDLE_BYTES, true},
-        {PRIVATE_VA + buffers.attributes, working + buffers.attributes, attributeBytes(gr) + SCRATCH_BYTES, false},
-        {entries_va, start + 3 * PAGE, 3 * PAGE, false}
+        {pixels.start, pixels.start, pixels.size, false, GM206_PITCH},
+        {PRIVATE_VA, working, patches, false, GM206_PITCH},
+        {PRIVATE_VA + patches, working + patches, PAGE + POOL_BYTES + BUNDLE_BYTES, true, GM206_PITCH},
+        {PRIVATE_VA + buffers.attributes, working + buffers.attributes, attributeBytes(gr) + SCRATCH_BYTES, false, GM206_PITCH},
+        {entries_va, start + 3 * PAGE, 3 * PAGE, false, GM206_PITCH},
+        {GM206_COLOR_VA + pixels.start, pixels.start, pixels.size, false, GM206_BLOCK},
+        {GM206_Z16_VA + pixels.start, pixels.start, pixels.size, false, GM206_Z16},
+        {GM206_ZF32_VA + pixels.start, pixels.start, pixels.size, false, GM206_ZF32}
     };
     struct Gm206Vm vm;
-    if (!buildGm206Vm(mem, table, page_tables, shift, mappings, 4, &vm)) {
+    unsigned first = pixels.size ? 0 : 1;
+    unsigned count = pixels.size ? sizeof(mappings) / sizeof(*mappings) : 4;
+    if (!buildGm206Vm(mem, table, page_tables, shift, &mappings[first], count, &vm)) {
         return false;
     }
     for (uint32_t offset = 0; offset < (1 + QUEUE_PAGES) * PAGE; offset += 4) {

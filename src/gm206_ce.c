@@ -220,10 +220,10 @@ uint32_t sizeGm206Ce(uint32_t aperture_size)
         return 0;
     }
     // Reserve enough for either supported page-table geometry. All GPU VAs
-    // are BAR1-relative, so this bounds every possible touched directory.
+    // include the pitch mapping and a block-linear alias of P96 memory.
     unsigned intervals = (aperture_size - 1) / (64u << 20) + 1;
-    unsigned tables16 = (1 + intervals) * (128u << 10);
-    unsigned tables17 = (64u << 10) + ((intervals + 1) / 2) * (256u << 10);
+    unsigned tables16 = (1 + 2 * intervals) * (128u << 10);
+    unsigned tables17 = (64u << 10) + ((intervals + 1) / 2) * (512u << 10);
     return QUEUE_BYTES + SCRATCH_BYTES + (tables16 > tables17 ? tables16 : tables17);
 }
 
@@ -284,15 +284,17 @@ bool openGm206Ce(struct Gm206Ce* ce, struct Gm206Fifo* fifo, const struct Gm206M
     uint32_t pages = owned.start;
     ce->scratch = pages + QUEUE_BYTES;
     uint32_t directory = ce->scratch + SCRATCH_BYTES;
-    struct Gm206VmMapping drawing = {pixels.start, pixels.start, pixels.size, false};
-    struct Gm206VmMapping push = {pages + 8192, pages + 8192, 3 * 4096 + SCRATCH_BYTES, false};
-    struct Gm206VmMapping maps[2] = {drawing, push};
+    struct Gm206VmMapping drawing = {pixels.start, pixels.start, pixels.size, false, GM206_PITCH};
+    struct Gm206VmMapping push = {pages + 8192, pages + 8192, 3 * 4096 + SCRATCH_BYTES, false, GM206_PITCH};
+    struct Gm206VmMapping maps[] = {
+        drawing, push, {GM206_COLOR_VA + pixels.start, pixels.start, pixels.size, false, GM206_BLOCK}
+    };
     if (push.va < drawing.va) {
         maps[0] = push;
         maps[1] = drawing;
     }
     struct Gm206Vm vm;
-    if (!buildGm206Vm(memory, directory, private.end - directory, shift, maps, 2, &vm) ||
+    if (!buildGm206Vm(memory, directory, private.end - directory, shift, maps, 3, &vm) ||
         !openGm206Queue(&ce->queue, fifo, &vm, pages, push.va, route.runlist, route.pbdma, route.reset_bit, 0)) {
         return false;
     }

@@ -1,7 +1,10 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "gm206_card.h"
 #include "gm206_channel.h"
+#include "gm206_acr.h"
+#include "gm206_3d.h"
 #include "gm206_ce.h"
+#include "gm206_gr.h"
 #include "gm206_output.h"
 #include "gm206_post.h"
 #include "gm206_vram.h"
@@ -9,7 +12,9 @@
 #include "pci.h"
 
 #include <boardinfo.h>
+#include <nvidia/draw.h>
 #include <dos/var.h>
+#include <dos/dosextens.h>
 #include <exec/memory.h>
 #include <exec/semaphores.h>
 #include <libraries/pcitags.h>
@@ -19,6 +24,13 @@
 #include <proto/exec.h>
 #include <proto/pcie.h>
 #include <proto/timer.h>
+
+// Shader, texture descriptor and vertex data share private channel scratch.
+enum {
+    CLIP_PROGRAM = 0, TEXTURE_PROGRAM = 0x800,
+    IMAGE_DESCRIPTORS = 0x1000, SAMPLER_DESCRIPTORS = 0x1200,
+    TEXTURE_HANDLES = 0x1400, VERTEX_DATA = 0x2000
+};
 
 struct Gm206Card {
     struct Node node;
@@ -30,10 +42,18 @@ struct Gm206Card {
     struct Gm206Memory memory;
     struct Gm206Fifo fifo;
     struct Gm206Ce ce;
-    struct Gm206VramRange ce_range;
+    struct Gm206Acr acr;
+    struct Gm206Gr gr;
+    struct Gm206GrContext gr_context;
+    struct Gm206Queue gr_queue;
+    struct Gm206GrConfig gr_config;
+    struct Gm206Preos preos;
+    struct Gm206VramRange ce_range, acr_range, gr_range;
+    struct Gm206AcrSize acr_size;
+    struct Gm206Blob gr_files[GM206_GR_FILE_COUNT];
     struct SignalSemaphore engine_lock;
     uint32_t userd;
-    BOOL ce_ready, fill_ready;
+    BOOL ce_ready, fill_ready, gr_ready, gr_config_valid;
     struct Gm206Output output;
     struct Gm206DisplayDirectory directory;
     struct NvidiaMode mode;
@@ -88,27 +108,105 @@ static BOOL mapAperture(struct Gm206Card* card)
     return card->bar1 == (UBYTE*)address;
 }
 
+static void freeGrFiles(struct Gm206Card* card)
+{
+    struct ExecBase* SysBase = card->exec;
+    for (unsigned i = 0; i < GM206_GR_FILE_COUNT; ++i) {
+        FreeVec((APTR)card->gr_files[i].bytes);
+        card->gr_files[i] = (struct Gm206Blob){0};
+    }
+}
+
+static void readGrFiles(struct Gm206Card* card)
+{
+    struct ExecBase* SysBase = card->exec;
+    if (SysBase->ThisTask->tc_Node.ln_Type != NT_PROCESS) {
+        return;
+    }
+    struct DosLibrary* DOSBase = (APTR)OpenLibrary("dos.library", 37);
+    if (!DOSBase) {
+        return;
+    }
+
+    for (unsigned i = 0; i < GM206_GR_FILE_COUNT; ++i) {
+        char path[96] = "DEVS:Firmware/nvidia/gm206";
+        if (!AddPart(path, (STRPTR)gm206GrFileNames[i], sizeof(path))) {
+            break;
+        }
+        BPTR file = Open(path, MODE_OLDFILE);
+        if (!file) {
+            break;
+        }
+        LONG bytes = Seek(file, 0, OFFSET_END) < 0 ? -1 : Seek(file, 0, OFFSET_BEGINNING);
+        UBYTE* data = bytes > 0 ? AllocVec(bytes, MEMF_PUBLIC) : NULL;
+        BOOL ok = data && Read(file, data, bytes) == bytes;
+        Close(file);
+        if (!ok) {
+            FreeVec(data);
+            break;
+        }
+        card->gr_files[i] = (struct Gm206Blob){data, bytes};
+    }
+    CloseLibrary((APTR)DOSBase);
+    if (!sizeGm206Acr(card->gr_files, &card->acr_size)) {
+        freeGrFiles(card);
+    }
+}
+
 static void reserveEngines(struct Gm206Card* card, struct Gm206VramRange* display)
 {
     struct Gm206CeRoute route;
     uint32_t ce = findGm206Ce(&card->output.display.registers, &route) ? sizeGm206Ce(card->bar1_size) : 0;
-    if (!ce) {
+    uint32_t acr = card->acr_size.vram;
+    if (!ce && !acr) {
         return;
     }
-    uint64_t bytes = (uint64_t)ce + 4096;
+    uint64_t bytes = (uint64_t)ce + acr + 4096;
     if (bytes >= display->size) {
         return;
     }
 
     // P96 and its display DMA object both end before this reservation.
+    // The WPR comes first because it has the strongest alignment.
     uint64_t first = display->start + display->size - bytes;
-    first &= ~UINT64_C(4095);
+    first &= ~(uint64_t)(acr ? GM206_WPR_ALIGNMENT - 1 : 4095);
     if (first < display->start + 2 * 65536 + 2 * 4096) {
         return;
     }
     display->size = first - display->start;
-    card->ce_range = (struct Gm206VramRange){first, ce};
-    card->userd = first + ce;
+    card->acr_range = (struct Gm206VramRange){first, acr};
+    card->ce_range = (struct Gm206VramRange){first + acr, ce};
+    card->userd = first + acr + ce;
+}
+
+static BOOL verifyGraphics(struct Gm206Card* card)
+{
+    enum { OFFSET = 0x30000, WIDTH = 64, HEIGHT = 8, PITCH = WIDTH * 4, BYTES = PITCH * HEIGHT };
+    struct Gm206GrContext* ctx = &card->gr_context;
+    uint32_t first = ctx->scratch + OFFSET;
+    const uint32_t guard = 0x4ab60d92;
+    for (unsigned i = 0; i < BYTES + 8; i += 4) {
+        writeVram(card, first - 4 + i, guard);
+    }
+
+    struct Gm206Surface surface = {ctx->scratch_va + OFFSET, BYTES, PITCH, WIDTH, HEIGHT, GM206_A8R8G8B8};
+    struct Gm206Rect rect = {2, 3, 3, 2};
+    static const uint32_t color[] = {0x3f800000, 0, 0x3f800000, 0x3f800000};
+    uint32_t packet[64];
+    uint32_t seq = nextGm206Sequence(&card->gr_queue);
+    size_t n = encodeGm206GrClear(&surface, rect, color, card->gr_queue.fence_va, seq, packet, 64);
+    if (!n || submitGm206Queue(&card->gr_queue, packet, n, seq) != GM206_COMPLETED) {
+        return FALSE;
+    }
+
+    for (unsigned i = 0; i < WIDTH * HEIGHT; ++i) {
+        unsigned x = i % WIDTH, y = i / WIDTH;
+        uint32_t want = x >= 2 && x < 5 && y >= 3 && y < 5 ? 0xffff00ff : guard;
+        if (readVram(card, first + i * 4) != want) {
+            return FALSE;
+        }
+    }
+    return readVram(card, first - 4) == guard && readVram(card, first + BYTES) == guard;
 }
 
 static void openEngines(struct Gm206Card* card)
@@ -124,6 +222,48 @@ static void openEngines(struct Gm206Card* card)
                 closeGm206Ce(&card->ce);
             }
         }
+    }
+    struct Gm206VramRange pixels = {card->channel.pixels, card->channel.pixel_bytes};
+    if (card->gr_range.size && card->fifo.owned &&
+        buildGm206GrContext(&card->gr_context, &card->gr, io, &card->memory, card->gr_range, pixels, card->gr_files) &&
+        uploadGm206ClipPrograms(&card->memory, card->gr_context.scratch + CLIP_PROGRAM) &&
+        uploadGm206TexturePrograms(&card->memory, card->gr_context.scratch + TEXTURE_PROGRAM)) {
+        card->gr_ready = openGm206GrQueue(&card->gr_queue, &card->fifo, &card->gr_context) && verifyGraphics(card);
+        if (!card->gr_ready && card->gr_queue.fifo && !closeGm206Queue(&card->gr_queue)) {
+            abortGm206GrQueue(&card->gr_queue);
+        }
+    }
+}
+
+static void prepareGraphics(struct Gm206Card* card, struct Gm206VramRange* display)
+{
+    if (!card->acr_range.size) {
+        return;
+    }
+    struct ExecBase* SysBase = card->exec;
+    struct Gm206HdmiIo* io = &card->output.display;
+    uint8_t* staging = AllocVec(card->acr_size.staging, MEMF_PUBLIC);
+    if (!staging) {
+        return;
+    }
+    bool ready = prepareGm206Gr(&card->gr, io, &card->gr_files[GM206_GR_NONCTX], &card->gr_config, card->bios) &&
+        openGm206Acr(&card->acr, io, &card->memory, card->acr_range, card->gr_files, staging, card->acr_size.staging) &&
+        startGm206GrContextControl(&card->gr, io);
+    FreeVec(staging);
+
+    if (ready) {
+        uint32_t size = sizeGm206GrContext(&card->gr, gm206VmBigPageShift(&io->registers), *display);
+        if (size && display->size > (uint64_t)size + 2 * 65536 + 2 * 4096) {
+            // Reserve FECS's requested image and the associated buffers
+            // before the display DMA object or P96 can expose any of them.
+            uint64_t start = (display->start + display->size - size) & ~UINT64_C(4095);
+            card->gr_range = (struct Gm206VramRange){start, size};
+            display->size = start - display->start;
+            return;
+        }
+    }
+    if (card->gr.powered && (!card->acr.owned || closeGm206Acr(&card->acr, io))) {
+        powerDownGm206Gr(&card->gr, io);
     }
 }
 
@@ -146,9 +286,23 @@ static BOOL readFirmware(struct Gm206Card* card)
             enum Gm206ColdResult post = postGm206(io, readNvidiaByte, writeNvidiaByte, image, size);
             if (post == GM206_COLD_READY || post == GM206_COLD_ALREADY) {
                 unsigned legacy = card->directory.legacy_size;
-                card->bios = AllocVec(legacy, MEMF_PUBLIC);
+                struct Gm206Firmware fw;
+                BOOL own_preos = post == GM206_COLD_READY && readGm206Firmware(image, size, &fw) && fw.has_preos;
+                unsigned keep = own_preos ? size : legacy;
+                card->gr_config_valid = readGm206GrConfig(image, size, &card->gr_config);
+                if (card->gr_config_valid && card->gr_config.controls) {
+                    unsigned end = card->gr_config.offset + 4u * (card->gr_config.controls + card->gr_config.values);
+                    if (keep < end) {
+                        keep = end;
+                    }
+                }
+                card->bios = AllocVec(keep, MEMF_PUBLIC);
                 if (card->bios) {
-                    CopyMem(image, card->bios, legacy);
+                    CopyMem(image, card->bios, keep);
+                    if (own_preos) {
+                        card->preos = (struct Gm206Preos){card->bios, fw.preos};
+                        card->acr.preos = &card->preos;
+                    }
                     card->output.rom = card->bios;
                     card->output.rom_size = legacy;
                     card->output.cold_init = post == GM206_COLD_READY;
@@ -289,7 +443,11 @@ static BOOL acquireCard(struct Gm206Card* card)
         return FALSE;
     }
     InitSemaphore(&card->engine_lock);
+    if (card->gr_config_valid) {
+        readGrFiles(card);
+    }
     reserveEngines(card, &display_range);
+    prepareGraphics(card, &display_range);
     UBYTE* instance = AllocVec(GM206_DISPLAY_INSTANCE_BYTES, MEMF_PUBLIC);
     if (!instance) {
         return FALSE;
@@ -309,7 +467,16 @@ static BOOL releaseCard(struct Gm206Card* card)
 {
     struct Library* PCIEBase = card->pci.library;
     struct ExecBase* SysBase = card->exec;
+    if (card->gr_context.bound || !closeGm206Queue(&card->gr_queue)) {
+        return FALSE;
+    }
     if (card->ce.queue.fifo && !closeGm206Ce(&card->ce)) {
+        return FALSE;
+    }
+    if (card->acr.owned && !closeGm206Acr(&card->acr, &card->output.display)) {
+        return FALSE;
+    }
+    if (card->gr.powered && !powerDownGm206Gr(&card->gr, &card->output.display)) {
         return FALSE;
     }
     if (card->fifo.owned && !closeGm206Fifo(&card->fifo)) {
@@ -332,9 +499,11 @@ static BOOL releaseCard(struct Gm206Card* card)
     FreeVec(card->clocks);
     FreeVec(card->edid);
     FreeVec(card->bios);
+    freeGrFiles(card);
     card->clocks = NULL;
     card->edid = NULL;
     card->bios = NULL;
+    card->acr.preos = NULL;
     return !card->pci.board || releaseNvidiaRegisters(&card->pci);
 }
 
@@ -634,6 +803,297 @@ static BOOL finishDrawing(struct Gm206Card* card, enum Gm206Submit result)
         }
     }
     return result != GM206_NOT_SUBMITTED;
+}
+
+static struct Gm206Card* renderingCard(struct List* boards, const struct RenderInfo* surface)
+{
+    if (!surface || !surface->Memory) {
+        return NULL;
+    }
+
+    for (struct Node* node = boards->lh_Head; node->ln_Succ; node = node->ln_Succ) {
+        struct Gm206Card* card = (APTR)node;
+        if (card->initialized && card->ce_ready && card->gr_ready &&
+            (ULONG)surface->Memory - (ULONG)card->board->MemoryBase < card->board->MemorySize) {
+            return card;
+        }
+    }
+    return NULL;
+}
+
+struct BoardInfo* gm206DrawingBoard(struct List* boards, const struct RenderInfo* surface)
+{
+    struct Gm206Card* card = renderingCard(boards, surface);
+    return card ? card->board : NULL;
+}
+
+static uint32_t floatBits(FLOAT f)
+{
+    union { FLOAT f; uint32_t u; } bits = {.f = f};
+    return bits.u;
+}
+
+static BOOL renderSurface(struct Gm206Card* card, const struct G84DrawTarget* target,
+    struct Gm206Surface* surface, struct Gm206Rect* rect)
+{
+    const struct RenderInfo* ri = target->surface;
+    if (!target->width || !target->height || !drawingSurface(card, ri, ri->RGBFormat, 0, target->height, surface) ||
+        target->width > surface->width || (uint64_t)surface->pitch * target->height > surface->bytes ||
+        target->scissor_x > target->width || target->scissor_width > target->width - target->scissor_x ||
+        target->scissor_y > target->height || target->scissor_height > target->height - target->scissor_y) {
+        return FALSE;
+    }
+
+    surface->width = target->width;
+    surface->bytes = surface->pitch * target->height;
+    *rect = (struct Gm206Rect){target->scissor_x, target->scissor_y, target->scissor_width, target->scissor_height};
+    return TRUE;
+}
+
+static BOOL renderPlane(const struct Gm206Card* card, APTR plane, unsigned width, unsigned height, unsigned cpp,
+    uint32_t* pitch, uint64_t* address, uint64_t* bytes)
+{
+    uint32_t offset = (ULONG)plane - (ULONG)card->board->MemoryBase;
+    uint32_t rows = (height + 7u) & ~7u;
+    *pitch = (width * cpp + 63u) & ~63u;
+    *bytes = (uint64_t)*pitch * rows;
+    if (!plane || offset >= card->board->MemorySize || *bytes > card->board->MemorySize - offset) {
+        return FALSE;
+    }
+    *address = card->channel.pixels + offset;
+    return !(*address & 4095);
+}
+
+static BOOL completeGraphics(struct Gm206Card* card, enum Gm206Submit status)
+{
+    if (status == GM206_IN_FLIGHT) {
+        while (!drainGm206Queue(&card->gr_queue)) {
+            if (abortGm206GrQueue(&card->gr_queue)) {
+                card->gr_ready = FALSE;
+                return FALSE;
+            }
+        }
+        return TRUE;
+    }
+    return status == GM206_COMPLETED;
+}
+
+static BOOL submitTriangles(struct Gm206Card* card, const struct G84DrawTarget* target, const struct Gm206Surface* surface,
+    struct Gm206Rect rect, const struct Gm206GrState* state, const struct G84ClipVertex* vertices,
+    const struct G84TextureCoordinates* uv, unsigned count)
+{
+    if (!vertices || !count || count > NVIDIA_TRIANGLE_BATCH_MAX || count % 3) {
+        return FALSE;
+    }
+
+    bool textured = state && state->textures;
+    if (textured && !uv) {
+        return FALSE;
+    }
+    uint32_t viewport[6];
+    for (unsigned i = 0; i < 3; ++i) {
+        viewport[i] = floatBits(target->scale[i]);
+        viewport[i + 3] = floatBits(target->translate[i]);
+    }
+    uint32_t packet[256];
+    uint32_t seq = nextGm206Sequence(&card->gr_queue);
+    struct Gm206GrContext* ctx = &card->gr_context;
+    uint64_t program = ctx->scratch_va + (textured ? TEXTURE_PROGRAM : CLIP_PROGRAM);
+    size_t words = encodeGm206TiledTriangles(surface, rect, state, viewport, program,
+        ctx->scratch_va + VERTEX_DATA, count, card->gr_queue.fence_va, seq, packet, 256);
+    if (!words) {
+        return FALSE;
+    }
+
+    for (unsigned i = 0; i < count; ++i) {
+        uint32_t off = ctx->scratch + VERTEX_DATA + i * (textured ? 36 : 20);
+        writeVram(card, off, floatBits(vertices[i].x));
+        writeVram(card, off + 4, floatBits(vertices[i].y));
+        writeVram(card, off + 8, floatBits(vertices[i].z));
+        writeVram(card, off + 12, floatBits(vertices[i].w));
+        writeVram(card, off + 16, vertices[i].rgba);
+        if (textured) {
+            writeVram(card, off + 20, floatBits(uv[i].s0));
+            writeVram(card, off + 24, floatBits(uv[i].t0));
+            writeVram(card, off + 28, floatBits(uv[i].s1));
+            writeVram(card, off + 32, floatBits(uv[i].t1));
+        }
+    }
+    return completeGraphics(card, submitGm206Queue(&card->gr_queue, packet, words, seq));
+}
+
+// A P96 bitmap can have a smaller alignment than a pitch-linear B197 target.
+// Copy only the scissor rectangle to and from an aligned GPU surface.
+static BOOL drawLinear(struct Gm206Card* card, const struct G84DrawTarget* target,
+    const struct Gm206Surface* surface, struct Gm206Rect rect, const struct G84ClipVertex* vertices, UWORD count)
+{
+    if (!((surface->address | surface->pitch) & 127)) {
+        return submitTriangles(card, target, surface, rect, NULL, vertices, NULL, count);
+    }
+
+    struct BoardInfo* board = card->board;
+    struct Gm206Surface aligned = *surface;
+    unsigned cpp = surface->format == GM206_R5G6B5 ? 2 : 4;
+    aligned.pitch = (surface->width * cpp + 127) & ~127u;
+    aligned.bytes = (uint64_t)aligned.pitch * surface->height;
+    if (aligned.bytes + 127 > board->MemorySize || !board->AllocCardMem || !board->FreeCardMem) {
+        return FALSE;
+    }
+
+    APTR storage = board->AllocCardMem(board, (ULONG)aligned.bytes + 127, FALSE, FALSE, 0, NULL, RGBFB_NONE);
+    if (!storage) {
+        return FALSE;
+    }
+    ULONG offset = (ULONG)storage - (ULONG)board->MemoryBase;
+    BOOL ok = FALSE;
+    if (offset <= board->MemorySize - (ULONG)aligned.bytes - 127) {
+        aligned.address = (card->channel.pixels + offset + 127) & ~UINT64_C(127);
+        ok = finishDrawing(card, copyGm206Ce(&card->ce, surface, &aligned, rect, rect.x, rect.y)) &&
+            submitTriangles(card, target, &aligned, rect, NULL, vertices, NULL, count) &&
+            finishDrawing(card, copyGm206Ce(&card->ce, &aligned, surface, rect, rect.x, rect.y));
+    }
+    board->FreeCardMem(board, storage);
+    return ok;
+}
+
+BOOL drawGm206Triangles(struct List* boards, const struct G84DrawTarget* target,
+    const struct G84ClipVertex* vertices, UWORD count)
+{
+    struct Gm206Card* card = target ? renderingCard(boards, target->surface) : NULL;
+    struct Gm206Surface surface;
+    struct Gm206Rect rect;
+    if (!card || !renderSurface(card, target, &surface, &rect)) {
+        return FALSE;
+    }
+
+    struct ExecBase* SysBase = card->exec;
+    ObtainSemaphore(&card->engine_lock);
+    BOOL ok = card->gr_ready && (!rect.width || !rect.height ||
+        drawLinear(card, target, &surface, rect, vertices, count));
+    ReleaseSemaphore(&card->engine_lock);
+    return ok;
+}
+
+static BOOL renderCommand(struct Gm206Card* card, const struct G84RenderCommand* command)
+{
+    const struct G84RenderState* state = command->state;
+    const struct G84DrawTarget* target = &state->target;
+    struct Gm206Surface linear;
+    struct Gm206Rect rect;
+    if (!renderSurface(card, target, &linear, &rect) || command->operation > NVIDIA_RENDER_STORE) {
+        return FALSE;
+    }
+    struct Gm206Surface tiled = linear;
+    if (!renderPlane(card, state->color, tiled.width, tiled.height, tiled.format == GM206_R5G6B5 ? 2 : 4,
+        &tiled.pitch, &tiled.address, &tiled.bytes)) {
+        return FALSE;
+    }
+
+    if (tiled.address < linear.address + linear.bytes && linear.address < tiled.address + tiled.bytes) {
+        return FALSE;
+    }
+    uint64_t color_offset = tiled.address;
+    tiled.address += GM206_COLOR_VA;
+
+    uint32_t packet[128];
+    struct Gm206Queue* queue = &card->ce.queue;
+    if (command->operation == NVIDIA_RENDER_LOAD || command->operation == NVIDIA_RENDER_STORE) {
+        uint32_t seq = nextGm206Sequence(queue);
+        size_t n = encodeGm206ColorTransfer(&linear, &tiled, command->operation == NVIDIA_RENDER_STORE,
+            queue->fence_va, seq, packet, 128);
+        return n && finishDrawing(card, submitGm206Queue(queue, packet, n, seq));
+    }
+    if (!rect.width || !rect.height) {
+        return TRUE;
+    }
+
+    struct Gm206GrState gr = {
+        .depth_func = state->depth_func, .depth_write = state->depth_write,
+        .depth_value = floatBits(command->depth_value), .alpha_ref = floatBits(state->alpha_ref),
+        .alpha_func = state->alpha_func, .blend = state->blend,
+        .src_rgb = state->src_rgb, .dst_rgb = state->dst_rgb, .src_alpha = state->src_alpha, .dst_alpha = state->dst_alpha,
+        .equation_rgb = state->equation_rgb, .equation_alpha = state->equation_alpha,
+        .polygon_offset = state->polygon_offset, .offset_factor = floatBits(state->offset_factor),
+        .offset_units = floatBits(state->offset_units), .channels = state->color_mask
+    };
+
+    if (state->depth_bits) {
+        uint64_t bytes;
+        if ((state->depth_bits != 16 && state->depth_bits != 32) ||
+            !renderPlane(card, state->depth, tiled.width, tiled.height, state->depth_bits / 8,
+                &gr.depth_pitch, &gr.depth, &bytes) ||
+            (gr.depth < color_offset + tiled.bytes && color_offset < gr.depth + bytes) ||
+            (gr.depth < linear.address + linear.bytes && linear.address < gr.depth + bytes)) {
+            return FALSE;
+        }
+        gr.depth_bits = state->depth_bits;
+        gr.depth += gr.depth_bits == 16 ? GM206_Z16_VA : GM206_ZF32_VA;
+    }
+    if (command->operation == NVIDIA_RENDER_CLEAR) {
+        gr.clear_depth = state->depth_bits && command->clear_depth;
+        gr.channels = command->clear_channels;
+        uint32_t color[4];
+        for (unsigned i = 0; i < 4; ++i) {
+            color[i] = floatBits(command->color_value[i]);
+        }
+        queue = &card->gr_queue;
+        uint32_t seq = nextGm206Sequence(queue);
+        size_t n = encodeGm206TiledClear(&tiled, rect, &gr, color, queue->fence_va, seq, packet, 128);
+        return n && completeGraphics(card, submitGm206Queue(queue, packet, n, seq));
+    }
+    struct Gm206TextureBindings textures;
+    if (state->textures[0].rgba) {
+        if (!command->coordinates) {
+            return FALSE;
+        }
+        struct Gm206GrContext* ctx = &card->gr_context;
+        textures = (struct Gm206TextureBindings){
+            .images = ctx->scratch_va + IMAGE_DESCRIPTORS, .samplers = ctx->scratch_va + SAMPLER_DESCRIPTORS,
+            .handles = ctx->scratch_va + TEXTURE_HANDLES, .units = state->textures[1].rgba ? 2 : 1
+        };
+        struct Gm206TextureDescriptor descriptors[2];
+        for (unsigned i = 0; i < textures.units; ++i) {
+            const struct G84TextureView* view = &state->textures[i];
+            uint32_t offset = (ULONG)view->rgba - (ULONG)card->board->MemoryBase;
+            if (offset >= card->board->MemorySize) {
+                return FALSE;
+            }
+            struct Gm206Texture texture = {
+                card->channel.pixels + offset, card->board->MemorySize - offset,
+                view->pitch, view->width, view->height, view->clamp_s, view->clamp_t, view->min_linear, view->mag_linear
+            };
+            if (!describeGm206Texture(&texture, &descriptors[i])) {
+                return FALSE;
+            }
+        }
+        for (unsigned i = 0; i < textures.units; ++i) {
+            for (unsigned j = 0; j < 8; ++j) {
+                writeVram(card, ctx->scratch + IMAGE_DESCRIPTORS + 32 * i + 4 * j, descriptors[i].image[j]);
+                writeVram(card, ctx->scratch + SAMPLER_DESCRIPTORS + 32 * i + 4 * j, descriptors[i].sampler[j]);
+            }
+        }
+        gr.textures = &textures;
+    } else if (state->textures[1].rgba) {
+        return FALSE;
+    }
+    for (unsigned i = 0; i < 4; ++i) {
+        gr.blend_color[i] = floatBits(state->blend_color[i]);
+    }
+    return submitTriangles(card, target, &tiled, rect, &gr, command->vertices, command->coordinates, command->count);
+}
+
+BOOL renderGm206(struct List* boards, const struct G84RenderCommand* command)
+{
+    struct Gm206Card* card = renderingCard(boards, command->state->target.surface);
+    if (!card) {
+        return FALSE;
+    }
+
+    struct ExecBase* SysBase = card->exec;
+    ObtainSemaphore(&card->engine_lock);
+    BOOL ok = card->gr_ready && card->ce_ready && renderCommand(card, command);
+    ReleaseSemaphore(&card->engine_lock);
+    return ok;
 }
 
 static void fillRect(struct BoardInfo* board asm("a0"), struct RenderInfo* ri asm("a1"), WORD x asm("d0"),

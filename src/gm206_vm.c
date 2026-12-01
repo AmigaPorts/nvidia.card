@@ -46,6 +46,9 @@ bool buildGm206Vm(const struct Gm206Memory* memory, uint32_t backing, uint32_t c
     uint64_t end = 0;
     for (unsigned i = 0; i < count; ++i) {
         const struct Gm206VmMapping* m = &mappings[i];
+        if (m->kind != GM206_PITCH && m->kind != GM206_BLOCK && m->kind != GM206_Z16 && m->kind != GM206_ZF32) {
+            return false;
+        }
         if (!m->size || ((m->physical | m->va | m->size) & 4095) || m->va < end ||
             m->va >= limit || m->physical >= limit || m->size > limit - m->va || m->size > limit - m->physical) {
             return false;
@@ -89,7 +92,8 @@ bool buildGm206Vm(const struct Gm206Memory* memory, uint32_t backing, uint32_t c
                 last_dir = dir;
             }
             uint32_t pte_offset = (uint32_t)((va >> 12) * 8) & (table_bytes - 1);
-            store64(memory, table + pte_offset, ((m->physical + off) >> 8) | (m->privileged ? 3u : 1u));
+            store64(memory, table + pte_offset, ((uint64_t)m->kind << 36) |
+                ((m->physical + off) >> 8) | (m->privileged ? 3u : 1u));
         }
     }
 
