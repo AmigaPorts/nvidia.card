@@ -24,8 +24,14 @@
  *
  * GM206 readback adapted from Nouveau headgf119.c and headnv50.c in AROS
  * 3793aefc6f2d8498b9629eec852e1613cf69f21f. See SOURCES.md.
+ * Armed SOR state follows Red Hat's MIT-licensed gf119_sor_state and
+ * gf119_sor_cnt in Nouveau gf119.c, revision fe6ff8d5d675.
+ * Copyright 2012 Red Hat Inc.
+ * Firmware POST detection follows gf100_devinit_preinit and gm107_devinit_disable
+ * from the same revision. Copyright 2013 Red Hat Inc.
  */
 #include "gm206.h"
+#include "vga.h"
 
 #define GM206_CHIPSET 0x126
 #define HEAD_STATE_BASE 0x640400
@@ -39,6 +45,44 @@ static uint32_t readRegister(const struct NvidiaRegisters* registers, uint32_t o
     return registers->read32(registers->context, offset);
 }
 
+enum Gm206PostState readGm206PostState(const struct NvidiaRegisters* registers,
+    uint8_t (*read8)(void*, uint32_t), void (*write8)(void*, uint32_t, uint8_t), struct Gm206PostInfo* info)
+{
+    if (!info) {
+        return GM206_POST_UNKNOWN;
+    }
+    *info = (struct Gm206PostInfo){.scratch = UINT32_MAX};
+
+    if (!registers || !registers->read32 || registers->size < 0x022410 ||
+        ((readRegister(registers, 0) >> 20) & 0x1ff) != GM206_CHIPSET) {
+        return GM206_POST_UNKNOWN;
+    }
+    info->scratch = readRegister(registers, 0x02240c);
+    if (info->scratch == UINT32_MAX) {
+        return GM206_POST_UNKNOWN;
+    }
+    if (info->scratch & 2) {
+        return GM206_POST_COMPLETE;
+    }
+
+    // A fused-off display has no VGA registers. Its DEVINIT marker is definitive.
+    uint32_t disabled = readRegister(registers, 0x021c04);
+    if (disabled == UINT32_MAX) {
+        return GM206_POST_UNKNOWN;
+    }
+    if (disabled & 1) {
+        return GM206_POST_REQUIRED;
+    }
+
+    if (registers->size <= NVIDIA_VGA_CRTC_DATA ||
+        !readNvidiaBootCrtc(registers->context, read8, write8, &info->cr00, &info->cr1a)) {
+        return GM206_POST_UNKNOWN;
+    }
+
+    info->crtc_read = true;
+    return info->cr00 || info->cr1a ? GM206_POST_COMPLETE : GM206_POST_REQUIRED;
+}
+
 enum NvidiaDisplayResult readGm206Display(const struct NvidiaRegisters* registers, struct NvidiaDisplay* display)
 {
     if (!registers || !registers->read32 || !display || registers->size < HEAD_STATE_LAST + 4) {
@@ -50,10 +94,20 @@ enum NvidiaDisplayResult readGm206Display(const struct NvidiaRegisters* register
         return NVIDIA_DISPLAY_UNSUPPORTED_CHIP;
     }
     result.head_count = readRegister(registers, 0x022448);
-    result.head_mask = readRegister(registers, 0x612004) & 15;
+    uint32_t resources = readRegister(registers, 0x612004);
+    result.head_mask = resources & 15;
     if (!result.head_count || result.head_count > NVIDIA_MAX_HEADS || (result.head_mask >> result.head_count)) {
         return NVIDIA_DISPLAY_BAD_HEADS;
     }
+    result.sor_mask = (resources >> 8) & 0xff;
+    for (unsigned i = 0; i < GM206_MAX_SORS; ++i) {
+        if (result.sor_mask & (1U << i)) {
+            uint32_t control = readRegister(registers, 0x640200 + i * 0x20);
+            result.sors[i].heads = control & 15;
+            result.sors[i].protocol = (control >> 8) & 15;
+        }
+    }
+
     for (unsigned i = 0; i < result.head_count; ++i) {
         if (!(result.head_mask & (1U << i))) {
             continue;

@@ -1,0 +1,215 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright 2012, 2013, 2014 Red Hat Inc. See COPYING.MIT.
+ * BIT tokens, PMU descriptors and GM200 DEVINIT inputs follow Nouveau
+ * nvkm/subdev/bios/{bit,base,pmu}.c and devinit/gm200.c at fe6ff8d5d675.
+ * Falcon v1 format verified against NVIDIA nvgpu bios.h at 21d928824dc7. */
+#include "gm206_firmware.h"
+#include "gm206_rom.h"
+
+struct RomLayout {
+    const uint8_t* image;
+    unsigned legacy_size;
+    unsigned data_offset;
+    unsigned data_size;
+};
+
+static unsigned read16(const uint8_t* p)
+{
+    return p[0] | (unsigned)p[1] << 8;
+}
+
+static uint32_t read32(const uint8_t* p)
+{
+    return read16(p) | (uint32_t)read16(p + 2) << 16;
+}
+
+// VBIOS table pointers count the legacy image followed by the NVIDIA data image.
+// An intervening EFI option ROM is visible to PCI but occupies no VBIOS table addresses.
+static bool romLayout(const uint8_t* image, unsigned size, struct RomLayout* layout)
+{
+    unsigned offset = 0;
+    for (;;) {
+        struct Gm206RomPart part;
+        if (inspectGm206RomPart(image + offset, size - offset, &part) != GM206_ROM_OK ||
+            !part.size || part.size > size - offset) {
+            return false;
+        }
+
+        if (offset == 0) {
+            if (part.type != 0) {
+                return false;
+            }
+            layout->image = image;
+            layout->legacy_size = part.size;
+        } else if (part.type == 0xe0 && !layout->data_size) {
+            layout->data_offset = offset;
+            layout->data_size = part.size;
+        }
+        if (part.last) {
+            return true;
+        }
+        offset += part.size;
+    }
+}
+
+static bool resolve(const struct RomLayout* layout, uint32_t pointer, uint32_t size, uint32_t* offset)
+{
+    if (pointer < layout->legacy_size) {
+        if (size > layout->legacy_size - pointer) {
+            return false;
+        }
+        *offset = pointer;
+    } else {
+        pointer -= layout->legacy_size;
+        if (!layout->data_size || pointer > layout->data_size || size > layout->data_size - pointer) {
+            return false;
+        }
+        *offset = layout->data_offset + pointer;
+    }
+    return true;
+}
+
+static const uint8_t* bitHeader(const struct RomLayout* layout)
+{
+    for (unsigned pos = 0; layout->legacy_size - pos >= 12; ++pos) {
+        const uint8_t* header = layout->image + pos;
+        if (read16(header) != 0xb8ff || read32(header + 2) != 0x00544942 || read16(header + 6) != 0x0100) {
+            continue;
+        }
+
+        unsigned length = header[8];
+        if (length < 12 || header[9] < 6 || length + (unsigned)header[9] * header[10] > layout->legacy_size - pos) {
+            continue;
+        }
+        uint8_t sum = 0;
+        for (unsigned i = 0; i < length; ++i) {
+            sum += header[i];
+        }
+        if (!sum) {
+            return header;
+        }
+    }
+    return 0;
+}
+
+static const uint8_t* bitData(const struct RomLayout* layout, const uint8_t* bit, unsigned id,
+    unsigned version, unsigned required)
+{
+    const uint8_t* data = 0;
+    for (unsigned i = 0; i < bit[10]; ++i) {
+        const uint8_t* token = bit + bit[8] + i * bit[9];
+        if (token[0] != id) {
+            continue;
+        }
+        unsigned length = read16(token + 2);
+        unsigned pointer = read16(token + 4);
+        uint32_t offset;
+        if (data || token[1] != version || length < required || !pointer ||
+            !resolve(layout, pointer, length, &offset)) {
+            return 0;
+        }
+        data = layout->image + offset;
+    }
+    return data;
+}
+
+static bool initRange(const struct RomLayout* layout, const uint8_t* entry, struct Gm206FirmwareRange* range)
+{
+    unsigned pointer = read16(entry);
+    range->size = read16(entry + 2);
+    return (!range->size || pointer) && resolve(layout, pointer, range->size, &range->offset);
+}
+
+static bool application(const struct RomLayout* layout, uint32_t pointer, struct Gm206PmuApplication* app)
+{
+    uint32_t offset;
+    if (!pointer || !resolve(layout, pointer, 0x30, &offset)) {
+        return false;
+    }
+
+    const uint8_t* desc = layout->image + offset;
+    uint32_t stored_size = read32(desc);
+    uint32_t base = read32(desc + 0x10);
+    uint32_t imem_size = read32(desc + 0x14);
+    uint32_t start = read32(desc + 0x18);
+    uint32_t end = read32(desc + 0x1c);
+    uint32_t code_size = read32(desc + 0x20);
+    uint32_t data_offset = read32(desc + 0x24);
+    uint32_t data_address = read32(desc + 0x28);
+    uint32_t data_size = read32(desc + 0x2c);
+
+    // A set low bit identifies a later, versioned descriptor. GM206 uses an uncompressed v1 image.
+    if ((stored_size & 1) || stored_size != read32(desc + 4) || stored_size > UINT32_MAX - 0x30 ||
+        !resolve(layout, pointer, 0x30 + stored_size, &offset) ||
+        end < start || end > UINT32_MAX - base || code_size > UINT32_MAX - (base + end) ||
+        data_size > UINT32_MAX - data_address || data_offset > stored_size || data_size > stored_size - data_offset) {
+        return false;
+    }
+    uint32_t boot_size = end - start;
+    if ((!boot_size && !code_size) || imem_size > stored_size || boot_size > imem_size ||
+        code_size > imem_size - boot_size) {
+        return false;
+    }
+
+    uint32_t payload = offset + 0x30;
+    app->entry = read32(desc + 8);
+    app->args = read32(desc + 12);
+    app->boot = (struct Gm206FirmwareSegment){payload, base + start, boot_size};
+    app->code = (struct Gm206FirmwareSegment){payload + boot_size, base + end, code_size};
+    app->data = (struct Gm206FirmwareSegment){payload + data_offset, data_address, data_size};
+    return true;
+}
+
+bool readGm206Firmware(const uint8_t* image, unsigned size, struct Gm206Firmware* firmware)
+{
+    struct RomLayout layout = {0};
+    if (!image || !firmware || !romLayout(image, size, &layout)) {
+        return false;
+    }
+    const uint8_t* bit = bitHeader(&layout);
+    if (!bit) {
+        return false;
+    }
+    const uint8_t* falcon = bitData(&layout, bit, 'p', 2, 4);
+    const uint8_t* init = bitData(&layout, bit, 'I', 1, 0x1c);
+    struct Gm206Firmware result = {0};
+    if (!falcon || !init || !initRange(&layout, init + 0x14, &result.tables) ||
+        !initRange(&layout, init + 0x18, &result.scripts)) {
+        return false;
+    }
+
+    uint32_t pointer = read32(falcon);
+    uint32_t offset;
+    if (!pointer || !resolve(&layout, pointer, 6, &offset)) {
+        return false;
+    }
+    const uint8_t* table = image + offset;
+    if (table[0] != 1 || table[1] < 6 || table[2] < 6 || table[4] != 1 || table[5] != 0x30 ||
+        !resolve(&layout, pointer, table[1] + (unsigned)table[2] * table[3], &offset)) {
+        return false;
+    }
+
+    bool has_devinit = false;
+    for (unsigned i = 0; i < table[3]; ++i) {
+        const uint8_t* record = table + table[1] + i * table[2];
+        if (record[1] != 1) { // PMU
+            continue;
+        }
+        if (record[0] == 4) {
+            if (has_devinit || !application(&layout, read32(record + 2), &result.devinit)) {
+                return false;
+            }
+            has_devinit = true;
+        } else if (record[0] == 1) {
+            if (result.has_preos || !application(&layout, read32(record + 2), &result.preos)) {
+                return false;
+            }
+            result.has_preos = true;
+        }
+    }
+    if (!has_devinit) {
+        return false;
+    }
+    *firmware = result;
+    return true;
+}

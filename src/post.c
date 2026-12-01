@@ -9,6 +9,7 @@
  * G84 GPIO drive and mode fields: Nouveau gpio/nv50.c at fe6ff8d5d675c017, same license.
  */
 #include "post.h"
+#include "vga.h"
 #include <stddef.h>
 
 struct Post {
@@ -115,26 +116,7 @@ static void writeIndex(const struct G84PostIo* io, unsigned port, unsigned index
 
 bool readG84BootCrtc(const struct G84PostIo* io, uint8_t* cr00, uint8_t* cr1a)
 {
-    if (!io || !io->read_byte || !io->write_byte || !cr00 || !cr1a) {
-        return false;
-    }
-
-    // A disabled VGA aperture can return the same value for every index.
-    // Check the selector before interpreting two zero data bytes as a cold card.
-    uint32_t selector = G84_PRMIO + 0x3d4;
-    uint8_t saved = io->read_byte(io->context, selector);
-    uint8_t first = readIndex(io, 0x3d4, 0);
-    bool selected = io->read_byte(io->context, selector) == 0;
-    uint8_t second = readIndex(io, 0x3d4, 0x1a);
-    selected = selected && io->read_byte(io->context, selector) == 0x1a;
-    io->write_byte(io->context, selector, saved);
-
-    if (io->read_byte(io->context, selector) != saved || !selected) {
-        return false;
-    }
-    *cr00 = first;
-    *cr1a = second;
-    return true;
+    return io && readNvidiaBootCrtc(io->context, io->read_byte, io->write_byte, cr00, cr1a);
 }
 
 static void enableVga(const struct G84PostIo* io)

@@ -19,6 +19,11 @@ add_library(nvidia_hardware OBJECT
     src/copy.c
     src/pci.c
     src/gm206.c
+    src/gm206_rom.c
+    src/gm206_vram.c
+    src/gm206_firmware.c
+    src/gm206_post.c
+    src/gm206_hdmi.c
     src/g84.c
     src/coldstart.c
     src/devinit.c
@@ -36,6 +41,8 @@ add_executable(nvidia.card
     src/main.c
     src/scanout.c
     src/blitter.c
+    src/gm206_2d.c
+    src/gm206_gr_firmware.c
     src/render.c
     src/nouveau/context.c
 )

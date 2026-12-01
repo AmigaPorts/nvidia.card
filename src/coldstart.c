@@ -1,21 +1,16 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "pci.h"
 #include "post.h"
-#include <devices/timer.h>
+#include "nvidia_timer.h"
 #include <exec/memory.h>
 #define __NOLIBBASE__
 #include <proto/exec.h>
 #include <proto/pcie.h>
 #include <proto/timer.h>
 
-struct BootTimer {
-    struct timerequest request;
-    ULONG frequency;
-};
-
-static void delayUs(void* context, unsigned us)
+void delayNvidiaUs(void* context, unsigned us)
 {
-    struct BootTimer* timer = context;
+    struct NvidiaTimer* timer = context;
     struct Device* TimerBase = timer->request.tr_node.io_Device;
     struct EClockVal start, now;
     ULONG ticks = ((uint64_t)us * timer->frequency + 999999) / 1000000;
@@ -32,13 +27,13 @@ enum G84ColdResult coldStartG84(struct NvidiaPci* pci, struct ExecBase* SysBase,
     if (registers.size < 0x1000000 || ((registers.read32(pci, 0) >> 20) & 0x1ff) != 0x84) {
         return G84_COLD_UNAVAILABLE;
     }
-    struct BootTimer timer = {0};
+    struct NvidiaTimer timer = {0};
     struct G84PostIo io = {.context = pci,
         .read = registers.read32,
         .write = writeNvidiaRegister,
         .read_byte = readNvidiaByte,
         .write_byte = writeNvidiaByte,
-        .delay = delayUs,
+        .delay = delayNvidiaUs,
         .timer = &timer};
     uint8_t horizontal, repaint;
     uint32_t vram = registers.read32(pci, 0x10020c);

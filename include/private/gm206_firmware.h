@@ -1,0 +1,35 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+
+struct Gm206FirmwareRange {
+    uint32_t offset;
+    uint32_t size;
+};
+
+struct Gm206FirmwareSegment {
+    uint32_t offset;
+    uint32_t address;
+    uint32_t size;
+};
+
+struct Gm206PmuApplication {
+    uint32_t entry;
+    uint32_t args;
+    struct Gm206FirmwareSegment boot;
+    struct Gm206FirmwareSegment code;
+    struct Gm206FirmwareSegment data;
+};
+
+struct Gm206Firmware {
+    struct Gm206PmuApplication devinit;
+    struct Gm206PmuApplication preos;
+    bool has_preos;
+    struct Gm206FirmwareRange tables;
+    struct Gm206FirmwareRange scripts;
+};
+
+// Offsets refer to the raw PCI ROM image. Addresses, entry and args refer to the PMU.
+bool readGm206Firmware(const uint8_t* image, unsigned size, struct Gm206Firmware* firmware);

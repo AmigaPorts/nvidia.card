@@ -26,6 +26,12 @@ static uint32_t read32(void* context, uint32_t offset)
             return fixture->count;
         case 0x612004:
             return fixture->mask;
+        case 0x640220:
+            assert(fixture->mask & (1U << 9));
+            return 0x501;
+        case 0x6402e0:
+            assert(fixture->mask & (1U << 15));
+            return 0x908;
     }
     // Independent 1920x1080@60 timing: 148.5 MHz, 2200x1125 total,
     // 88/44/148 horizontal and 4/5/36 vertical front/sync/back intervals.
@@ -59,8 +65,92 @@ static uint32_t read32(void* context, uint32_t offset)
     return 0;
 }
 
+struct PostFixture {
+    uint32_t chip, scratch, disabled;
+    uint8_t selector, cr00, cr1a;
+    bool latch;
+    unsigned reads, writes;
+};
+
+static uint32_t postRead32(void* context, uint32_t reg)
+{
+    struct PostFixture* board = context;
+    ++board->reads;
+    switch (reg) {
+        case 0:
+            return board->chip;
+        case 0x02240c:
+            return board->scratch;
+        case 0x021c04:
+            return board->disabled;
+        default:
+            assert(0);
+            return 0;
+    }
+}
+
+static uint8_t postRead8(void* context, uint32_t reg)
+{
+    struct PostFixture* board = context;
+    if (reg == 0x6013d4) {
+        return board->selector;
+    }
+    assert(reg == 0x6013d5);
+    return board->selector == 0x1a ? board->cr1a : board->cr00;
+}
+
+static void postWrite8(void* context, uint32_t reg, uint8_t value)
+{
+    struct PostFixture* board = context;
+    ++board->writes;
+    assert(reg == 0x6013d4);
+    if (board->latch) {
+        board->selector = value;
+    }
+}
+
+static void testPostState(void)
+{
+    struct PostFixture board = {.chip = 0x126010a1, .scratch = 2, .selector = 0x19, .latch = true};
+    struct NvidiaRegisters regs = {&board, 0x1000000, postRead32};
+    struct Gm206PostInfo info;
+    assert(readGm206PostState(&regs, postRead8, postWrite8, &info) == GM206_POST_COMPLETE);
+    assert(board.reads == 2 && !board.writes && !info.crtc_read && info.scratch == 2);
+
+    board.scratch = 1;
+    assert(readGm206PostState(&regs, postRead8, postWrite8, &info) == GM206_POST_REQUIRED);
+    assert(board.writes == 3 && board.selector == 0x19 && info.crtc_read && !info.cr00 && !info.cr1a);
+
+    board.cr00 = 99;
+    assert(readGm206PostState(&regs, postRead8, postWrite8, &info) == GM206_POST_COMPLETE);
+    assert(info.crtc_read && info.cr00 == 99 && board.selector == 0x19);
+    board.cr00 = 0;
+    board.cr1a = 3;
+    assert(readGm206PostState(&regs, postRead8, postWrite8, &info) == GM206_POST_COMPLETE);
+    assert(info.cr1a == 3 && board.selector == 0x19);
+
+    board.latch = false;
+    assert(readGm206PostState(&regs, postRead8, postWrite8, &info) == GM206_POST_UNKNOWN);
+    assert(!info.crtc_read && board.selector == 0x19);
+    board.writes = 0;
+    regs.size = 0x6013d5;
+    assert(readGm206PostState(&regs, postRead8, postWrite8, &info) == GM206_POST_UNKNOWN);
+    board.disabled = 1;
+    assert(readGm206PostState(&regs, NULL, NULL, &info) == GM206_POST_REQUIRED);
+    board.disabled = UINT32_MAX;
+    assert(readGm206PostState(&regs, postRead8, postWrite8, &info) == GM206_POST_UNKNOWN);
+    board.scratch = UINT32_MAX;
+    assert(readGm206PostState(&regs, postRead8, postWrite8, &info) == GM206_POST_UNKNOWN);
+    assert(info.scratch == UINT32_MAX && !info.crtc_read);
+    board.chip = 0x8400000;
+    board.reads = 0;
+    assert(readGm206PostState(&regs, postRead8, postWrite8, &info) == GM206_POST_UNKNOWN);
+    assert(board.reads == 1 && !board.writes);
+}
+
 int main(void)
 {
+    testPostState();
     struct Fixture fixture = {.boot0 = 0x126000a1, .count = 4, .mask = 15};
     struct NvidiaRegisters registers = {&fixture, 0x1000000, read32};
     struct NvidiaDisplay display;
@@ -106,6 +196,14 @@ int main(void)
     assert(fixture.reads == 12);
     assert(!validNvidiaTiming(&display.heads[0]));
     assert(validNvidiaTiming(&display.heads[3]));
+
+    fixture.reads = 0;
+    fixture.mask = 0x8209;
+    assert(readGm206Display(&registers, &display) == NVIDIA_DISPLAY_OK);
+    assert(display.sor_mask == 0x82);
+    assert(display.sors[1].protocol == 5 && display.sors[1].heads == 1);
+    assert(display.sors[7].protocol == 9 && display.sors[7].heads == 8);
+
     fixture.reads = 0;
     fixture.mask = 0;
     assert(readGm206Display(&registers, &display) == NVIDIA_DISPLAY_OK);

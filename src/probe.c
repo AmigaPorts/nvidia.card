@@ -11,9 +11,13 @@
 #include <proto/exec.h>
 #include <proto/dos.h>
 #include <proto/pcie.h>
+#include <proto/timer.h>
 
 #include "pci.h"
 #include "g84.h"
+#include "gm206_post.h"
+#include "gm206_vram.h"
+#include "nvidia_timer.h"
 #include "post.h"
 
 static LONG probe(struct ExecBase* SysBase);
@@ -42,6 +46,13 @@ static void printDisplay(struct DosLibrary* DOSBase, const struct NvidiaDisplay*
 {
     Printf((CONST_STRPTR) "GM206 revision %lu, %lu heads, availability mask %08lx\n", display->boot0 & 255,
         display->head_count, display->head_mask);
+    for (unsigned i = 0; i < GM206_MAX_SORS; ++i) {
+        if (display->sor_mask & (1U << i)) {
+            Printf((CONST_STRPTR) "SOR %lu armed head mask %lx, protocol %lx\n", (ULONG)i,
+                (ULONG)display->sors[i].heads, (ULONG)display->sors[i].protocol);
+        }
+    }
+
     for (unsigned i = 0; i < display->head_count; ++i) {
         if (!(display->head_mask & (1U << i))) {
             continue;
@@ -121,14 +132,219 @@ static BOOL saveProm(struct ExecBase* SysBase, struct DosLibrary* DOSBase, const
     return saved;
 }
 
+// Publish a complete snapshot under a new name, as P96Modes does for profiles.
+static BOOL saveSnapshot(struct ExecBase* SysBase, struct DosLibrary* DOSBase, CONST_STRPTR path, const uint8_t* data,
+    ULONG size)
+{
+    static const char leaf[] = "NvidiaInfo-00000000.tmp";
+    static const char digits[] = "0123456789abcdef";
+    ULONG prefix = FilePart(path) - path;
+    STRPTR temp = AllocVec(prefix + sizeof(leaf), MEMF_PUBLIC);
+    if (!temp) {
+        return FALSE;
+    }
+
+    CopyMem((APTR)path, temp, prefix);
+    CopyMem((APTR)leaf, temp + prefix, sizeof(leaf));
+    ULONG task = (ULONG)FindTask(NULL);
+    for (unsigned i = 0; i < 8; ++i) {
+        temp[prefix + sizeof("NvidiaInfo-") - 1 + i] = digits[(task >> (28 - i * 4)) & 15];
+    }
+
+    BOOL saved = FALSE;
+    BPTR existing = Lock(temp, ACCESS_READ);
+    if (existing) {
+        UnLock(existing);
+    } else if (IoErr() == ERROR_OBJECT_NOT_FOUND) {
+        BPTR file = Open(temp, MODE_NEWFILE);
+        if (file) {
+            saved = Write(file, (APTR)data, size) == (LONG)size;
+            if (!Close(file)) {
+                saved = FALSE;
+            }
+            if (saved) {
+                saved = Rename(temp, path);
+            }
+            if (!saved) {
+                DeleteFile(temp);
+            }
+        }
+    }
+
+    FreeVec(temp);
+    return saved;
+}
+
+static LONG probeMonitor(struct ExecBase* SysBase, struct DosLibrary* DOSBase, struct Gm206HdmiIo* io,
+    const struct Gm206Hdmi* port, CONST_STRPTR* path)
+{
+    Printf((CONST_STRPTR) "  HDMI connector %lu heads %lx pads %lx links %lx DDC %lu AUX %lu\n",
+        (ULONG)port->connector, (ULONG)port->heads, (ULONG)port->pads, (ULONG)port->links,
+        (ULONG)port->drive, (ULONG)port->aux);
+
+    uint8_t base[128];
+    if (!readGm206HdmiEdid(io, port, 0, base)) {
+        PutStr("  No valid digital monitor EDID on this connector.\n");
+        return RETURN_WARN;
+    }
+
+    Printf((CONST_STRPTR) "  EDID %lu.%lu manufacturer %04lx product %04lx extensions %lu\n",
+        (ULONG)base[18], (ULONG)base[19], ((ULONG)base[8] << 8) | base[9], base[10] | ((ULONG)base[11] << 8),
+        (ULONG)base[126]);
+    if (base[54] || base[55]) {
+        Printf((CONST_STRPTR) "  First detailed timing %lux%lu at %lu kHz.\n",
+            base[56] | ((ULONG)(base[58] & 0xf0) << 4), base[59] | ((ULONG)(base[61] & 0xf0) << 4),
+            (base[54] | (ULONG)base[55] << 8) * 10);
+    }
+
+    ULONG size = (base[126] + 1u) * sizeof(base);
+    uint8_t* edid = AllocVec(size, MEMF_PUBLIC);
+    if (!edid) {
+        PutStr("  Cannot allocate monitor EDID buffer.\n");
+        return RETURN_FAIL;
+    }
+
+    CopyMem(base, edid, sizeof(base));
+    LONG result = RETURN_OK;
+    for (unsigned i = 1; i <= base[126]; ++i) {
+        uint8_t* block = edid + i * sizeof(base);
+        if (readGm206HdmiEdid(io, port, i, block)) {
+            Printf((CONST_STRPTR) "  EDID block %lu tag %02lx checksum valid.\n", (ULONG)i, (ULONG)block[0]);
+        } else {
+            Printf((CONST_STRPTR) "  Cannot read a checksum-valid EDID block %lu.\n", (ULONG)i);
+            result = RETURN_ERROR;
+        }
+    }
+
+    if (result == RETURN_OK && *path) {
+        if (saveSnapshot(SysBase, DOSBase, *path, edid, size)) {
+            Printf((CONST_STRPTR) "  Saved %lu bytes to %s.\n", size, (ULONG)*path);
+        } else {
+            PutStr("  Cannot save EDID. Specify a new file in a writable directory.\n");
+            result = RETURN_ERROR;
+        }
+        *path = NULL;
+    }
+
+    FreeVec(edid);
+    return result;
+}
+
+static LONG probeHdmi(struct ExecBase* SysBase, struct DosLibrary* DOSBase, struct NvidiaRegisters registers,
+    ULONG device, CONST_STRPTR* path, CONST_STRPTR rom_path, BOOL post)
+{
+    unsigned capacity = (rom_path || post) ? GM206_PROM_SIZE : GM206_LEGACY_ROM_MAX;
+    uint8_t* image = AllocMem(capacity, MEMF_PUBLIC);
+    if (!image) {
+        PutStr("  Insufficient memory for the board firmware.\n");
+        return RETURN_FAIL;
+    }
+
+    struct NvidiaTimer timer = {0};
+    struct Gm206HdmiIo io = {registers, writeNvidiaRegister, &timer, delayNvidiaUs};
+    unsigned size = (rom_path || post) ? copyGm206FirmwareRom(&io, image, capacity) : copyGm206LegacyRom(&io, image, capacity);
+    LONG result = RETURN_ERROR;
+    if (!size) {
+        PutStr("  Cannot read the requested board firmware images from the GTX 960.\n");
+        goto free_image;
+    }
+
+    unsigned pcir = image[0x18] | (unsigned)image[0x19] << 8;
+    if ((image[pcir + 6] | (ULONG)image[pcir + 7] << 8) != device) {
+        PutStr("  VBIOS PCI device ID does not match this board.\n");
+        goto free_image;
+    }
+
+    if (rom_path) {
+        if (!saveSnapshot(SysBase, DOSBase, rom_path, image, size)) {
+            PutStr("  Cannot save firmware. Specify a new file in a writable directory.\n");
+            goto free_image;
+        }
+        Printf((CONST_STRPTR) "  Saved %lu bytes of board firmware to %s.\n", (ULONG)size, (ULONG)rom_path);
+    }
+
+    timer.request.tr_node.io_Message.mn_Length = sizeof(timer.request);
+    if (OpenDevice(TIMERNAME, UNIT_MICROHZ, &timer.request.tr_node, 0)) {
+        PutStr("  Cannot open timer.device for DDC.\n");
+        goto free_image;
+    }
+
+    struct Device* TimerBase = timer.request.tr_node.io_Device;
+    struct EClockVal now;
+    timer.frequency = ReadEClock(&now);
+    struct Gm206Hdmi port;
+    if (!timer.frequency) {
+        PutStr("  Cannot read E-clock frequency.\n");
+        goto close_timer;
+    }
+    if (post) {
+        enum Gm206ColdResult cold = postGm206(&io, readNvidiaByte, writeNvidiaByte, image, size);
+        static const char* const messages[] = {
+            [GM206_COLD_READY] = "completed",
+            [GM206_COLD_ALREADY] = "already initialized",
+            [GM206_COLD_UNKNOWN] = "cannot establish POST state",
+            [GM206_COLD_FIRMWARE] = "invalid initialization firmware",
+            [GM206_COLD_PMU] = "PMU setup failed",
+            [GM206_COLD_TIMEOUT] = "DEVINIT timed out",
+            [GM206_COLD_PREOS] = "PRE_OS setup failed"
+        };
+        Printf((CONST_STRPTR) "  PMU startup %s, mailbox %08lx, firmware scratch %08lx.\n",
+            (ULONG)messages[cold], registers.read32(registers.context, 0x10a040), registers.read32(registers.context, 0x02240c));
+        if (cold != GM206_COLD_READY && cold != GM206_COLD_ALREADY) {
+            goto close_timer;
+        }
+    }
+
+    struct Gm206Vram vram;
+    struct Gm206PostInfo info;
+    if (readGm206PostState(&registers, readNvidiaByte, writeNvidiaByte, &info) == GM206_POST_COMPLETE) {
+        if (!readGm206Vram(&registers, &vram)) {
+            PutStr("  Cannot read initialized VRAM topology.\n");
+            goto close_timer;
+        }
+        Printf((CONST_STRPTR) "  VRAM %lu MiB across %lu framebuffer partitions.\n",
+            (ULONG)(vram.total >> 20), (ULONG)vram.partition_count);
+        for (unsigned i = 0; i < vram.partition_count; ++i) {
+            Printf((CONST_STRPTR) "    FBP %lu: %lu MiB, %lu active LTCs.\n", (ULONG)i,
+                (ULONG)vram.partitions[i].size_mib, (ULONG)vram.partitions[i].ltc_count);
+        }
+    }
+
+    if (!findGm206Hdmi(image, size, 0, &port)) {
+        PutStr("  No onboard HDMI connector with a DDC route in the VBIOS.\n");
+    } else {
+        unsigned index = 0;
+        BOOL connected = FALSE;
+        result = RETURN_OK;
+        do {
+            LONG status = probeMonitor(SysBase, DOSBase, &io, &port, path);
+            if (status == RETURN_OK) {
+                connected = TRUE;
+            } else if (status >= RETURN_ERROR && status > result) {
+                result = status;
+            }
+        } while (findGm206Hdmi(image, size, ++index, &port));
+
+        if (!connected && result == RETURN_OK) {
+            result = RETURN_WARN;
+        }
+    }
+
+close_timer:
+    CloseDevice(&timer.request.tr_node);
+free_image:
+    FreeMem(image, capacity);
+    return result;
+}
+
 static LONG probe(struct ExecBase* SysBase)
 {
     struct DosLibrary* DOSBase = (APTR)OpenLibrary("dos.library", 37);
     if (!DOSBase) {
         return RETURN_FAIL;
     }
-    LONG options[3] = {0};
-    struct RDArgs* args = ReadArgs("ENABLE/S,ROM/K,POST/S", options, NULL);
+    LONG options[5] = {0};
+    struct RDArgs* args = ReadArgs("ENABLE/S,ROM/K,POST/S,HDMI/S,EDID/K", options, NULL);
     if (!args) {
         PrintFault(IoErr(), "NvidiaInfo");
         CloseLibrary((struct Library*)DOSBase);
@@ -139,6 +355,14 @@ static LONG probe(struct ExecBase* SysBase)
     BOOL enable_decode = options[0] || post;
     CONST_STRPTR output_path = (CONST_STRPTR)options[1];
     BOOL requested_rom = output_path != NULL;
+    BOOL hdmi = options[3] != 0;
+    CONST_STRPTR edid = (CONST_STRPTR)options[4];
+    if (edid && !hdmi) {
+        PutStr("EDID requires HDMI.\n");
+        FreeArgs(args);
+        CloseLibrary((struct Library*)DOSBase);
+        return RETURN_ERROR;
+    }
     BOOL saved_rom = FALSE;
     Printf((CONST_STRPTR) "%s\nNVIDIA register diagnostic.\n", (ULONG)(uintptr_t)version);
     struct Library* PCIEBase = OpenLibrary("pcie.library", 2);
@@ -148,7 +372,8 @@ static LONG probe(struct ExecBase* SysBase)
         CloseLibrary((struct Library*)DOSBase);
         return RETURN_FAIL;
     }
-    struct TagItem filter[] = {{PRM_Vendor, 0x10de}, {PRM_Class, 3}, {TAG_DONE, 0}};
+    struct TagItem filter[] = {{PRM_Vendor, 0x10de}, {PRM_Class, 3},
+        {hdmi ? PRM_Device : TAG_IGNORE, 0x1401}, {TAG_DONE, 0}};
     struct pci_dev* board = NULL;
     LONG result = RETURN_OK;
     BOOL found = FALSE, retained = FALSE;
@@ -168,7 +393,8 @@ static LONG probe(struct ExecBase* SysBase)
             result = RETURN_FAIL;
             break;
         }
-        enum NvidiaPciResult claim = claimNvidiaRegisters(PCIEBase, board, state, enable_decode && device == 0x0402);
+        BOOL decode = (device == 0x0402 && enable_decode) || (device == 0x1401 && (hdmi || options[0]));
+        enum NvidiaPciResult claim = claimNvidiaRegisters(PCIEBase, board, state, decode);
         if (claim == NVIDIA_PCI_OK) {
             struct NvidiaRegisters registers = nvidiaRegisterAccess(state);
             Printf((CONST_STRPTR) "  BAR0 logical %08lx size %08lx BOOT0 %08lx\n", (ULONG)(uintptr_t)state->registers,
@@ -227,6 +453,23 @@ static LONG probe(struct ExecBase* SysBase)
                 enum NvidiaDisplayResult status = readGm206Display(&registers, &display);
                 if (status == NVIDIA_DISPLAY_OK) {
                     printDisplay(DOSBase, &display);
+                    if (hdmi) {
+                        struct Gm206PostInfo info;
+                        enum Gm206PostState post_state = readGm206PostState(&registers, readNvidiaByte, writeNvidiaByte, &info);
+                        const char* text = post_state == GM206_POST_COMPLETE ? "complete" :
+                            post_state == GM206_POST_REQUIRED ? "required" : "unknown";
+                        Printf((CONST_STRPTR) "  GM206 DEVINIT %s, scratch %08lx.\n", (ULONG)text, info.scratch);
+                        if (info.crtc_read) {
+                            Printf((CONST_STRPTR) "  VGA CR00 %02lx CR1A %02lx.\n", (ULONG)info.cr00, (ULONG)info.cr1a);
+                        }
+                        LONG status = probeHdmi(SysBase, DOSBase, registers, device, &edid, output_path, post);
+                        if (output_path && status == RETURN_OK) {
+                            saved_rom = TRUE;
+                        }
+                        if (status > result) {
+                            result = status;
+                        }
+                    }
                 } else {
                     Printf((CONST_STRPTR) "  Display readback rejected (status %lu).\n", (ULONG)status);
                     result = RETURN_ERROR;
@@ -247,7 +490,7 @@ static LONG probe(struct ExecBase* SysBase)
         FreeMem(state, sizeof(*state));
     }
     if (!found) {
-        PutStr("No NVIDIA display controller found.\n");
+        PutStr(hdmi ? "No GTX 960 display controller found.\n" : "No NVIDIA display controller found.\n");
         result = RETURN_WARN;
     }
     if (requested_rom && !saved_rom && result < RETURN_ERROR) {
