@@ -177,7 +177,7 @@ static BOOL saveSnapshot(struct ExecBase* SysBase, struct DosLibrary* DOSBase, C
 }
 
 static void reportTmdsScripts(struct DosLibrary* DOSBase, struct Gm206HdmiIo* io, const struct Gm206Hdmi* port,
-    const uint8_t* image, unsigned image_size, uint32_t hz)
+    const uint8_t* image, unsigned image_size, uint32_t hz, unsigned tx_link)
 {
     struct NvidiaDisplay display;
     if (readGm206Display(&io->registers, &display) != NVIDIA_DISPLAY_OK || !(display.head_mask & port->heads)) {
@@ -185,40 +185,25 @@ static void reportTmdsScripts(struct DosLibrary* DOSBase, struct Gm206HdmiIo* io
     }
 
     struct Gm206DisplayDirectory directory;
-    struct NvidiaTmdsScripts scripts;
-    unsigned head = __builtin_ctz(display.head_mask & port->heads);
-    if (!readGm206DisplayDirectory(image, image_size, &directory) ||
-        !findNvidiaTmdsScripts(image, directory.legacy_size, directory.table, port->pads, port->links, head, hz, &scripts)) {
-        PutStr("  No matching TMDS firmware configuration for this timing.\n");
+    if (!readGm206DisplayDirectory(image, image_size, &directory)) {
         return;
     }
-
-    struct Gm206PixelClock clock;
-    if (calculateGm206PixelClock(image, directory.legacy_size, directory.pll_table, head, hz, &clock)) {
-        Printf((CONST_STRPTR) "  Head %lu VPLL resolves %lu Hz to %lu Hz (M %lu N %lu P %lu fraction %lu).\n",
-            (ULONG)head, (ULONG)hz, (ULONG)clock.hz, (ULONG)clock.m, (ULONG)clock.n, (ULONG)clock.p, (ULONG)clock.fraction);
-    } else {
-        PutStr("  No matching VPLL configuration for this timing.\n");
-    }
-
-    Printf((CONST_STRPTR) "  Head %lu TMDS firmware scripts: attach %04lx/%04lx, detach %04lx/%04lx.\n",
-        (ULONG)head, (ULONG)scripts.on[0], (ULONG)scripts.on[1], (ULONG)scripts.off[0], (ULONG)scripts.off[1]);
-    const unsigned steps[] = {scripts.init, scripts.on[0], scripts.on[1], scripts.off[0], scripts.off[1]};
+    unsigned head = __builtin_ctz(display.head_mask & port->heads);
     for (unsigned sor = 0; sor < GM206_MAX_SORS; ++sor) {
         if (!(display.sor_mask & (1u << sor))) {
             continue;
         }
-        struct Gm206ScriptTarget target = {.head = head, .sor = sor,
-            .link = port->links == 2 ? 2 : 1, .conditions = directory.conditions};
-        for (unsigned i = 0; i < sizeof(steps) / sizeof(*steps); ++i) {
-            if (!runGm206TmdsScript(image, directory.legacy_size, steps[i], &target, NULL)) {
-                Printf((CONST_STRPTR) "  Unsupported TMDS script %04lx on SOR %lu.\n", (ULONG)steps[i], (ULONG)sor);
-                return;
-            }
+        struct Gm206TmdsMode mode;
+        if (!prepareGm206TmdsMode(image, &directory, port, head, sor, tx_link, hz, &mode)) {
+            Printf((CONST_STRPTR) "  No usable single-link TMDS configuration for head %lu SOR %lu.\n",
+                (ULONG)head, (ULONG)sor);
+            continue;
         }
-    }
-    if (display.sor_mask) {
-        PutStr("  TMDS firmware scripts validated.\n");
+        Printf((CONST_STRPTR) "  Head %lu SOR %lu VPLL resolves %lu Hz to %lu Hz (M %lu N %lu P %lu fraction %lu).\n",
+            (ULONG)head, (ULONG)sor, (ULONG)hz, (ULONG)mode.clock.hz, (ULONG)mode.clock.m, (ULONG)mode.clock.n,
+            (ULONG)mode.clock.p, (ULONG)mode.clock.fraction);
+        Printf((CONST_STRPTR) "  TMDS firmware scripts: attach %04lx/%04lx, detach %04lx/%04lx.\n",
+            (ULONG)mode.scripts.on[0], (ULONG)mode.scripts.on[1], (ULONG)mode.scripts.off[0], (ULONG)mode.scripts.off[1]);
     }
 }
 
@@ -230,7 +215,8 @@ static LONG probeMonitor(struct ExecBase* SysBase, struct DosLibrary* DOSBase, s
         (ULONG)port->drive, (ULONG)port->aux);
 
     struct Gm206SorRoute route;
-    switch (readGm206SorRoute(&io->registers, port, &route)) {
+    enum Gm206RouteState routing = readGm206SorRoute(&io->registers, port, &route);
+    switch (routing) {
         case GM206_ROUTE_ASSIGNED:
             Printf((CONST_STRPTR) "  HDMI pad routed to SOR %lu, transmitter link mask %lx.\n",
                 (ULONG)route.sor, (ULONG)route.links);
@@ -257,7 +243,11 @@ static LONG probeMonitor(struct ExecBase* SysBase, struct DosLibrary* DOSBase, s
         Printf((CONST_STRPTR) "  First detailed timing %lux%lu at %lu kHz.\n",
             base[56] | ((ULONG)(base[58] & 0xf0) << 4), base[59] | ((ULONG)(base[61] & 0xf0) << 4), clock_khz);
 
-        reportTmdsScripts(DOSBase, io, port, image, image_size, clock_khz * 1000);
+        if (routing != GM206_ROUTE_INVALID) {
+            // An unassigned pad uses transmitter A for a single-link mode.
+            unsigned tx_link = routing == GM206_ROUTE_ASSIGNED && route.links == 2 ? 2 : 1;
+            reportTmdsScripts(DOSBase, io, port, image, image_size, clock_khz * 1000, tx_link);
+        }
     }
 
     ULONG size = (base[126] + 1u) * sizeof(base);

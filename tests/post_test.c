@@ -314,13 +314,18 @@ static void testTmds(void)
     image[42] = 0x44;
     image[43] = 8;
     image[48] = 111;
-    assert(findNvidiaTmdsScripts(image, sizeof(image), 8, 4, 1, 3, 40000000, &scripts));
+    assert(findNvidiaTmdsScripts(image, sizeof(image), 8, 4, 1, 1, 3, 40000000, &scripts));
     assert(scripts.on[0] == 110 && scripts.off[0] == 111 && !scripts.off[1]);
-    assert(findNvidiaTmdsScripts(image, sizeof(image), 8, 4, 1, 3, 39999999, &scripts));
+    assert(findNvidiaTmdsScripts(image, sizeof(image), 8, 4, 1, 1, 3, 39999999, &scripts));
     assert(scripts.on[0] == 120);
-    assert(!findNvidiaTmdsScripts(image, sizeof(image), 8, 1, 1, 3, 40000000, &scripts));
-    assert(!findNvidiaTmdsScripts(image, sizeof(image), 8, 4, 2, 3, 40000000, &scripts));
-    assert(!findNvidiaTmdsScripts(image, sizeof(image), 8, 4, 1, 2, 40000000, &scripts));
+    assert(!findNvidiaTmdsScripts(image, sizeof(image), 8, 1, 1, 1, 3, 40000000, &scripts));
+    assert(!findNvidiaTmdsScripts(image, sizeof(image), 8, 4, 2, 1, 3, 40000000, &scripts));
+    assert(!findNvidiaTmdsScripts(image, sizeof(image), 8, 4, 1, 1, 2, 40000000, &scripts));
+    image[42] = 0x84; // Physical pad B routed to transmitter A.
+    assert(findNvidiaTmdsScripts(image, sizeof(image), 8, 4, 2, 1, 3, 40000000, &scripts));
+    assert(!findNvidiaTmdsScripts(image, sizeof(image), 8, 4, 2, 2, 3, 40000000, &scripts));
+    image[50] = 2;
+    assert(findNvidiaTmdsScripts(image, sizeof(image), 8, 4, 2, 2, 3, 40000000, &scripts));
     image[8] = 0x20;
     image[42] = 1;
     image[43] = 3;
@@ -367,8 +372,115 @@ static void testGm206Tmds(void)
     assert(bus.writes == writes);
 }
 
+static void testGm206Supervisor(void)
+{
+    // Each stage leaves a different bit in the per-head firmware register.
+    const uint8_t image[] = {0,
+        0x48, 0, 0x66, 0x61, 0x80, 1, 0, 0, 0, 0x71,
+        0x48, 0, 0x66, 0x61, 0x80, 2, 0, 0, 0, 0x71,
+        0x48, 0, 0x66, 0x61, 0x80, 4, 0, 0, 0, 0x71,
+        0x48, 0, 0x66, 0x61, 0x80, 8, 0, 0, 0, 0x71};
+    struct Bus bus = {0};
+    struct NvidiaPostIo firmware = {&bus, readReg, writeReg, readByte, writeByte, delay, &bus};
+    struct Gm206HdmiIo display = {.registers = {&bus, 0x700000, readReg}, .write32 = writeReg};
+    struct Gm206TmdsMode mode = {.target = {.head = 0, .sor = 1, .link = 1},
+        .scripts = {.off = {1, 11}, .on = {21, 31}},
+        .clock = {.reg = 0x614140, .m = 1, .n = 43, .p = 8, .fraction = 4096}};
+
+    assert(!runGm206TmdsPhase(image, sizeof(image), &firmware, &display, 1, 1, 0x11000, &mode, &mode));
+    assert(runGm206TmdsPhase(image, sizeof(image), &firmware, &display, 0, 1, 0x1000, NULL, &mode));
+    assert(!bus.writes);
+    assert(runGm206TmdsPhase(image, sizeof(image), &firmware, &display, 0, 1, 0x1000, &mode, &mode));
+    assert(readReg(&bus, 0x616600) == 1);
+    writeReg(&bus, 0x612200, 0x23);
+    writeReg(&bus, 0x612b00, 0x80000707);
+    bus.trace = true;
+    assert(runGm206TmdsPhase(image, sizeof(image), &firmware, &display, 0, 2, 0x11000, &mode, &mode));
+    assert(bus.events_count == 8);
+    assert(bus.events[0].reg == 0x616600 && bus.events[0].value == 3);
+    assert(bus.events[1].reg == 0x61414c && bus.events[2].value == 0x082b01 && bus.events[3].value == 0x10000000);
+    assert(bus.events[4].reg == 0x616600 && bus.events[4].value == 7);
+    assert(readReg(&bus, 0x612200) == 0x20 && readReg(&bus, 0x612b00) == 0x80280000);
+    assert(runGm206TmdsPhase(image, sizeof(image), &firmware, &display, 0, 4, 0x1000, &mode, &mode));
+    assert(readReg(&bus, 0x616600) == 15);
+    unsigned writes = bus.writes;
+    assert(runGm206TmdsPhase(image, sizeof(image), &firmware, &display, 0, 2, 0x11000, &mode, NULL));
+    assert(bus.writes == writes + 1);
+    assert(runGm206TmdsPhase(image, sizeof(image), &firmware, &display, 0, 4, 0x1000, &mode, NULL));
+    assert(bus.writes == writes + 1);
+}
+
+struct UpdateBus {
+    struct Bus bus;
+    unsigned phase, acks, polls;
+    uint32_t completion;
+};
+
+static uint32_t readUpdate(void* context, uint32_t reg)
+{
+    struct UpdateBus* update = context;
+    return reg == 0x6100ac ? update->phase : readReg(&update->bus, reg);
+}
+
+static void writeUpdate(void* context, uint32_t reg, uint32_t value)
+{
+    struct UpdateBus* update = context;
+    if (reg == 0x6100ac) {
+        assert(value == update->phase);
+        ++update->acks;
+    }
+    if (reg == 0x6101d0) {
+        assert(value == 0x80000000 && update->acks);
+        update->phase <<= 1;
+        if (update->phase == 8) {
+            update->phase = 0;
+            update->completion = 0xcafe0001;
+        }
+    }
+    writeReg(&update->bus, reg, value);
+}
+
+static uint32_t readCompletion(void* context, uint32_t offset)
+{
+    struct UpdateBus* update = context;
+    assert(offset == 0);
+    return update->completion;
+}
+
+static void delayUpdate(void* context, unsigned us)
+{
+    struct UpdateBus* update = context;
+    assert(us == 50);
+    ++update->polls;
+}
+
+static void testUpdate(void)
+{
+    struct UpdateBus update = {.phase = 1};
+    struct NvidiaRegisters notifier = {&update, 4, readCompletion};
+    struct Gm206HdmiIo display = {.registers = {&update, 0x700000, readUpdate},
+        .write32 = writeUpdate, .timer = &update, .delay = delayUpdate};
+    writeReg(&update.bus, 0x612004, 3);
+    writeReg(&update.bus, 0x6109d4, 0x1000);
+    assert(!waitGm206TmdsUpdate(&display, &notifier, NULL, NULL, 0, 0, NULL, NULL));
+    assert(update.acks == 0 && readReg(&update.bus, 0x6109d4) == 0x1000);
+    writeReg(&update.bus, 0x6109d4, 0);
+    assert(waitGm206TmdsUpdate(&display, &notifier, NULL, NULL, 0, 0, NULL, NULL));
+    assert(update.acks == 3 && update.polls == 0);
+    update.completion = 0;
+    assert(!waitGm206TmdsUpdate(&display, &notifier, NULL, NULL, 0, 0, NULL, NULL));
+    assert(update.polls == 40000);
+    update.completion = UINT32_MAX;
+    assert(!waitGm206TmdsUpdate(&display, &notifier, NULL, NULL, 0, 0, NULL, NULL));
+    update.completion = 1;
+    writeReg(&update.bus, 0x61009c, 1);
+    assert(!waitGm206TmdsUpdate(&display, &notifier, NULL, NULL, 0, 0, NULL, NULL));
+}
+
 int main(int argc, char** argv)
 {
+    testUpdate();
+    testGm206Supervisor();
     testGm206Tmds();
     testTmds();
     struct Bus bus = {0};

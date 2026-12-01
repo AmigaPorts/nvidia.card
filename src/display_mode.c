@@ -20,7 +20,7 @@
  * ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
  * OTHER DEALINGS IN THE SOFTWARE.
  *
- * Adapted from Nouveau dispnv50/{head,head907d}.c, nvkm/core/ramht.c
+ * Adapted from Nouveau dispnv50/{core507d,head,head907d,sor907d}.c, nvkm/core/ramht.c
  * and nvkm/engine/dma/usergf119.c in AROS
  * 3793aefc6f2d8498b9629eec852e1613cf69f21f. See SOURCES.md.
  */
@@ -182,5 +182,35 @@ bool encodeGm206DisplayInstance(uint64_t vram_start, uint64_t vram_bytes, void* 
     putWord(&p, 0);
     putWord(&p, 0);
     putWord(&p, 0);
+    return true;
+}
+
+bool encodeGm206TmdsOutput(unsigned sor, unsigned head, unsigned tx_link, bool enabled, void* buffer, size_t size)
+{
+    if (sor >= GM206_MAX_SORS || head >= NVIDIA_MAX_HEADS || (tx_link != 1 && tx_link != 2) ||
+        !buffer || size < GM206_SOR_COMMAND_BYTES) {
+        return false;
+    }
+
+    uint8_t* p = buffer;
+    putMethod(&p, 0x0200 + 0x20 * sor, 1);
+    putWord(&p, enabled ? (tx_link << 8) | (1u << head) : 0);
+    return true;
+}
+
+bool encodeGm206Update(uint32_t dma_handle, unsigned offset, void* buffer, size_t size)
+{
+    if (!dma_handle || (offset & 3) || offset > 0xffc || !buffer || size < GM206_UPDATE_COMMAND_BYTES) {
+        return false;
+    }
+
+    uint8_t* p = buffer;
+    putMethod(&p, 0x0088, 1);
+    putWord(&p, dma_handle);
+    putMethod(&p, 0x0084, 1);
+    putWord(&p, 0x80000000 | offset);
+    putMethod(&p, 0x0080, 2);
+    putWord(&p, 0); // No base or overlay channel interlock.
+    putWord(&p, 0); // Disarm notification for subsequent updates.
     return true;
 }

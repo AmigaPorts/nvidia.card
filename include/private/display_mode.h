@@ -10,6 +10,8 @@
 #define GM206_SURFACE_COMMAND_BYTES 36
 #define GM206_DISPLAY_INSTANCE_BYTES (4096 + 24)
 #define GM206_SCANOUT_HANDLE 1
+#define GM206_UPDATE_COMMAND_BYTES 28
+#define GM206_SOR_COMMAND_BYTES 8
 
 struct NvidiaMode {
     uint32_t width;
@@ -42,3 +44,11 @@ bool encodeGm206Scanout(unsigned head, uint32_t dma_handle, const struct Gm206Su
 // Build the initial core-channel handle table and its linear VRAM descriptor.
 // The caller owns the instance block and the page-aligned VRAM extent.
 bool encodeGm206DisplayInstance(uint64_t vram_start, uint64_t vram_bytes, void* buffer, size_t size);
+
+// Assign the owned transmitter to a head for single-link TMDS, or detach
+// it when disabled. This takes effect with the rest of the mode at UPDATE.
+bool encodeGm206TmdsOutput(unsigned sor, unsigned head, unsigned tx_link, bool enabled, void* buffer, size_t size);
+
+// Complete an independent core-channel update. Clear the completion word at
+// offset in the DMA object before submitting, then wait for the GPU to set it.
+bool encodeGm206Update(uint32_t dma_handle, unsigned offset, void* buffer, size_t size);

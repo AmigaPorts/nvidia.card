@@ -5,6 +5,7 @@
  * NetBSD nouveau_nvkm_subdev_bios_init.c revision 1.3 (Ben Skeggs).
  * Digital output tables and scripts: Nouveau bios/disp.c and disp/nv50.c at
  * fe6ff8d5d675c017 (Ben Skeggs, MIT, Copyright 2012 Red Hat Inc.).
+ * Maxwell display supervisor phases and dividers: Nouveau disp/{gf119,nv50}.c (same license).
  * VGA aperture: Nouveau disp/vga.c at fe6ff8d5d675c017, same license.
  * G84 GPIO drive and mode fields: Nouveau gpio/nv50.c at fe6ff8d5d675c017, same license.
  */
@@ -609,10 +610,10 @@ bool runGm206TmdsScript(const uint8_t* image, unsigned size, unsigned script,
 }
 
 bool findNvidiaTmdsScripts(const uint8_t* image, unsigned size, unsigned table, unsigned pads,
-    unsigned links, unsigned head, uint32_t hz, struct NvidiaTmdsScripts* scripts)
+    unsigned pad_links, unsigned tx_link, unsigned head, uint32_t hz, struct NvidiaTmdsScripts* scripts)
 {
     if (!image || !table || table > size || size - table < 5 || !scripts || head >= 4 ||
-        !pads || pads > 15 || !links || links > 3) {
+        !pads || pads > 15 || !pad_links || pad_links > 3 || (tx_link != 1 && tx_link != 2)) {
         return false;
     }
     const uint8_t* dir = image + table;
@@ -621,7 +622,7 @@ bool findNvidiaTmdsScripts(const uint8_t* image, unsigned size, unsigned table, 
         return false;
     }
 
-    unsigned link = links == 2 ? 2 : 1;
+    unsigned link = pad_links == 2 ? 2 : 1;
     unsigned mask = pads | (link << 6) | (0x100u << head);
     for (unsigned i = 0; i < dir[3]; ++i) {
         unsigned offset = word(dir + dir[1] + dir[2] * i);
@@ -641,7 +642,7 @@ bool findNvidiaTmdsScripts(const uint8_t* image, unsigned size, unsigned table, 
         }
         for (unsigned j = 0; j < out[5]; ++j) {
             const uint8_t* config = out + dir[4] + 6 * j;
-            if ((config[0] != link && config[0] != 0xff) || config[1] != 0) {
+            if ((config[0] != tx_link && config[0] != 0xff) || config[1] != 0) {
                 continue;
             }
             struct NvidiaTmdsScripts result = {.init = word(out + 6),
@@ -670,6 +671,146 @@ bool findNvidiaTmdsScripts(const uint8_t* image, unsigned size, unsigned table, 
     return false;
 }
 
+bool prepareGm206TmdsMode(const uint8_t* image, const struct Gm206DisplayDirectory* directory,
+    const struct Gm206Hdmi* port, unsigned head, unsigned sor, unsigned tx_link, uint32_t hz,
+    struct Gm206TmdsMode* mode)
+{
+    // Higher TMDS rates require sink scrambling and a different clock ratio.
+    if (!directory || !port || !mode || head >= NVIDIA_MAX_HEADS || !(port->heads & (1u << head)) ||
+        sor >= GM206_MAX_SORS || (tx_link != 1 && tx_link != 2) || !hz || hz > 340000000) {
+        return false;
+    }
+
+    struct Gm206TmdsMode result = {.target = {.head = head, .sor = sor, .link = tx_link,
+        .conditions = directory->conditions}};
+    unsigned size = directory->legacy_size;
+    if (!findNvidiaTmdsScripts(image, size, directory->table, port->pads, port->links, tx_link, head, hz,
+            &result.scripts) || !calculateGm206PixelClock(image, size, directory->pll_table, head, hz, &result.clock)) {
+        return false;
+    }
+
+    const unsigned steps[] = {result.scripts.init, result.scripts.off[0], result.scripts.off[1],
+        result.scripts.on[0], result.scripts.on[1]};
+    for (unsigned i = 0; i < sizeof(steps) / sizeof(*steps); ++i) {
+        if (!runGm206TmdsScript(image, size, steps[i], &result.target, NULL)) {
+            return false;
+        }
+    }
+
+    *mode = result;
+    return true;
+}
+
+static bool setDisplayClockBits(const struct Gm206HdmiIo* io, unsigned reg, uint32_t mask, uint32_t bits)
+{
+    if (io->registers.size < reg + 4) {
+        return false;
+    }
+    void* ctx = io->registers.context;
+    uint32_t value = io->registers.read32(ctx, reg);
+    if (value == UINT32_MAX) {
+        return false;
+    }
+    io->write32(ctx, reg, (value & ~mask) | bits);
+    return true;
+}
+
+bool runGm206TmdsPhase(const uint8_t* image, unsigned size, const struct NvidiaPostIo* firmware_io,
+    const struct Gm206HdmiIo* display_io, unsigned head, unsigned phase, uint32_t head_events,
+    const struct Gm206TmdsMode* armed, const struct Gm206TmdsMode* pending)
+{
+    if (((armed || pending) && (!image || !size || !firmware_io)) || !display_io || !display_io->registers.read32 || !display_io->write32 ||
+        head >= NVIDIA_MAX_HEADS || (phase != 1 && phase != 2 && phase != 4) ||
+        (armed && armed->target.head != head) || (pending && pending->target.head != head)) {
+        return false;
+    }
+
+    bool output_change = (head_events & 0x1000) != 0;
+    if (armed && output_change && phase != 4 &&
+        !runGm206TmdsScript(image, size, armed->scripts.off[phase - 1], &armed->target, firmware_io)) {
+        return false;
+    }
+    if (!pending) {
+        return true;
+    }
+
+    if (phase == 2 && (head_events & 0x10000) &&
+        !programGm206PixelClock(display_io, head, &pending->clock)) {
+        return false;
+    }
+    if (!output_change || phase == 1) {
+        return true;
+    }
+    if (!runGm206TmdsScript(image, size, pending->scripts.on[phase == 4], &pending->target, firmware_io)) {
+        return false;
+    }
+    if (phase == 4) {
+        return true;
+    }
+
+    unsigned sor_clock = 0x612300 + pending->target.sor * 0x800;
+    return setDisplayClockBits(display_io, 0x612200 + head * 0x800, 0xf, 0) &&
+        setDisplayClockBits(display_io, sor_clock, 0x7c0000, 0x0a << 18) &&
+        setDisplayClockBits(display_io, sor_clock, 0x707, 0);
+}
+
+bool waitGm206TmdsUpdate(const struct Gm206HdmiIo* io, const struct NvidiaRegisters* notifier,
+    const struct NvidiaPostIo* firmware_io, const uint8_t* image, unsigned size, unsigned head,
+    const struct Gm206TmdsMode* armed, const struct Gm206TmdsMode* pending)
+{
+    if (!io || !io->registers.read32 || !io->write32 || !io->delay || io->registers.size < 0x612008 ||
+        !notifier || notifier->size < 4 || !notifier->read32 || head >= NVIDIA_MAX_HEADS ||
+        ((armed || pending) && (!firmware_io || !image || !size)) || (armed && armed->target.head != head) ||
+        (pending && pending->target.head != head)) {
+        return false;
+    }
+
+    void* ctx = io->registers.context;
+    uint32_t resources = io->registers.read32(ctx, 0x612004);
+    if (resources == UINT32_MAX || !(resources & (1u << head))) {
+        return false;
+    }
+
+    for (unsigned poll = 0; poll < 40000; ++poll) {
+        uint32_t status = io->registers.read32(ctx, 0x6100ac);
+        if ((status & 0x100) || (io->registers.read32(ctx, 0x61009c) & 1)) {
+            return false;
+        }
+        unsigned phase = status & 7;
+        if (phase) {
+            if (phase & (phase - 1)) {
+                return false;
+            }
+            uint32_t events = 0;
+            for (unsigned i = 0; i < NVIDIA_MAX_HEADS; ++i) {
+                if (resources & (1u << i)) {
+                    uint32_t flags = io->registers.read32(ctx, 0x6101d4 + i * 0x800);
+                    if (flags == UINT32_MAX || (i != head && flags)) {
+                        return false;
+                    }
+                    if (i == head) {
+                        events = flags;
+                    }
+                }
+            }
+
+            io->write32(ctx, 0x6100ac, phase);
+            if (!runGm206TmdsPhase(image, size, firmware_io, io, head, phase, events, armed, pending)) {
+                return false;
+            }
+            io->write32(ctx, 0x6101d4 + head * 0x800, 0);
+            io->write32(ctx, 0x6101d0, 0x80000000);
+        } else {
+            uint32_t completion = notifier->read32(notifier->context, 0);
+            if (completion == UINT32_MAX || (completion & 1)) {
+                return completion != UINT32_MAX;
+            }
+            io->delay(io->timer, 50);
+        }
+    }
+    return false;
+}
+
 bool findG84TmdsScripts(const uint8_t* image, unsigned size, unsigned table, const struct G84Output* output,
     unsigned head, uint32_t hz, struct NvidiaTmdsScripts* scripts)
 {
@@ -678,7 +819,8 @@ bool findG84TmdsScripts(const uint8_t* image, unsigned size, unsigned table, con
     }
 
     struct NvidiaTmdsScripts result;
-    if (!findNvidiaTmdsScripts(image, size, table, 1u << output->sor, output->link, head, hz, &result) ||
+    if (!findNvidiaTmdsScripts(image, size, table, 1u << output->sor, output->link, output->link == 2 ? 2 : 1,
+            head, hz, &result) ||
         !runG84TmdsScript(image, size, result.init, output->sor, NULL) ||
         !runG84TmdsScript(image, size, result.on[0], output->sor, NULL) ||
         !runG84TmdsScript(image, size, result.on[1], output->sor, NULL)) {

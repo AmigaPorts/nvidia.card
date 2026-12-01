@@ -81,6 +81,26 @@ static void testDisplayInstance(void)
 
 int main(void)
 {
+    uint8_t route[GM206_SOR_COMMAND_BYTES];
+    assert(encodeGm206TmdsOutput(2, 3, 2, true, route, sizeof(route)));
+    assert(word(route) == 0x40240 && word(route + 4) == 0x208);
+    assert(encodeGm206TmdsOutput(2, 3, 2, false, route, sizeof(route)));
+    assert(!encodeGm206TmdsOutput(8, 3, 2, true, route, sizeof(route)));
+    assert(!encodeGm206TmdsOutput(2, 4, 2, true, route, sizeof(route)));
+    assert(!encodeGm206TmdsOutput(2, 3, 3, true, route, sizeof(route)));
+    assert(word(route) == 0x40240 && word(route + 4) == 0);
+
+    uint8_t update[GM206_UPDATE_COMMAND_BYTES];
+    assert(encodeGm206Update(3, 0xffc, update, sizeof(update)));
+    const uint32_t commands[] = {0x40088, 3, 0x40084, 0x80000ffc, 0x80080, 0, 0};
+    assert(!encodeGm206Update(3, 1, update, sizeof(update)));
+    assert(!encodeGm206Update(3, 4096, update, sizeof(update)));
+    assert(!encodeGm206Update(0, 0, update, sizeof(update)));
+    assert(!encodeGm206Update(1, 0, update, sizeof(update) - 1));
+    for (unsigned i = 0; i < sizeof(commands) / sizeof(*commands); ++i) {
+        assert(word(update + 4 * i) == commands[i]);
+    }
+
     testDisplayInstance();
     testScanout();
     struct NvidiaMode mode = {.width = 1920,

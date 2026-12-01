@@ -24,6 +24,7 @@
  *
  * GM206 readback adapted from Nouveau headgf119.c and headnv50.c in AROS
  * 3793aefc6f2d8498b9629eec852e1613cf69f21f. See SOURCES.md.
+ * Core channel display capabilities follow gf119_disp_init.
  * Armed SOR state follows Red Hat's MIT-licensed gf119_sor_state and
  * gf119_sor_cnt in Nouveau gf119.c, revision fe6ff8d5d675.
  * HDMI pad routing follows gm200_sor_route_get/set in disp/gm200.c at the same revision.
@@ -138,6 +139,43 @@ enum NvidiaDisplayResult readGm206Display(const struct NvidiaRegisters* register
     }
     *display = result;
     return NVIDIA_DISPLAY_OK;
+}
+
+bool initGm206OutputCaps(const struct Gm206HdmiIo* io, unsigned head, unsigned sor)
+{
+    if (!io || !io->registers.read32 || !io->write32 || head >= NVIDIA_MAX_HEADS || sor >= GM206_MAX_SORS) {
+        return false;
+    }
+
+    unsigned h = head * 0x800;
+    unsigned s = sor * 0x800;
+    if (io->registers.size < 0x6301c8 + s || ((readRegister(&io->registers, 0) >> 20) & 0x1ff) != GM206_CHIPSET) {
+        return false;
+    }
+    uint32_t resources = readRegister(&io->registers, 0x612004);
+    unsigned required = (1u << head) | (0x100u << sor);
+    if (resources == UINT32_MAX || (resources & required) != required ||
+        (readRegister(&io->registers, 0x610490) & 0x801e0013)) {
+        return false;
+    }
+
+    uint32_t caps[3];
+    for (unsigned i = 0; i < 3; ++i) {
+        caps[i] = readRegister(&io->registers, 0x616104 + h + 4 * i);
+        if (caps[i] == UINT32_MAX) {
+            return false;
+        }
+    }
+    uint32_t output = readRegister(&io->registers, 0x61c000 + s);
+    if (output == UINT32_MAX) {
+        return false;
+    }
+
+    for (unsigned i = 0; i < 3; ++i) {
+        io->write32(io->registers.context, 0x6101b4 + h + 4 * i, caps[i]);
+    }
+    io->write32(io->registers.context, 0x6301c4 + s, output);
+    return true;
 }
 
 enum {

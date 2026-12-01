@@ -90,6 +90,10 @@ struct Gm206HdmiIo {
     void (*delay)(void* timer, unsigned microseconds);
 };
 
+// Copy the physical head and transmitter capabilities into the idle core
+// channel before it validates its first HDMI mode on this pair.
+bool initGm206OutputCaps(const struct Gm206HdmiIo* io, unsigned head, unsigned sor);
+
 struct Gm206PixelClock {
     uint32_t reg, hz;
     uint8_t m, n, p;
