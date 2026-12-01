@@ -284,8 +284,8 @@ bool openGm206Ce(struct Gm206Ce* ce, struct Gm206Fifo* fifo, const struct Gm206M
     uint32_t pages = owned.start;
     ce->scratch = pages + QUEUE_BYTES;
     uint32_t directory = ce->scratch + SCRATCH_BYTES;
-    struct Gm206VmMapping drawing = {pixels.start, pixels.start, pixels.size};
-    struct Gm206VmMapping push = {pages + 8192, pages + 8192, 3 * 4096 + SCRATCH_BYTES};
+    struct Gm206VmMapping drawing = {pixels.start, pixels.start, pixels.size, false};
+    struct Gm206VmMapping push = {pages + 8192, pages + 8192, 3 * 4096 + SCRATCH_BYTES, false};
     struct Gm206VmMapping maps[2] = {drawing, push};
     if (push.va < drawing.va) {
         maps[0] = push;

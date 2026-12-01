@@ -89,7 +89,7 @@ bool buildGm206Vm(const struct Gm206Memory* memory, uint32_t backing, uint32_t c
                 last_dir = dir;
             }
             uint32_t pte_offset = (uint32_t)((va >> 12) * 8) & (table_bytes - 1);
-            store64(memory, table + pte_offset, ((m->physical + off) >> 8) | 1);
+            store64(memory, table + pte_offset, ((m->physical + off) >> 8) | (m->privileged ? 3u : 1u));
         }
     }
 

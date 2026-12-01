@@ -18,8 +18,8 @@ struct Gm206Queue {
     uint32_t instance, runlist_page, entries, push, fence;
     uint64_t entries_va, push_va, fence_va;
     unsigned slot, runlist, pbdma, put;
-    uint32_t format_before, timeout_before, pmc_bit, sequence;
-    bool pmc_enabled, bound, stalled, pending;
+    uint32_t format_before, timeout_before, pmc_bit, pmc_restore, sequence;
+    bool bound, stalled, pending;
 };
 
 enum Gm206Submit {

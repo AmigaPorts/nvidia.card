@@ -318,7 +318,7 @@ bool openGm206Acr(struct Gm206Acr* acr, const struct Gm206HdmiIo* io, const stru
     stageProgram(&fw.unload, buffer, 0, 0, va, prepared.unload);
     upload(mem, owned.start + layout.unload, buffer, fw.unload.payload.size);
 
-    struct Gm206VmMapping mapping = {PROGRAM_VA, owned.start + layout.load, layout.size.vram - layout.load};
+    struct Gm206VmMapping mapping = {PROGRAM_VA, owned.start + layout.load, layout.size.vram - layout.load, false};
     for (unsigned i = 0; i < PAGE; i += 4) {
         mem->write32(mem->bar1.context, prepared.instance + i, 0);
     }

@@ -34,7 +34,7 @@ int main(void)
     struct Gm206Memory mem = {{words, sizeof(words), NULL}, put};
     const uint64_t va = UINT64_C(0xe001000000);
     const uint64_t physical = UINT64_C(0xaf10000000);
-    struct Gm206VmMapping maps[] = {{va, physical, 4096}, {va + 8192, physical + 0x17000, 8192}};
+    struct Gm206VmMapping maps[] = {{va, physical, 4096, false}, {va + 8192, physical + 0x17000, 8192, true}};
     for (unsigned shift = 16; shift < 18; ++shift) {
         struct Gm206Vm vm = {0};
         unsigned directory_bytes = (shift == 17) ? 65536 : 131072;
@@ -52,14 +52,14 @@ int main(void)
         assert(words[pde / 4] == 0 && words[pde / 4 + 1] == (table >> 8 | 1));
         assert(words[pte / 4] == (physical >> 8 | 1));
         assert(words[pte / 4 + 2] == 0); // Unmapped gap.
-        assert(words[pte / 4 + 4] == ((physical + 0x17000) >> 8 | 1));
-        assert(words[pte / 4 + 6] == ((physical + 0x18000) >> 8 | 1));
+        assert(words[pte / 4 + 4] == ((physical + 0x17000) >> 8 | 3));
+        assert(words[pte / 4 + 6] == ((physical + 0x18000) >> 8 | 3));
         assert(!joinGm206Vm(&mem, directory, &vm));
         assert(joinGm206Vm(&mem, 0, &vm));
         assert(words[0x200 / 4] == (directory | (shift == 16 ? 0x800 : 0)));
         assert(words[0x208 / 4] == (uint32_t)(vm.limit - 1));
         assert(words[0x20c / 4] == (vm.limit - 1) >> 32);
-        struct Gm206VmMapping bad = {0, directory, 4096};
+        struct Gm206VmMapping bad = {0, directory, 4096, false};
         writes = 0;
         assert(!buildGm206Vm(&mem, directory, capacity, shift, &bad, 1, &vm));
         assert(!writes);
@@ -67,7 +67,7 @@ int main(void)
     // Captured R230 failure. PBDMA requested the first ring entry from
     // VA 0x0fe5c000 while firmware selected 64 MiB per PDE. A directory
     // built for 128 MiB spans incorrectly places this translation in PDE1.
-    const struct Gm206VmMapping ring = {0x0fe5c000, 0x0fe5c000, 4096};
+    const struct Gm206VmMapping ring = {0x0fe5c000, 0x0fe5c000, 4096, false};
     struct Gm206Vm fifo;
     assert(buildGm206Vm(&mem, 0, sizeof(words), gm206VmBigPageShift(&r), &ring, 1, &fifo));
     assert(words[1 * 2 + 1] == 0 && words[3 * 2] == 0 && words[3 * 2 + 1] == 0x201);

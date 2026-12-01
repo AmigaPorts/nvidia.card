@@ -179,12 +179,12 @@ bool openGm206Queue(struct Gm206Queue* queue, struct Gm206Fifo* f, const struct 
         return false;
     }
 
-    q.pmc_enabled = !(pmc & q.pmc_bit);
+    q.pmc_restore = q.pmc_bit & ~pmc;
     *queue = q;
     f->slots |= 1u << slot;
     f->runlists |= 1u << run;
     f->pbdmas |= 1u << pb;
-    if (q.pmc_enabled) {
+    if (q.pmc_restore) {
         setReg(f, PMC, pmc | q.pmc_bit);
         if ((reg(f, PMC) & q.pmc_bit) == 0) {
             closeGm206Queue(queue);
@@ -292,8 +292,8 @@ bool closeGm206Queue(struct Gm206Queue* q)
     unsigned hw = 0x040000 + 0x2000 * q->pbdma;
     setReg(f, hw + 0x13c, q->format_before);
     setReg(f, hw + 0x12c, q->timeout_before);
-    if (q->pmc_enabled) {
-        setReg(f, PMC, reg(f, PMC) & ~q->pmc_bit);
+    if (q->pmc_restore) {
+        setReg(f, PMC, reg(f, PMC) & ~q->pmc_restore);
     }
     f->slots &= ~(1u << q->slot);
     f->runlists &= ~(1u << q->runlist);
@@ -388,7 +388,7 @@ bool abortGm206CopyQueue(struct Gm206Queue* q, unsigned engine)
     q->pending = false;
     setReg(f, 0x262c, runmask);
     setReg(f, 0x2630, reg(f, 0x2630) & ~runmask);
-    if (!q->pmc_enabled) {
+    if (!(q->pmc_restore & q->pmc_bit)) {
         setReg(f, PMC, reg(f, PMC) | q->pmc_bit);
     }
     return closeGm206Queue(q);

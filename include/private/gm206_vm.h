@@ -11,6 +11,7 @@ struct Gm206Memory {
 
 struct Gm206VmMapping {
     uint64_t va, physical, size;
+    bool privileged;
 };
 
 struct Gm206Vm {
