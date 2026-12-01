@@ -45,6 +45,9 @@ add_executable(nvidia.card
     src/gm206_output.c
     src/blitter.c
     src/gm206_2d.c
+    src/gm206_vm.c
+    src/gm206_fifo.c
+    src/gm206_ce.c
     src/gm206_gr_firmware.c
     src/render.c
     src/nouveau/context.c

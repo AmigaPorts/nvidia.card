@@ -85,7 +85,7 @@ static struct Gm206VramRange alignedRange(uint64_t first, uint64_t end)
     return (struct Gm206VramRange){first, end > first ? end - first : 0};
 }
 
-static bool displayRange(const struct Gm206HdmiIo* io, struct Gm206VramRange owned,
+bool findGm206VramRange(const struct Gm206HdmiIo* io, struct Gm206VramRange owned,
     uint32_t aperture_bytes, struct Gm206VramRange* range)
 {
     struct Gm206Vram vram;
@@ -144,7 +144,7 @@ bool openGm206Channel(struct Gm206Channel* channel, const struct Gm206HdmiIo* io
     }
 
     struct Gm206VramRange range;
-    if (!displayRange(io, owned, bar1->size, &range)) {
+    if (!findGm206VramRange(io, owned, bar1->size, &range)) {
         return false;
     }
 

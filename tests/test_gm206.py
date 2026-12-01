@@ -9,7 +9,7 @@ import tempfile
 root = Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory(prefix="nvidia-gm206-") as directory:
     for source in (
-        "gm206", "gm206_2d", "gm206_hdmi", "gm206_firmware", "gm206_gr_firmware",
+        "gm206", "gm206_2d", "gm206_ce", "gm206_vm", "gm206_hdmi", "gm206_firmware", "gm206_gr_firmware",
         "gm206_vram", "gm206_channel", "gm206_output", "gm206_post", "display_mode", "g84", "devinit", "pll", "post",
     ):
         output = Path(directory) / source
@@ -26,6 +26,7 @@ with tempfile.TemporaryDirectory(prefix="nvidia-gm206-") as directory:
             *([str(root / f"src/{name}.c") for name in ("gm206", "gm206_rom", "gm206_firmware", "gm206_hdmi",
                                                          "display_mode", "pll", "post", "devinit")]
               if source == "gm206_output" else []),
+            *([str(root / f"src/{name}.c") for name in ("gm206_fifo", "gm206_vm")] if source == "gm206_ce" else []),
             str(root / f"tests/{source}_test.c"), "-o", str(output),
         ], check=True)
         subprocess.run([str(output)], check=True)

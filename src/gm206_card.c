@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "gm206_card.h"
 #include "gm206_channel.h"
+#include "gm206_ce.h"
 #include "gm206_output.h"
 #include "gm206_post.h"
 #include "gm206_vram.h"
@@ -10,6 +11,7 @@
 #include <boardinfo.h>
 #include <dos/var.h>
 #include <exec/memory.h>
+#include <exec/semaphores.h>
 #include <libraries/pcitags.h>
 
 #define __NOLIBBASE__
@@ -25,6 +27,13 @@ struct Gm206Card {
     struct NvidiaPci pci;
     struct NvidiaTimer timer;
     struct Gm206Channel channel;
+    struct Gm206Memory memory;
+    struct Gm206Fifo fifo;
+    struct Gm206Ce ce;
+    struct Gm206VramRange ce_range;
+    struct SignalSemaphore engine_lock;
+    uint32_t userd;
+    BOOL ce_ready, fill_ready;
     struct Gm206Output output;
     struct Gm206DisplayDirectory directory;
     struct NvidiaMode mode;
@@ -77,6 +86,45 @@ static BOOL mapAperture(struct Gm206Card* card)
     card->bar1_size = size;
     card->bar1 = ObtainPCIRegion(card->pci.board, (ULONG)physical, size);
     return card->bar1 == (UBYTE*)address;
+}
+
+static void reserveEngines(struct Gm206Card* card, struct Gm206VramRange* display)
+{
+    struct Gm206CeRoute route;
+    uint32_t ce = findGm206Ce(&card->output.display.registers, &route) ? sizeGm206Ce(card->bar1_size) : 0;
+    if (!ce) {
+        return;
+    }
+    uint64_t bytes = (uint64_t)ce + 4096;
+    if (bytes >= display->size) {
+        return;
+    }
+
+    // P96 and its display DMA object both end before this reservation.
+    uint64_t first = display->start + display->size - bytes;
+    first &= ~UINT64_C(4095);
+    if (first < display->start + 2 * 65536 + 2 * 4096) {
+        return;
+    }
+    display->size = first - display->start;
+    card->ce_range = (struct Gm206VramRange){first, ce};
+    card->userd = first + ce;
+}
+
+static void openEngines(struct Gm206Card* card)
+{
+    struct Gm206HdmiIo* io = &card->output.display;
+    if (card->userd && openGm206Fifo(&card->fifo, io, &card->memory, card->userd) && card->ce_range.size) {
+        struct Gm206VramRange pixels = {card->channel.pixels, card->channel.pixel_bytes};
+        card->ce_ready = openGm206Ce(&card->ce, &card->fifo, &card->memory, card->ce_range, pixels);
+        if (card->ce_ready) {
+            card->fill_ready = verifyGm206CeFill(&card->ce);
+            if (!card->fill_ready && card->ce.queue.pending) {
+                card->ce_ready = FALSE;
+                closeGm206Ce(&card->ce);
+            }
+        }
+    }
 }
 
 static BOOL readFirmware(struct Gm206Card* card)
@@ -235,11 +283,18 @@ static BOOL acquireCard(struct Gm206Card* card)
     }
 
     struct NvidiaRegisters aperture = {card, card->bar1_size, readVram};
+    card->memory = (struct Gm206Memory){aperture, writeVram};
+    struct Gm206VramRange display_range;
+    if (!findGm206VramRange(&out->display, vram.normal, aperture.size, &display_range)) {
+        return FALSE;
+    }
+    InitSemaphore(&card->engine_lock);
+    reserveEngines(card, &display_range);
     UBYTE* instance = AllocVec(GM206_DISPLAY_INSTANCE_BYTES, MEMF_PUBLIC);
     if (!instance) {
         return FALSE;
     }
-    BOOL ok = openGm206Channel(&card->channel, &out->display, &aperture, writeVram, vram.normal,
+    BOOL ok = openGm206Channel(&card->channel, &out->display, &aperture, writeVram, display_range,
         instance, GM206_DISPLAY_INSTANCE_BYTES);
     FreeVec(instance);
     if (!ok) {
@@ -254,6 +309,12 @@ static BOOL releaseCard(struct Gm206Card* card)
 {
     struct Library* PCIEBase = card->pci.library;
     struct ExecBase* SysBase = card->exec;
+    if (card->ce.queue.fifo && !closeGm206Ce(&card->ce)) {
+        return FALSE;
+    }
+    if (card->fifo.owned && !closeGm206Fifo(&card->fifo)) {
+        return FALSE;
+    }
     if (card->channel.owned && !closeGm206Channel(&card->channel)) {
         return FALSE;
     }
@@ -541,9 +602,104 @@ static APTR allocateAbsolute(struct BoardInfo* board asm("a0"), ULONG size asm("
     return card->allocate_abs(board, (size + 511) & ~511UL, target);
 }
 
+static BOOL drawingSurface(struct Gm206Card* card, const struct RenderInfo* ri, RGBFTYPE format,
+    WORD y, WORD height, struct Gm206Surface* surface)
+{
+    unsigned cpp = format == RGBFB_R5G6B5PC ? 2 : format == RGBFB_B8G8R8A8 ? 4 : 0;
+    if (!ri || !ri->Memory || !cpp || ri->BytesPerRow <= 0 || y < 0 || height <= 0) {
+        return FALSE;
+    }
+    ULONG offset = (ULONG)ri->Memory - (ULONG)card->board->MemoryBase;
+    if (offset >= card->board->MemorySize) {
+        return FALSE;
+    }
+    *surface = (struct Gm206Surface){
+        .address = card->channel.pixels + offset, .bytes = card->board->MemorySize - offset,
+        .pitch = ri->BytesPerRow, .width = ri->BytesPerRow / cpp, .height = (unsigned)y + height,
+        .format = cpp == 2 ? GM206_R5G6B5 : GM206_A8R8G8B8,
+    };
+    return TRUE;
+}
+
+static BOOL finishDrawing(struct Gm206Card* card, enum Gm206Submit result)
+{
+    if (result == GM206_IN_FLIGHT) {
+        // P96 can reuse the bitmap as soon as the callback returns.
+        while (!drainGm206Queue(&card->ce.queue)) {
+            if (closeGm206Ce(&card->ce)) {
+                card->ce_ready = FALSE;
+                card->fill_ready = FALSE;
+                return FALSE;
+            }
+        }
+    }
+    return result != GM206_NOT_SUBMITTED;
+}
+
+static void fillRect(struct BoardInfo* board asm("a0"), struct RenderInfo* ri asm("a1"), WORD x asm("d0"),
+    WORD y asm("d1"), WORD width asm("d2"), WORD height asm("d3"), ULONG pen asm("d4"), UBYTE mask asm("d5"),
+    RGBFTYPE format asm("d7"))
+{
+    struct Gm206Card* card = (APTR)board->CardData[0];
+    struct Gm206Surface dst;
+    BOOL filled = FALSE;
+    if (mask == 255 && x >= 0 && width > 0 && drawingSurface(card, ri, format, y, height, &dst)) {
+        struct ExecBase* SysBase = card->exec;
+        ObtainSemaphore(&card->engine_lock);
+        if (card->fill_ready) {
+            enum Gm206Submit result = fillGm206Ce(&card->ce, &dst, (struct Gm206Rect){x, y, width, height}, pen);
+            filled = finishDrawing(card, result);
+        }
+        ReleaseSemaphore(&card->engine_lock);
+    }
+    if (!filled) {
+        board->FillRectDefault(board, ri, x, y, width, height, pen, mask, format);
+    }
+}
+
+static BOOL copyPixels(struct Gm206Card* card, struct RenderInfo* source, struct RenderInfo* destination,
+    WORD sx, WORD sy, WORD dx, WORD dy, WORD width, WORD height, RGBFTYPE format)
+{
+    struct Gm206Surface src, dst;
+    if (sx < 0 || dx < 0 || width <= 0 || !drawingSurface(card, source, format, sy, height, &src) ||
+        !drawingSurface(card, destination, format, dy, height, &dst)) {
+        return FALSE;
+    }
+
+    struct ExecBase* SysBase = card->exec;
+    ObtainSemaphore(&card->engine_lock);
+    enum Gm206Submit result = GM206_NOT_SUBMITTED;
+    if (card->ce_ready) {
+        struct Gm206Rect rect = {.x = sx, .y = sy, .width = width, .height = height};
+        result = copyGm206Ce(&card->ce, &src, &dst, rect, dx, dy);
+        finishDrawing(card, result);
+    }
+    ReleaseSemaphore(&card->engine_lock);
+    return result != GM206_NOT_SUBMITTED;
+}
+
+static void blitRect(struct BoardInfo* board asm("a0"), struct RenderInfo* ri asm("a1"), WORD sx asm("d0"),
+    WORD sy asm("d1"), WORD dx asm("d2"), WORD dy asm("d3"), WORD width asm("d4"), WORD height asm("d5"),
+    UBYTE mask asm("d6"), RGBFTYPE format asm("d7"))
+{
+    if (mask != 255 || !copyPixels((APTR)board->CardData[0], ri, ri, sx, sy, dx, dy, width, height, format)) {
+        board->BlitRectDefault(board, ri, sx, sy, dx, dy, width, height, mask, format);
+    }
+}
+
+static void blitComplete(struct BoardInfo* board asm("a0"), struct RenderInfo* src asm("a1"),
+    struct RenderInfo* dst asm("a2"), WORD sx asm("d0"), WORD sy asm("d1"), WORD dx asm("d2"), WORD dy asm("d3"),
+    WORD width asm("d4"), WORD height asm("d5"), UBYTE op asm("d6"), RGBFTYPE format asm("d7"))
+{
+    if (op != 12 || !copyPixels((APTR)board->CardData[0], src, dst, sx, sy, dx, dy, width, height, format)) {
+        board->BlitRectNoMaskCompleteDefault(board, src, dst, sx, sy, dx, dy, width, height, op, format);
+    }
+}
+
 BOOL initGm206Card(struct Gm206Card* card)
 {
     struct BoardInfo* board = card->board;
+    openEngines(card);
     board->CardData[0] = (ULONG)card;
     card->allocate = board->AllocCardMem;
     if (card->allocate) {
@@ -562,6 +718,13 @@ BOOL initGm206Card(struct Gm206Card* card)
     board->SetPanning = setPanning;
     board->SetDisplay = setDisplay;
     board->SetSwitch = setSwitch;
+    if (card->ce_ready) {
+        board->BlitRect = blitRect;
+        board->BlitRectNoMaskComplete = blitComplete;
+    }
+    if (card->fill_ready) {
+        board->FillRect = fillRect;
+    }
     board->ResolvePixelClock = resolveClock;
     board->GetPixelClock = getClock;
     board->WaitVerticalSync = waitSync;

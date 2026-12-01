@@ -1,0 +1,50 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+#pragma once
+
+#include "gm206_vm.h"
+
+// The exclusive PCI owner serializes all PFIFO operations. A single shared
+// USERD page has eight channel slots and is kept until the last close.
+struct Gm206Fifo {
+    struct Gm206HdmiIo io;
+    struct Gm206Memory memory;
+    uint32_t userd, original_userd;
+    unsigned slots, runlists, pbdmas;
+    bool owned;
+};
+
+struct Gm206Queue {
+    struct Gm206Fifo* fifo;
+    uint32_t instance, runlist_page, entries, push, fence;
+    uint64_t entries_va, push_va, fence_va;
+    unsigned slot, runlist, pbdma, put;
+    uint32_t format_before, timeout_before, pmc_bit, sequence;
+    bool pmc_enabled, bound, stalled, pending;
+};
+
+enum Gm206Submit {
+    GM206_NOT_SUBMITTED,
+    GM206_COMPLETED,
+    GM206_IN_FLIGHT
+};
+
+// BAR1 must be an identity aperture. The caller must exclusively own the
+// physical allocations. Each queue uses five consecutive 4 KiB pages:
+// instance, runlist, GPFIFO entries, command words, completion semaphore.
+// Map the last three contiguous pages at entries_va, outside drawable VRAM.
+bool openGm206Fifo(struct Gm206Fifo* fifo, const struct Gm206HdmiIo* io,
+    const struct Gm206Memory* memory, uint32_t userd);
+bool openGm206Queue(struct Gm206Queue* queue, struct Gm206Fifo* fifo, const struct Gm206Vm* vm,
+    uint32_t pages, uint64_t entries_va, unsigned runlist, unsigned pbdma, unsigned reset_bit, uint64_t gr_context_va);
+
+// Commands must terminate by releasing this nonzero sequence at fence_va.
+// On a timeout the initial transfer may still be executing. Keep it and its
+// memory pinned. Never retry a partially executed overlapping copy in software.
+enum Gm206Submit submitGm206Queue(struct Gm206Queue* queue, const uint32_t* words,
+    unsigned count, uint32_t sequence);
+uint32_t nextGm206Sequence(const struct Gm206Queue* queue);
+bool drainGm206Queue(struct Gm206Queue* queue);
+bool closeGm206Queue(struct Gm206Queue* queue);
+// Restricted to one independently resettable CE on a dedicated runlist.
+bool abortGm206CopyQueue(struct Gm206Queue* queue, unsigned engine);
+bool closeGm206Fifo(struct Gm206Fifo* fifo);

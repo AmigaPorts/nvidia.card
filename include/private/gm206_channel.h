@@ -8,6 +8,9 @@
 struct NvidiaPostIo;
 struct Gm206TmdsMode;
 
+bool findGm206VramRange(const struct Gm206HdmiIo* io, struct Gm206VramRange owned,
+    uint32_t aperture_bytes, struct Gm206VramRange* range);
+
 struct Gm206Channel {
     struct Gm206HdmiIo io;
     struct NvidiaRegisters bar1;
