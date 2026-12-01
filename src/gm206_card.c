@@ -1,0 +1,575 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+#include "gm206_card.h"
+#include "gm206_channel.h"
+#include "gm206_output.h"
+#include "gm206_post.h"
+#include "gm206_vram.h"
+#include "nvidia_timer.h"
+#include "pci.h"
+
+#include <boardinfo.h>
+#include <dos/var.h>
+#include <exec/memory.h>
+#include <libraries/pcitags.h>
+
+#define __NOLIBBASE__
+#include <proto/dos.h>
+#include <proto/exec.h>
+#include <proto/pcie.h>
+#include <proto/timer.h>
+
+struct Gm206Card {
+    struct Node node;
+    struct ExecBase* exec;
+    struct BoardInfo* board;
+    struct NvidiaPci pci;
+    struct NvidiaTimer timer;
+    struct Gm206Channel channel;
+    struct Gm206Output output;
+    struct Gm206DisplayDirectory directory;
+    struct NvidiaMode mode;
+    struct Gm206Surface surface;
+    struct Gm206Rect viewport;
+    struct Gm206PixelClock* clocks;
+    unsigned clock_count;
+    UBYTE* bios;
+    UBYTE* edid;
+    unsigned edid_size;
+    UBYTE* bar1;
+    unsigned bar1_size;
+    __typeof__(((struct BoardInfo*)0)->AllocCardMem) allocate;
+    __typeof__(((struct BoardInfo*)0)->AllocCardMemAbs) allocate_abs;
+    BOOL initialized, selected, visible;
+};
+
+_Static_assert(sizeof(GM206_BOARD_NAME) + sizeof("65535-P96Mode") - 1 <= sizeof(((struct LibResolution*)0)->Name),
+    "Picasso96 preview name must fit the resolution record");
+
+static uint32_t readVram(void* context, uint32_t offset)
+{
+    struct Gm206Card* card = context;
+    struct Library* PCIEBase = card->pci.library;
+    return pci_inl(card->bar1 + offset);
+}
+
+static void writeVram(void* context, uint32_t offset, uint32_t value)
+{
+    struct Gm206Card* card = context;
+    struct Library* PCIEBase = card->pci.library;
+    pci_outl(value, card->bar1 + offset);
+}
+
+static BOOL mapAperture(struct Gm206Card* card)
+{
+    struct Library* PCIEBase = card->pci.library;
+    ULONG address = 0, size = 0, flags = 0;
+    struct TagItem attrs[] = {{PRM_MemoryAddr1, (ULONG)&address}, {PRM_MemorySize1, (ULONG)&size},
+        {PRM_MemoryFlags1, (ULONG)&flags}, {TAG_DONE, 0}};
+
+    if (GetBoardAttrsA(card->pci.board, attrs) != 3 || !address || !size || (flags & 1) ||
+        size - 1 > ~address || card->output.display.registers.read32(&card->pci, 0x1704) != 0) {
+        return FALSE;
+    }
+    APTR physical = pci_logic_to_physic_addr((APTR)address, card->pci.board);
+    if (!physical) {
+        return FALSE;
+    }
+    card->bar1_size = size;
+    card->bar1 = ObtainPCIRegion(card->pci.board, (ULONG)physical, size);
+    return card->bar1 == (UBYTE*)address;
+}
+
+static BOOL readFirmware(struct Gm206Card* card)
+{
+    struct ExecBase* SysBase = card->exec;
+    struct Library* PCIEBase = card->pci.library;
+    struct Gm206HdmiIo* io = &card->output.display;
+    UBYTE* image = AllocVec(GM206_PROM_SIZE, MEMF_PUBLIC);
+    if (!image) {
+        return FALSE;
+    }
+
+    unsigned size = copyGm206FirmwareRom(io, image, GM206_PROM_SIZE);
+    BOOL ready = FALSE;
+    if (size && readGm206DisplayDirectory(image, size, &card->directory)) {
+        unsigned pcir = image[0x18] | (unsigned)image[0x19] << 8;
+        if (pcir <= size && size - pcir >= 8 &&
+            pci_read_config_word(2, card->pci.board) == (image[pcir + 6] | (ULONG)image[pcir + 7] << 8)) {
+            enum Gm206ColdResult post = postGm206(io, readNvidiaByte, writeNvidiaByte, image, size);
+            if (post == GM206_COLD_READY || post == GM206_COLD_ALREADY) {
+                unsigned legacy = card->directory.legacy_size;
+                card->bios = AllocVec(legacy, MEMF_PUBLIC);
+                if (card->bios) {
+                    CopyMem(image, card->bios, legacy);
+                    card->output.rom = card->bios;
+                    card->output.rom_size = legacy;
+                    card->output.cold_init = post == GM206_COLD_READY;
+                    ready = TRUE;
+                }
+            }
+        }
+    }
+
+    FreeVec(image);
+    return ready;
+}
+
+static BOOL findMonitor(struct Gm206Card* card, unsigned available_heads)
+{
+    struct ExecBase* SysBase = card->exec;
+    struct Gm206Output* out = &card->output;
+    UBYTE base[128];
+    for (unsigned i = 0; findGm206Hdmi(out->rom, out->rom_size, i, &out->port); ++i) {
+        unsigned heads = out->port.heads & available_heads;
+        if (!heads || !readGm206HdmiEdid(&out->display, &out->port, 0, base)) {
+            continue;
+        }
+        unsigned blocks = 1u + base[126];
+        card->edid = AllocVec(128 * blocks, MEMF_PUBLIC);
+        if (!card->edid) {
+            return FALSE;
+        }
+        CopyMem(base, card->edid, 128);
+        card->edid_size = 128;
+        for (unsigned block = 1; block < blocks; ++block) {
+            if (!readGm206HdmiEdid(&out->display, &out->port, block, card->edid + block * 128)) {
+                break;
+            }
+            card->edid_size += 128;
+        }
+        out->head = __builtin_ctz(heads);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void addClock(struct Gm206Card* card, ULONG hz)
+{
+    struct Gm206PixelClock clock;
+    if (!calculateGm206PixelClock(card->bios, card->directory.legacy_size, card->directory.pll_table,
+            card->output.head, hz, &clock)) {
+        return;
+    }
+    unsigned at = card->clock_count;
+    while (at && card->clocks[at - 1].hz > clock.hz) {
+        --at;
+    }
+    if (at && card->clocks[at - 1].hz == clock.hz) {
+        return;
+    }
+    for (unsigned j = card->clock_count; j > at; --j) {
+        card->clocks[j] = card->clocks[j - 1];
+    }
+    card->clocks[at] = clock;
+    ++card->clock_count;
+}
+
+static BOOL buildClockTable(struct Gm206Card* card)
+{
+    struct ExecBase* SysBase = card->exec;
+    // P96 enumerates an indexed list. Include the quarter-MHz mode-editor
+    // steps, the two legacy VGA clocks, and the monitor's exact detailed clocks.
+    unsigned blocks = card->edid_size / 128;
+    unsigned capacity = (340 - 25) * 4 + 1 + 2 + 6 * blocks;
+    card->clocks = AllocVec(capacity * sizeof(*card->clocks), MEMF_PUBLIC);
+    if (!card->clocks) {
+        return FALSE;
+    }
+    for (ULONG hz = 25000000; hz <= 340000000; hz += 250000) {
+        addClock(card, hz);
+    }
+    addClock(card, 25175000);
+    addClock(card, 28322000);
+    for (unsigned i = 0; i < blocks; ++i) {
+        const UBYTE* edid = card->edid + 128 * i;
+        unsigned start = i ? edid[2] : 54;
+        if (i && (edid[0] != 2 || start < 4)) {
+            continue;
+        }
+        for (unsigned j = start; j + 18 <= 127; j += 18) {
+            ULONG hz = (edid[j] | (ULONG)edid[j + 1] << 8) * 10000;
+            if (hz && hz <= 340000000) {
+                addClock(card, hz);
+            }
+        }
+    }
+    return card->clock_count != 0;
+}
+
+static BOOL acquireCard(struct Gm206Card* card)
+{
+    struct ExecBase* SysBase = card->exec;
+    struct Gm206Output* out = &card->output;
+    out->display = (struct Gm206HdmiIo){nvidiaRegisterAccess(&card->pci), writeNvidiaRegister, &card->timer, delayNvidiaUs};
+    out->firmware_io = (struct NvidiaPostIo){&card->pci, out->display.registers.read32, writeNvidiaRegister,
+        readNvidiaByte, writeNvidiaByte, delayNvidiaUs, &card->timer};
+    card->timer.request.tr_node.io_Message.mn_Length = sizeof(card->timer.request);
+    if (OpenDevice(TIMERNAME, UNIT_MICROHZ, &card->timer.request.tr_node, 0)) {
+        card->timer.request.tr_node.io_Device = NULL;
+        return FALSE;
+    }
+
+    struct Device* TimerBase = card->timer.request.tr_node.io_Device;
+    struct EClockVal now;
+    card->timer.frequency = ReadEClock(&now);
+    struct NvidiaDisplay display;
+    if (!card->timer.frequency || !readFirmware(card) || readGm206Display(&out->display.registers, &display) != NVIDIA_DISPLAY_OK) {
+        return FALSE;
+    }
+    for (unsigned i = 0; i < display.head_count; ++i) {
+        if (display.heads[i].pixel_clock_hz) {
+            return FALSE;
+        }
+    }
+    for (unsigned i = 0; i < GM206_MAX_SORS; ++i) {
+        if (display.sors[i].heads) {
+            return FALSE;
+        }
+    }
+    struct Gm206Vram vram;
+    if (!findMonitor(card, display.head_mask) || !buildClockTable(card) ||
+        !mapAperture(card) || !readGm206Vram(&out->display.registers, &vram) ||
+        !bindGm206Hdmi(&out->display, &out->port, &out->binding) ||
+        !initGm206OutputCaps(&out->display, out->head, out->binding.sor)) {
+        return FALSE;
+    }
+
+    struct NvidiaRegisters aperture = {card, card->bar1_size, readVram};
+    UBYTE* instance = AllocVec(GM206_DISPLAY_INSTANCE_BYTES, MEMF_PUBLIC);
+    if (!instance) {
+        return FALSE;
+    }
+    BOOL ok = openGm206Channel(&card->channel, &out->display, &aperture, writeVram, vram.normal,
+        instance, GM206_DISPLAY_INSTANCE_BYTES);
+    FreeVec(instance);
+    if (!ok) {
+        return FALSE;
+    }
+    out->ch = &card->channel;
+    out->lut_offset = 512;
+    return writeGm206LinearLut(card->bar1 + card->channel.dma_base + out->lut_offset, GM206_LINEAR_LUT_BYTES);
+}
+
+static BOOL releaseCard(struct Gm206Card* card)
+{
+    struct Library* PCIEBase = card->pci.library;
+    struct ExecBase* SysBase = card->exec;
+    if (card->channel.owned && !closeGm206Channel(&card->channel)) {
+        return FALSE;
+    }
+    if (card->output.binding.links && !unbindGm206Hdmi(&card->output.display, &card->output.binding)) {
+        return FALSE;
+    }
+    if (card->bar1) {
+        ReleasePCIRegion(card->pci.board, card->bar1);
+        card->bar1 = NULL;
+    }
+    if (card->timer.request.tr_node.io_Device) {
+        CloseDevice(&card->timer.request.tr_node);
+        card->timer.request.tr_node.io_Device = NULL;
+    }
+    FreeVec(card->clocks);
+    FreeVec(card->edid);
+    FreeVec(card->bios);
+    card->clocks = NULL;
+    card->edid = NULL;
+    card->bios = NULL;
+    return !card->pci.board || releaseNvidiaRegisters(&card->pci);
+}
+
+struct Gm206Card* findGm206Board(struct List* boards, struct BoardInfo* board)
+{
+    for (struct Node* node = boards->lh_Head; node->ln_Succ; node = node->ln_Succ) {
+        struct Gm206Card* card = (APTR)node;
+        if (card->board == board) {
+            return card;
+        }
+    }
+    return NULL;
+}
+
+BOOL findGm206Card(struct List* boards, struct BoardInfo* board, struct ExecBase* SysBase)
+{
+    struct Library* PCIEBase = OpenLibrary("pcie.library", 2);
+    if (!PCIEBase) {
+        return FALSE;
+    }
+    struct pci_dev* device = NULL;
+    while ((device = pci_find_device(0x10de, 0x1401, device))) {
+        struct Gm206Card* card = AllocVec(sizeof(*card), MEMF_PUBLIC | MEMF_CLEAR);
+        if (!card) {
+            break;
+        }
+        card->exec = SysBase;
+        if (claimNvidiaRegisters(PCIEBase, device, &card->pci, TRUE) == NVIDIA_PCI_OK && acquireCard(card)) {
+            card->board = board;
+            board->MemoryBase = card->bar1 + card->channel.pixels;
+            board->MemorySize = card->channel.pixel_bytes;
+            board->RegisterBase = card->pci.registers;
+            board->MemoryIOBase = card->pci.registers;
+            board->MemorySpaceBase = board->MemoryBase;
+            board->MemorySpaceSize = board->MemorySize;
+            AddTail(boards, &card->node);
+            return TRUE;
+        }
+        if (!releaseCard(card)) {
+            AddTail(boards, &card->node);
+            return FALSE;
+        }
+        FreeVec(card);
+    }
+    CloseLibrary(PCIEBase);
+    return FALSE;
+}
+
+BOOL releaseGm206Cards(struct List* boards, struct ExecBase* SysBase)
+{
+    while (boards->lh_Head->ln_Succ) {
+        struct Gm206Card* card = (APTR)boards->lh_Head;
+        struct Library* pci = card->pci.library;
+        if (card->initialized || !releaseCard(card)) {
+            return FALSE;
+        }
+        CloseLibrary(pci);
+        Remove(&card->node);
+        FreeVec(card);
+    }
+    return TRUE;
+}
+
+unsigned gm206ClockCount(const struct Gm206Card* card)
+{
+    return card->clock_count;
+}
+
+static LONG resolveClock(struct BoardInfo* board asm("a0"), struct ModeInfo* mode asm("a1"), ULONG hz asm("d0"),
+    RGBFTYPE format asm("d7"))
+{
+    struct Gm206Card* card = (APTR)board->CardData[0];
+    if (!mode || !hz || (format != RGBFB_R5G6B5PC && format != RGBFB_B8G8R8A8)) {
+        return -1;
+    }
+    unsigned low = 0, high = card->clock_count - 1;
+    while (low < high) {
+        unsigned mid = low + (high - low) / 2;
+        if (card->clocks[mid].hz < hz) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    if (low && card->clocks[low].hz > hz && hz - card->clocks[low - 1].hz <= card->clocks[low].hz - hz) {
+        --low;
+    }
+    const struct Gm206PixelClock* clock = &card->clocks[low];
+    ULONG error = clock->hz > hz ? clock->hz - hz : hz - clock->hz;
+    if (error > hz / 200) {
+        return -1;
+    }
+    mode->PixelClock = clock->hz;
+    mode->pll1.Numerator = clock->n;
+    mode->pll2.Denominator = clock->m;
+    return low;
+}
+
+static ULONG getClock(struct BoardInfo* board asm("a0"), struct ModeInfo* mode asm("a1"), ULONG index asm("d0"),
+    RGBFTYPE format asm("d7"))
+{
+    (void)mode;
+    struct Gm206Card* card = (APTR)board->CardData[0];
+    return index < card->clock_count && (format == RGBFB_R5G6B5PC || format == RGBFB_B8G8R8A8)
+        ? card->clocks[index].hz : 0;
+}
+
+static BOOL updateDisplay(struct Gm206Card* card)
+{
+    if (!card->selected || !card->mode.width || !card->surface.width) {
+        return TRUE;
+    }
+    return setGm206Output(&card->output, &card->mode, &card->surface, card->viewport, card->visible);
+}
+
+static void setGeometry(struct BoardInfo* board asm("a0"), struct ModeInfo* mode asm("a1"), BOOL border asm("d0"))
+{
+    struct Gm206Card* card = (APTR)board->CardData[0];
+    if (!mode || !mode->Width || !mode->Height || !mode->PixelClock ||
+        (mode->Depth != 16 && mode->Depth != 32) ||
+        (mode->Flags & ~(GMF_HPOLARITY | GMF_VPOLARITY | GMF_ALWAYSBORDER))) {
+        return;
+    }
+    struct NvidiaMode timing = {.width = mode->Width, .height = mode->Height, .htotal = mode->HorTotal,
+        .vtotal = mode->VerTotal, .hsync_start = mode->Width + mode->HorSyncStart,
+        .hsync_end = mode->Width + mode->HorSyncStart + mode->HorSyncSize,
+        .vsync_start = mode->Height + mode->VerSyncStart, .vsync_end = mode->Height + mode->VerSyncStart + mode->VerSyncSize,
+        .pixel_clock_hz = mode->PixelClock, .output_depth = 24,
+        .negative_hsync = !!(mode->Flags & GMF_HPOLARITY), .negative_vsync = !!(mode->Flags & GMF_VPOLARITY)};
+    if (!mode->HorSyncSize || !mode->VerSyncSize || timing.hsync_end > timing.htotal || timing.vsync_end > timing.vtotal) {
+        return;
+    }
+    if (card->viewport.width != mode->Width || card->viewport.height != mode->Height || board->Depth != mode->Depth) {
+        card->surface.width = 0;
+    }
+    card->mode = timing;
+    board->ModeInfo = mode;
+    board->Depth = mode->Depth;
+    board->Border = border;
+    updateDisplay(card);
+}
+
+static void setPanning(struct BoardInfo* board asm("a0"), UBYTE* memory asm("a1"), UWORD width asm("d0"),
+    UWORD height asm("d3"), WORD x asm("d1"), WORD y asm("d2"), RGBFTYPE format asm("d7"))
+{
+    (void)height; // Not supplied by older rtg.library versions.
+    struct Gm206Card* card = (APTR)board->CardData[0];
+    struct ModeInfo* mode = board->ModeInfo;
+    unsigned bytes = format == RGBFB_R5G6B5PC ? 2 : format == RGBFB_B8G8R8A8 ? 4 : 0;
+    ULONG offset = (ULONG)memory - (ULONG)board->MemoryBase;
+    if (!mode || !bytes || x < 0 || y < 0 || mode->Depth != 8 * bytes ||
+        (unsigned)x + mode->Width > width || offset >= board->MemorySize || (offset & 511)) {
+        return;
+    }
+    ULONG pitch = board->CalculateBytesPerRow(board, width, 0, NULL, format);
+    ULONG rows = (ULONG)y + mode->Height;
+    if (!pitch || rows > 65535 || (uint64_t)(rows - 1) * pitch + (ULONG)width * bytes > board->MemorySize - offset) {
+        return;
+    }
+
+    card->surface = (struct Gm206Surface){.address = card->channel.pixels - card->channel.dma_base + offset,
+        .bytes = board->MemorySize - offset, .width = width, .height = rows, .pitch = pitch,
+        .format = bytes == 2 ? GM206_R5G6B5 : GM206_A8R8G8B8};
+    card->viewport = (struct Gm206Rect){.x = x, .y = y, .width = mode->Width, .height = mode->Height};
+    if (updateDisplay(card)) {
+        board->XOffset = x;
+        board->YOffset = y;
+    }
+}
+
+static BOOL setDisplay(struct BoardInfo* board asm("a0"), BOOL enabled asm("d0"))
+{
+    struct Gm206Card* card = (APTR)board->CardData[0];
+    if (card->selected && card->mode.width && card->surface.width && !displayGm206Output(&card->output, !!enabled)) {
+        return FALSE;
+    }
+    card->visible = !!enabled;
+    return TRUE;
+}
+
+static BOOL setSwitch(struct BoardInfo* board asm("a0"), BOOL enabled asm("d0"))
+{
+    struct Gm206Card* card = (APTR)board->CardData[0];
+    BOOL previous = board->MoniSwitch;
+    if (card->selected != !!enabled) {
+        card->selected = !!enabled;
+        if (!(enabled ? updateDisplay(card) : blankGm206Output(&card->output))) {
+            card->selected = !enabled;
+            return previous;
+        }
+    }
+    board->MoniSwitch = !!enabled;
+    return previous;
+}
+
+static BOOL syncState(struct BoardInfo* board asm("a0"), BOOL expected asm("d0"))
+{
+    (void)expected;
+    struct Gm206Card* card = (APTR)board->CardData[0];
+    const struct NvidiaRegisters* io = &card->output.display.registers;
+    unsigned h = card->output.head;
+    if (!card->selected || !card->mode.height) {
+        return FALSE;
+    }
+    uint32_t line = io->read32(io->context, 0x616340 + h * 0x800) & 0xffff;
+    uint32_t end = io->read32(io->context, 0x64041c + h * 0x300) >> 16;
+    uint32_t start = io->read32(io->context, 0x640420 + h * 0x300) >> 16;
+    return line <= end || line > start;
+}
+
+static void waitSync(struct BoardInfo* board asm("a0"), BOOL end asm("d0"))
+{
+    struct Gm206Card* card = (APTR)board->CardData[0];
+    if (!card->selected || !card->mode.height) {
+        return;
+    }
+    struct Device* TimerBase = card->timer.request.tr_node.io_Device;
+    struct EClockVal start, now;
+    ReadEClock(&start);
+    while (syncState(board, end) == !!end) {
+        ReadEClock(&now);
+        if (now.ev_lo - start.ev_lo >= card->timer.frequency / 10) {
+            break;
+        }
+    }
+}
+
+static void publishEdid(struct Gm206Card* card)
+{
+    struct ExecBase* SysBase = card->exec;
+    struct DosLibrary* DOSBase = (APTR)OpenLibrary("dos.library", 37);
+    if (!DOSBase) {
+        return;
+    }
+    char name[] = "P96-" GM206_BOARD_NAME "-0000.edid";
+    static const char digits[] = "0123456789abcdef";
+    for (unsigned i = 0; i < 4; ++i) {
+        name[sizeof(name) - 7 - i] = digits[(card->board->BoardNum >> (4 * i)) & 15];
+    }
+    if (!card->edid || card->edid_size != 128 * (1u + card->edid[126]) ||
+        !SetVar(name, (CONST_STRPTR)card->edid, card->edid_size, GVF_GLOBAL_ONLY | GVF_BINARY_VAR)) {
+        DeleteVar(name, GVF_GLOBAL_ONLY);
+    }
+    CloseLibrary((APTR)DOSBase);
+}
+
+// Delegate allocation and migration to P96. Rounding every chunk keeps
+// displayable bitmaps on the GM206 scanout engine's 512-byte boundary.
+static APTR allocate(struct BoardInfo* board asm("a0"), ULONG size asm("d0"), BOOL force asm("d1"), BOOL system asm("d2"),
+    ULONG pitch asm("d3"), struct ModeInfo* mode asm("a1"), RGBFTYPE format asm("d7"))
+{
+    struct Gm206Card* card = (APTR)board->CardData[0];
+    if (!size || size > ~511UL) {
+        return NULL;
+    }
+    return card->allocate(board, (size + 511) & ~511UL, force, system, pitch, mode, format);
+}
+
+static APTR allocateAbsolute(struct BoardInfo* board asm("a0"), ULONG size asm("d0"), char* target asm("a1"))
+{
+    struct Gm206Card* card = (APTR)board->CardData[0];
+    if (!size || size > ~511UL || ((ULONG)target & 511)) {
+        return NULL;
+    }
+    return card->allocate_abs(board, (size + 511) & ~511UL, target);
+}
+
+BOOL initGm206Card(struct Gm206Card* card)
+{
+    struct BoardInfo* board = card->board;
+    board->CardData[0] = (ULONG)card;
+    card->allocate = board->AllocCardMem;
+    if (card->allocate) {
+        board->AllocCardMem = allocate;
+    }
+    struct ExecBase* SysBase = card->exec;
+    struct Library* rtg = OpenLibrary("rtg.library", 42);
+    if (rtg) {
+        card->allocate_abs = board->AllocCardMemAbs;
+        if (card->allocate_abs) {
+            board->AllocCardMemAbs = allocateAbsolute;
+        }
+        CloseLibrary(rtg);
+    }
+    board->SetGC = setGeometry;
+    board->SetPanning = setPanning;
+    board->SetDisplay = setDisplay;
+    board->SetSwitch = setSwitch;
+    board->ResolvePixelClock = resolveClock;
+    board->GetPixelClock = getClock;
+    board->WaitVerticalSync = waitSync;
+    board->GetVSyncState = syncState;
+    card->selected = !(board->Flags & BIF_INDISPLAYCHAIN);
+    board->MoniSwitch = card->selected;
+    card->visible = TRUE;
+    card->initialized = TRUE;
+    publishEdid(card);
+    return TRUE;
+}

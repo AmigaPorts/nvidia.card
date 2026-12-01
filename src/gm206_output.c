@@ -1,0 +1,248 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright 2012, 2018 Red Hat Inc. See COPYING.MIT.
+ * GM206 LUT, head and SOR programming follows Nouveau dispnv50/head907d.c
+ * and nvkm/engine/disp/nv50.c at fe6ff8d5d675 and NVIDIA's NV957D class. */
+#include "gm206_output.h"
+
+bool writeGm206LinearLut(volatile uint8_t* dst, unsigned bytes)
+{
+    if (!dst || bytes < GM206_LINEAR_LUT_BYTES) {
+        return false;
+    }
+
+    // The interpolator fetches a 257th entry, equal to the final white sample.
+    for (unsigned i = 0; i <= 256; ++i) {
+        unsigned sample = i == 256 ? 255 : i;
+        unsigned level = 0x6000 + (sample * 0x3fff + 127) / 255;
+        for (unsigned c = 0; c < 3; ++c) {
+            *dst++ = level;
+            *dst++ = level >> 8;
+        }
+        *dst++ = 0;
+        *dst++ = 0;
+    }
+    return true;
+}
+
+static void emitWord(uint8_t** buffer, uint32_t word)
+{
+    for (unsigned i = 0; i < 4; ++i) {
+        *(*buffer)++ = word >> (8 * i);
+    }
+}
+
+static void headMethod(uint8_t** buffer, unsigned head, unsigned method, uint32_t value)
+{
+    emitWord(buffer, (1u << 18) | (method + head * 0x300));
+    emitWord(buffer, value);
+}
+
+static bool waitClear(const struct Gm206HdmiIo* io, unsigned reg, uint32_t mask, uint32_t* value)
+{
+    for (unsigned i = 0; i < 20000; ++i) {
+        *value = io->registers.read32(io->registers.context, reg);
+        if (*value == UINT32_MAX) {
+            return false;
+        }
+        if (!(*value & mask)) {
+            return true;
+        }
+        io->delay(io->timer, 100);
+    }
+    return false;
+}
+
+static bool powerSor(struct Gm206Output* output, bool enable)
+{
+    const struct Gm206HdmiIo* io = &output->display;
+    unsigned base = 0x61c000 + output->binding.sor * 0x800;
+    uint32_t value;
+    if (!io->registers.read32 || !io->write32 || !io->delay || io->registers.size < base + 0x34 ||
+        !waitClear(io, base + 4, 0x80000000, &value)) {
+        return false;
+    }
+
+    io->write32(io->registers.context, base + 4, (value & ~1u) | 0x80000000 | enable);
+    if (!waitClear(io, base + 4, 0x80000000, &value) || (value & 1) != (unsigned)enable ||
+        !waitClear(io, base + 0x30, 0x10000000, &value)) {
+        return false;
+    }
+    output->powered = enable;
+    return true;
+}
+
+static bool validOutput(const struct Gm206Output* output)
+{
+    return output && output->ch && output->ch->owned && !output->ch->failed && output->port.pads &&
+        output->binding.links && output->binding.sor < GM206_MAX_SORS && output->head < NVIDIA_MAX_HEADS;
+}
+
+static void lutMethods(uint8_t** p, const struct Gm206Output* output, bool enabled)
+{
+    unsigned head = output->head;
+    // 257-entry, unity-range interpolation for RGB output.
+    headMethod(p, head, 0x448, enabled ? 0x87000000 : 0);
+    if (enabled) {
+        headMethod(p, head, 0x44c, output->lut_offset >> 8);
+    }
+    headMethod(p, head, 0x45c, enabled ? GM206_SCANOUT_HANDLE : 0);
+}
+
+static bool validMemory(const struct Gm206Output* output, const struct Gm206Surface* surface)
+{
+    const struct Gm206Channel* ch = output->ch;
+    if (ch->pixels < ch->dma_base) {
+        return false;
+    }
+    uint64_t first = ch->pixels - ch->dma_base;
+    uint64_t end = first + ch->pixel_bytes;
+    return output->lut_offset >= 4 && !(output->lut_offset & 255) && output->lut_offset <= first &&
+        GM206_LINEAR_LUT_BYTES <= first - output->lut_offset && surface->address >= first && surface->address < end &&
+        surface->bytes <= end - surface->address;
+}
+
+static bool submit(struct Gm206Output* output, const uint8_t* commands, unsigned bytes,
+    const struct Gm206TmdsMode* pending)
+{
+    return submitGm206Channel(output->ch, commands, bytes, &output->firmware_io, output->rom, output->rom_size,
+        output->head, output->attached ? &output->armed : NULL, pending);
+}
+
+static bool sameTiming(const struct NvidiaMode* a, const struct NvidiaMode* b)
+{
+    return a->width == b->width && a->height == b->height && a->htotal == b->htotal && a->vtotal == b->vtotal &&
+        a->hsync_start == b->hsync_start && a->hsync_end == b->hsync_end && a->vsync_start == b->vsync_start &&
+        a->vsync_end == b->vsync_end && a->pixel_clock_hz == b->pixel_clock_hz && a->output_depth == b->output_depth &&
+        a->negative_hsync == b->negative_hsync && a->negative_vsync == b->negative_vsync;
+}
+
+static bool updateScanout(struct Gm206Output* output, const struct Gm206Surface* surface,
+    struct Gm206Rect viewport, bool visible)
+{
+    uint8_t methods[GM206_SURFACE_COMMAND_BYTES + 3 * 8];
+    uint8_t* p = methods;
+    if (!encodeGm206Scanout(output->head, GM206_SCANOUT_HANDLE, surface, viewport, p, GM206_SURFACE_COMMAND_BYTES)) {
+        return false;
+    }
+
+    if (visible) {
+        p += GM206_SURFACE_COMMAND_BYTES;
+    } else if (output->visible) {
+        headMethod(&p, output->head, 0x474, 0);
+    }
+    if (visible != output->visible) {
+        lutMethods(&p, output, visible);
+    }
+    if (p != methods && !submit(output, methods, p - methods, &output->armed)) {
+        return false;
+    }
+
+    output->surface = *surface;
+    output->viewport = viewport;
+    output->visible = visible;
+    return true;
+}
+
+bool setGm206Output(struct Gm206Output* output, const struct NvidiaMode* mode,
+    const struct Gm206Surface* surface, struct Gm206Rect viewport, bool visible)
+{
+    if (!validOutput(output) || !mode || !surface || mode->width != viewport.width ||
+        mode->height != viewport.height || !validMemory(output, surface)) {
+        return false;
+    }
+    if (output->attached && sameTiming(&output->mode, mode)) {
+        return updateScanout(output, surface, viewport, visible);
+    }
+
+    struct Gm206DisplayDirectory directory;
+    struct Gm206SorRoute route;
+    struct Gm206TmdsMode pending;
+    if (!readGm206DisplayDirectory(output->rom, output->rom_size, &directory) ||
+        readGm206SorRoute(&output->display.registers, &output->port, &route) != GM206_ROUTE_ASSIGNED ||
+        route.sor != output->binding.sor ||
+        !prepareGm206TmdsMode(output->rom, &directory, &output->port, output->head, route.sor,
+            route.links & 1 ? 1 : 2, mode->pixel_clock_hz, &pending)) {
+        return false;
+    }
+
+    uint8_t methods[GM206_MODE_COMMAND_BYTES + GM206_SURFACE_COMMAND_BYTES + GM206_SOR_COMMAND_BYTES + 5 * 8];
+    uint8_t* p = methods;
+    struct NvidiaMode resolved = *mode;
+    resolved.pixel_clock_hz = pending.clock.hz;
+    if (!encodeGm206Mode(output->head, &resolved, p, GM206_MODE_COMMAND_BYTES)) {
+        return false;
+    }
+    p += GM206_MODE_COMMAND_BYTES;
+    if (!encodeGm206Scanout(output->head, GM206_SCANOUT_HANDLE, surface, viewport, p, GM206_SURFACE_COMMAND_BYTES)) {
+        return false;
+    }
+    if (visible) {
+        p += GM206_SURFACE_COMMAND_BYTES;
+    } else {
+        headMethod(&p, output->head, 0x474, 0);
+    }
+    lutMethods(&p, output, visible);
+    // At zero hue the chroma cosine gain is unity (1.0 in s1.10).
+    headMethod(&p, output->head, 0x498, 0x400u << 8);
+    headMethod(&p, output->head, 0x4a0, 0); // Unmodified 8-bit RGB output.
+
+    if (!encodeGm206TmdsOutput(route.sor, output->head, pending.target.link, true, p, GM206_SOR_COMMAND_BYTES)) {
+        return false;
+    }
+    p += GM206_SOR_COMMAND_BYTES;
+
+    if (output->cold_init) {
+        struct Gm206ScriptTarget pad = pending.target;
+        pad.sor = __builtin_ctz((unsigned)output->port.pads);
+        pad.link = output->port.links == 2 ? 2 : 1;
+        if (!runGm206TmdsScript(output->rom, directory.legacy_size, pending.scripts.init, &pad, &output->firmware_io)) {
+            return false;
+        }
+        output->cold_init = false;
+    }
+    if (!output->powered && !powerSor(output, true)) {
+        return false;
+    }
+    if (!submit(output, methods, p - methods, &pending)) {
+        return false;
+    }
+    output->mode = *mode;
+    output->armed = pending;
+    output->surface = *surface;
+    output->viewport = viewport;
+    output->attached = true;
+    output->visible = visible;
+    return true;
+}
+
+bool displayGm206Output(struct Gm206Output* output, bool visible)
+{
+    if (!validOutput(output)) {
+        return false;
+    }
+    if (!output->attached || output->visible == visible) {
+        return true;
+    }
+
+    return updateScanout(output, &output->surface, output->viewport, visible);
+}
+
+bool blankGm206Output(struct Gm206Output* output)
+{
+    if (!validOutput(output)) {
+        return false;
+    }
+    if (output->attached) {
+        uint8_t methods[3 * 8 + GM206_SOR_COMMAND_BYTES];
+        uint8_t* p = methods;
+        headMethod(&p, output->head, 0x474, 0);
+        lutMethods(&p, output, false);
+        if (!encodeGm206TmdsOutput(output->binding.sor, output->head, output->armed.target.link,
+                false, p, GM206_SOR_COMMAND_BYTES) || !submit(output, methods, sizeof(methods), NULL)) {
+            return false;
+        }
+        output->attached = false;
+        output->visible = false;
+    }
+    return !output->powered || powerSor(output, false);
+}

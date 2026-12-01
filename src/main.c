@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MPL-2.0 */
-// G84 Picasso96 driver. Library organization follows VideoCore.card
+// NVIDIA Picasso96 driver. Library organization follows VideoCore.card
 // by Michal Schulz (MPL-2.0); all hardware access is through public pcie.library.
 #include "render.h"
+#include "gm206_card.h"
 
 #include <exec/memory.h>
 #include <exec/resident.h>
@@ -32,6 +33,7 @@ static const ULONG init_table[];
 struct NvidiaBase {
     struct CardBase card;
     struct List boards;
+    struct List gm206_boards;
 };
 
 const struct Resident cardResident __attribute__((used, aligned(2))) = {RTC_MATCHWORD, (struct Resident*)&cardResident,
@@ -53,7 +55,7 @@ static BOOL findCard(struct BoardInfo* board asm("a0"), struct NvidiaBase* base 
 {
     struct ExecBase* SysBase = base->card.ExecBase;
 
-    if (!board || findInstance(base, board)) {
+    if (!board || findInstance(base, board) || findGm206Board(&base->gm206_boards, board)) {
         return FALSE;
     }
     struct Library* PCIEBase = OpenLibrary("pcie.library", 2);
@@ -94,7 +96,7 @@ static BOOL findCard(struct BoardInfo* board asm("a0"), struct NvidiaBase* base 
     }
     FreeMem(instance, sizeof(*instance));
     CloseLibrary(PCIEBase);
-    return FALSE;
+    return findGm206Card(&base->gm206_boards, board, SysBase);
 }
 
 static unsigned formatDepth(RGBFTYPE format)
@@ -302,13 +304,14 @@ static BOOL initCard(
 {
     (void)tool_types;
     struct G84Card* card = findInstance(base, board);
+    struct Gm206Card* gm206 = findGm206Board(&base->gm206_boards, board);
 
-    if (!card || card->initialized || board->CardData[0]) {
+    if ((!card && !gm206) || (card && card->initialized) || board->CardData[0]) {
         return FALSE;
     }
     board->CardBase = &base->card;
     board->ExecBase = base->card.ExecBase;
-    board->BoardName = (APTR)board_name;
+    board->BoardName = gm206 ? (APTR)GM206_BOARD_NAME : (APTR)board_name;
     // Legacy Picasso96 matches saved modes by this value. Keep the temporary
     // identifier used by installed NVIDIA monitor profiles until one is assigned.
     board->BoardType = BT_uaegfx;
@@ -324,22 +327,25 @@ static BOOL initCard(
 
         board->MaxHorValue[i] = board->MaxVerValue[i] = supported ? 4095 : 0;
         board->MaxHorResolution[i] = board->MaxVerResolution[i] = supported ? 2048 : 0;
-        board->PixelClockCount[i] = supported ? card->clock_count : 0;
+        board->PixelClockCount[i] = supported ? (gm206 ? gm206ClockCount(gm206) : card->clock_count) : 0;
     }
-    board->CardData[0] = (ULONG)card;
-    board->SetSwitch = setSwitch;
     board->SetMemoryMode = setMemoryMode;
     board->SetColorArray = setColors;
     board->SetDAC = setDAC;
-    board->SetGC = setGeometry;
-    board->SetPanning = setPanning;
     board->CalculateBytesPerRow = calculatePitch;
     board->CalculateMemory = calculateMemory;
     board->GetCompatibleFormats = compatibleFormats;
+    board->SetClock = setClock;
+    if (gm206) {
+        return initGm206Card(gm206);
+    }
+    board->CardData[0] = (ULONG)card;
+    board->SetSwitch = setSwitch;
+    board->SetGC = setGeometry;
+    board->SetPanning = setPanning;
     board->SetDisplay = setDisplay;
     board->ResolvePixelClock = resolveClock;
     board->GetPixelClock = getClock;
-    board->SetClock = setClock;
     board->WaitVerticalSync = waitSync;
     board->GetVSyncState = syncState;
     startG84Drawing(card);
@@ -379,6 +385,9 @@ static BPTR expungeLib(struct NvidiaBase* base asm("a6"))
         Remove(&card->node);
         FreeMem(card, sizeof(*card));
     }
+    if (!releaseGm206Cards(&base->gm206_boards, SysBase)) {
+        return 0;
+    }
     BPTR seglist = (ULONG)base->card.SegList;
 
     Remove(&base->card.LibBase.lib_Node);
@@ -409,6 +418,8 @@ static APTR initLib(struct NvidiaBase* base asm("d0"), BPTR seglist asm("a0"), s
     base->card.Name = (APTR)board_name;
     base->boards.lh_Head = (APTR)&base->boards.lh_Tail;
     base->boards.lh_TailPred = (APTR)&base->boards.lh_Head;
+    base->gm206_boards.lh_Head = (APTR)&base->gm206_boards.lh_Tail;
+    base->gm206_boards.lh_TailPred = (APTR)&base->gm206_boards.lh_Head;
     return base;
 }
 

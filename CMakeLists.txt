@@ -40,6 +40,9 @@ target_compile_options(nvidia_hardware PRIVATE -Os -m68040 -fomit-frame-pointer
 add_executable(nvidia.card
     src/main.c
     src/scanout.c
+    src/gm206_card.c
+    src/gm206_channel.c
+    src/gm206_output.c
     src/blitter.c
     src/gm206_2d.c
     src/gm206_gr_firmware.c

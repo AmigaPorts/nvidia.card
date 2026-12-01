@@ -14,6 +14,8 @@ The project uses the public `pcie.library` SDK.
 | GM206 2D, shaders and graphics firmware | NVIDIA [2D class 902D](https://github.com/NVIDIA/open-gpu-doc/blob/master/classes/twod/cl902d.h), Nouveau `nvc0_exa.c` and NV110 shader headers in [xf86-video-nouveau 1.0.18](https://www.x.org/releases/individual/driver/xf86-video-nouveau-1.0.18.tar.xz), and [GM200 graphics engine](https://github.com/torvalds/linux/blob/fe6ff8d5d675c01793b9f051d16055dd4aa75244/drivers/gpu/drm/nouveau/nvkm/engine/gr/gm200.c) | [NVIDIA MIT](COPYING.NVIDIA), [Nouveau MIT](COPYING.NOUVEAU) and per-file MIT notices |
 | G84 and GM206 display readback, GM206 timing encoder | `headnv50.c`, `headgf119.c`, `dispnv50/head.c` and `head907d.c` in [AROS Nouveau at 3793aef](https://github.com/aros-development-team/AROS/tree/3793aefc6f2d8498b9629eec852e1613cf69f21f/workbench/hidds/nouveau) | [Red Hat MIT](COPYING.MIT) |
 
+The GM206 display channel follows Nouveau’s `dispnv50/disp.c` and `coregf119.c` in the AROS revision above. The protected VRAM range, output sequencing and scanout LUT follow `acr/gm200.c`, `disp/nv50.c` and `dispnv50/head907d.c` in [Nouveau at fe6ff8d](https://github.com/torvalds/linux/tree/fe6ff8d5d675c01793b9f051d16055dd4aa75244/drivers/gpu/drm/nouveau). [Red Hat MIT](COPYING.MIT)
+
 The install and release archives include these notices and the [MPL-2.0 license](LICENSE).
 
 The G84 3D context generator uses Nouveau's [ctxnv50.c and ctxnv40.h](https://github.com/torvalds/linux/tree/fe6ff8d5d675c01793b9f051d16055dd4aa75244/drivers/gpu/drm/nouveau/nvkm/engine/gr).
