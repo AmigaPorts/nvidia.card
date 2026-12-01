@@ -80,6 +80,19 @@ int main(void)
 {
     uint8_t rom[2048] = {0};
     makeRom(rom);
+    unsigned table = 0, legacy = 0;
+    assert(!readGm206DisplayDirectory(rom, sizeof(rom), &table, &legacy));
+    uint8_t* token = rom + 0x60 + 12;
+    token[0] = 'U';
+    token[1] = 1;
+    put32(rom + 0xa0, 0x100);
+    assert(readGm206DisplayDirectory(rom, 512, &table, &legacy));
+    assert(table == 0x100 && legacy == 512);
+    assert(!readGm206DisplayDirectory(rom, 511, &table, &legacy));
+    put32(rom + 0xa0, 510);
+    assert(!readGm206DisplayDirectory(rom, sizeof(rom), &table, &legacy));
+    assert(table == 0x100 && legacy == 512);
+    makeRom(rom);
     struct Gm206Firmware output;
     assert(readGm206Firmware(rom, sizeof(rom), &output));
     assert(output.devinit.entry == 0x180 && output.devinit.args == 0x400);

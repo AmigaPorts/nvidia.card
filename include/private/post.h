@@ -16,12 +16,16 @@ struct G84PostIo {
 /* NV50 devinit inspects CR00 and CR1A before deciding whether to POST. */
 bool readG84BootCrtc(const struct G84PostIo* io, uint8_t* cr00, uint8_t* cr1a);
 
-struct G84TmdsScripts {
-    unsigned init, on[2];
+struct NvidiaTmdsScripts {
+    unsigned init, off[2], on[2];
 };
 
+// Single-link TMDS. GM206's firmware matches the DCB pad even when a different
+// transmitter drives it. Script offsets are relative to the legacy ROM image.
+bool findNvidiaTmdsScripts(const uint8_t* image, unsigned size, unsigned table, unsigned pads,
+    unsigned links, unsigned head, uint32_t hz, struct NvidiaTmdsScripts* scripts);
 bool findG84TmdsScripts(const uint8_t* image, unsigned size, unsigned table, const struct G84Output* output,
-    unsigned head, uint32_t hz, struct G84TmdsScripts* scripts);
+    unsigned head, uint32_t hz, struct NvidiaTmdsScripts* scripts);
 bool runG84TmdsScript(const uint8_t* image, unsigned size, unsigned script, unsigned sor, const struct G84PostIo* io);
 
 /* With no I/O backend, validate all boot paths without accessing the GPU. */

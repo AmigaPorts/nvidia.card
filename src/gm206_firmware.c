@@ -120,6 +120,30 @@ static bool initRange(const struct RomLayout* layout, const uint8_t* entry, stru
     return (!range->size || pointer) && resolve(layout, pointer, range->size, &range->offset);
 }
 
+bool readGm206DisplayDirectory(const uint8_t* image, unsigned size, unsigned* table, unsigned* legacy_size)
+{
+    struct Gm206RomPart part;
+    if (!table || !legacy_size || inspectGm206RomPart(image, size, &part) != GM206_ROM_OK ||
+        part.type != 0 || part.size > size) {
+        return false;
+    }
+
+    struct RomLayout layout = {.image = image, .legacy_size = part.size};
+    const uint8_t* bit = bitHeader(&layout);
+    const uint8_t* entry = bit ? bitData(&layout, bit, 'U', 1, 2) : 0;
+    if (!entry) {
+        return false;
+    }
+
+    unsigned offset = read16(entry);
+    if (!offset || offset > part.size - 5) {
+        return false;
+    }
+    *table = offset;
+    *legacy_size = part.size;
+    return true;
+}
+
 static bool application(const struct RomLayout* layout, uint32_t pointer, struct Gm206PmuApplication* app)
 {
     uint32_t offset;

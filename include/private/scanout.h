@@ -20,7 +20,7 @@ struct G84Card {
     struct G84Output output;
     ULONG head, frequency;
     struct G84Clock clocks[G84_PIXEL_CLOCK_COUNT];
-    struct G84TmdsScripts scripts[G84_PIXEL_CLOCK_COUNT];
+    struct NvidiaTmdsScripts scripts[G84_PIXEL_CLOCK_COUNT];
     UBYTE* bios;
     ULONG bios_size;
     unsigned clock_count;

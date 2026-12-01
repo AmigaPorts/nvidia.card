@@ -33,3 +33,7 @@ struct Gm206Firmware {
 
 // Offsets refer to the raw PCI ROM image. Addresses, entry and args refer to the PMU.
 bool readGm206Firmware(const uint8_t* image, unsigned size, struct Gm206Firmware* firmware);
+
+// The display-script directory lives in the legacy image and can be read
+// independently of the PMU firmware in the later PCI ROM images.
+bool readGm206DisplayDirectory(const uint8_t* image, unsigned size, unsigned* table, unsigned* legacy_size);

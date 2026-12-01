@@ -15,6 +15,7 @@
 
 #include "pci.h"
 #include "g84.h"
+#include "gm206_firmware.h"
 #include "gm206_post.h"
 #include "gm206_vram.h"
 #include "nvidia_timer.h"
@@ -176,7 +177,7 @@ static BOOL saveSnapshot(struct ExecBase* SysBase, struct DosLibrary* DOSBase, C
 }
 
 static LONG probeMonitor(struct ExecBase* SysBase, struct DosLibrary* DOSBase, struct Gm206HdmiIo* io,
-    const struct Gm206Hdmi* port, CONST_STRPTR* path)
+    const struct Gm206Hdmi* port, const uint8_t* image, unsigned image_size, CONST_STRPTR* path)
 {
     Printf((CONST_STRPTR) "  HDMI connector %lu heads %lx pads %lx links %lx DDC %lu AUX %lu\n",
         (ULONG)port->connector, (ULONG)port->heads, (ULONG)port->pads, (ULONG)port->links,
@@ -206,9 +207,20 @@ static LONG probeMonitor(struct ExecBase* SysBase, struct DosLibrary* DOSBase, s
         (ULONG)base[18], (ULONG)base[19], ((ULONG)base[8] << 8) | base[9], base[10] | ((ULONG)base[11] << 8),
         (ULONG)base[126]);
     if (base[54] || base[55]) {
+        ULONG clock_khz = (base[54] | (ULONG)base[55] << 8) * 10;
         Printf((CONST_STRPTR) "  First detailed timing %lux%lu at %lu kHz.\n",
-            base[56] | ((ULONG)(base[58] & 0xf0) << 4), base[59] | ((ULONG)(base[61] & 0xf0) << 4),
-            (base[54] | (ULONG)base[55] << 8) * 10);
+            base[56] | ((ULONG)(base[58] & 0xf0) << 4), base[59] | ((ULONG)(base[61] & 0xf0) << 4), clock_khz);
+
+        unsigned table, legacy_size;
+        unsigned head = __builtin_ctz((unsigned)port->heads);
+        struct NvidiaTmdsScripts scripts;
+        if (readGm206DisplayDirectory(image, image_size, &table, &legacy_size) &&
+            findNvidiaTmdsScripts(image, legacy_size, table, port->pads, port->links, head, clock_khz * 1000, &scripts)) {
+            Printf((CONST_STRPTR) "  Head %lu TMDS firmware scripts: attach %04lx/%04lx, detach %04lx/%04lx.\n",
+                (ULONG)head, (ULONG)scripts.on[0], (ULONG)scripts.on[1], (ULONG)scripts.off[0], (ULONG)scripts.off[1]);
+        } else {
+            PutStr("  No matching TMDS firmware configuration for this timing.\n");
+        }
     }
 
     ULONG size = (base[126] + 1u) * sizeof(base);
@@ -331,7 +343,7 @@ static LONG probeHdmi(struct ExecBase* SysBase, struct DosLibrary* DOSBase, stru
         BOOL connected = FALSE;
         result = RETURN_OK;
         do {
-            LONG status = probeMonitor(SysBase, DOSBase, &io, &port, path);
+            LONG status = probeMonitor(SysBase, DOSBase, &io, &port, image, size, path);
             if (status == RETURN_OK) {
                 connected = TRUE;
             } else if (status >= RETURN_ERROR && status > result) {

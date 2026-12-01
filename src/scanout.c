@@ -307,7 +307,7 @@ static BOOL method(struct G84Card* card, ULONG address, ULONG value)
             ULONG supervisor = read32(card, 0x610030);
             BOOL ok = TRUE;
             if (card->clock) {
-                const struct G84TmdsScripts* scripts = &card->scripts[card->clock - card->clocks];
+                const struct NvidiaTmdsScripts* scripts = &card->scripts[card->clock - card->clocks];
                 if (event == 0x20 && (supervisor & (0x200UL << card->head))) {
                     setPixelClock(card);
                 }

@@ -295,7 +295,7 @@ static void testTmds(void)
     struct G84PostIo io = {.context = &bus, .read = readReg, .write = writeReg};
     for (unsigned sor = 0; sor < 2; ++sor) {
         struct G84Output out = {.sor = sor, .heads = 3, .link = 3};
-        struct G84TmdsScripts scripts;
+        struct NvidiaTmdsScripts scripts;
         assert(findG84TmdsScripts(image, sizeof(image), 8, &out, 1, 40000000, &scripts));
         assert(scripts.on[0] == 110);
         assert(findG84TmdsScripts(image, sizeof(image), 8, &out, 0, 25191964, &scripts));
@@ -306,8 +306,24 @@ static void testTmds(void)
         assert(readReg(&bus, 0x61c014 + sor * 0x800) == 0x400000);
     }
 
-    struct G84TmdsScripts scripts;
+    struct NvidiaTmdsScripts scripts;
     struct G84Output out = {.sor = 0, .heads = 3, .link = 3};
+    // GM206 display tables match the physical pad and head before the
+    // transmitter is assigned. Version 0x22 also distinguishes the links.
+    image[8] = 0x22;
+    image[42] = 0x44;
+    image[43] = 8;
+    image[48] = 111;
+    assert(findNvidiaTmdsScripts(image, sizeof(image), 8, 4, 1, 3, 40000000, &scripts));
+    assert(scripts.on[0] == 110 && scripts.off[0] == 111 && !scripts.off[1]);
+    assert(findNvidiaTmdsScripts(image, sizeof(image), 8, 4, 1, 3, 39999999, &scripts));
+    assert(scripts.on[0] == 120);
+    assert(!findNvidiaTmdsScripts(image, sizeof(image), 8, 1, 1, 3, 40000000, &scripts));
+    assert(!findNvidiaTmdsScripts(image, sizeof(image), 8, 4, 2, 3, 40000000, &scripts));
+    assert(!findNvidiaTmdsScripts(image, sizeof(image), 8, 4, 1, 2, 40000000, &scripts));
+    image[8] = 0x20;
+    image[42] = 1;
+    image[43] = 3;
     image[40] = 1;
     assert(!findG84TmdsScripts(image, sizeof(image), 8, &out, 0, 25191964, &scripts));
     unsigned writes = bus.writes;

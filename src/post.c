@@ -518,11 +518,11 @@ bool runG84TmdsScript(const uint8_t* image, unsigned size, unsigned script, unsi
     return true;
 }
 
-bool findG84TmdsScripts(const uint8_t* image, unsigned size, unsigned table, const struct G84Output* output,
-    unsigned head, uint32_t hz, struct G84TmdsScripts* scripts)
+bool findNvidiaTmdsScripts(const uint8_t* image, unsigned size, unsigned table, unsigned pads,
+    unsigned links, unsigned head, uint32_t hz, struct NvidiaTmdsScripts* scripts)
 {
-    if (!image || !table || table > size || size - table < 5 || !output || !scripts || head > 1 || output->sor > 3 ||
-        !output->link || output->link > 3 || !(output->heads & (1u << head))) {
+    if (!image || !table || table > size || size - table < 5 || !scripts || head >= 4 ||
+        !pads || pads > 15 || !links || links > 3) {
         return false;
     }
     const uint8_t* dir = image + table;
@@ -531,8 +531,8 @@ bool findG84TmdsScripts(const uint8_t* image, unsigned size, unsigned table, con
         return false;
     }
 
-    unsigned link = output->link == 2 ? 2 : 1;
-    unsigned mask = (1u << output->sor) | (link << 6) | (0x100u << head);
+    unsigned link = links == 2 ? 2 : 1;
+    unsigned mask = pads | (link << 6) | (0x100u << head);
     for (unsigned i = 0; i < dir[3]; ++i) {
         unsigned offset = word(dir + dir[1] + dir[2] * i);
         if (!offset) {
@@ -554,7 +554,8 @@ bool findG84TmdsScripts(const uint8_t* image, unsigned size, unsigned table, con
             if ((config[0] != link && config[0] != 0xff) || config[1] != 0) {
                 continue;
             }
-            struct G84TmdsScripts result = {.init = word(out + 6)};
+            struct NvidiaTmdsScripts result = {.init = word(out + 6),
+                .off = {word(out + 8), dir[4] >= 12 ? word(out + 10) : 0}};
             for (unsigned stage = 0; stage < 2; ++stage) {
                 unsigned cmp = word(config + 2 + stage * 2);
                 while (cmp) {
@@ -568,9 +569,8 @@ bool findG84TmdsScripts(const uint8_t* image, unsigned size, unsigned table, con
                     cmp += 4;
                 }
             }
-            if (!runG84TmdsScript(image, size, result.init, output->sor, NULL) ||
-                !runG84TmdsScript(image, size, result.on[0], output->sor, NULL) ||
-                !runG84TmdsScript(image, size, result.on[1], output->sor, NULL)) {
+            if (result.init >= size || result.on[0] >= size || result.on[1] >= size ||
+                result.off[0] >= size || result.off[1] >= size) {
                 return false;
             }
             *scripts = result;
@@ -578,4 +578,23 @@ bool findG84TmdsScripts(const uint8_t* image, unsigned size, unsigned table, con
         }
     }
     return false;
+}
+
+bool findG84TmdsScripts(const uint8_t* image, unsigned size, unsigned table, const struct G84Output* output,
+    unsigned head, uint32_t hz, struct NvidiaTmdsScripts* scripts)
+{
+    if (!output || !scripts || head > 1 || output->sor > 3 || !(output->heads & (1u << head))) {
+        return false;
+    }
+
+    struct NvidiaTmdsScripts result;
+    if (!findNvidiaTmdsScripts(image, size, table, 1u << output->sor, output->link, head, hz, &result) ||
+        !runG84TmdsScript(image, size, result.init, output->sor, NULL) ||
+        !runG84TmdsScript(image, size, result.on[0], output->sor, NULL) ||
+        !runG84TmdsScript(image, size, result.on[1], output->sor, NULL)) {
+        return false;
+    }
+
+    *scripts = result;
+    return true;
 }
