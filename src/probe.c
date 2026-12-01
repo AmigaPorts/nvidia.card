@@ -182,6 +182,20 @@ static LONG probeMonitor(struct ExecBase* SysBase, struct DosLibrary* DOSBase, s
         (ULONG)port->connector, (ULONG)port->heads, (ULONG)port->pads, (ULONG)port->links,
         (ULONG)port->drive, (ULONG)port->aux);
 
+    struct Gm206SorRoute route;
+    switch (readGm206SorRoute(&io->registers, port, &route)) {
+        case GM206_ROUTE_ASSIGNED:
+            Printf((CONST_STRPTR) "  HDMI pad routed to SOR %lu, transmitter link mask %lx.\n",
+                (ULONG)route.sor, (ULONG)route.links);
+            break;
+        case GM206_ROUTE_OFF:
+            PutStr("  HDMI pad has no transmitter assigned.\n");
+            break;
+        case GM206_ROUTE_INVALID:
+            PutStr("  HDMI transmitter routing unavailable or inconsistent.\n");
+            break;
+    }
+
     uint8_t base[128];
     if (!readGm206HdmiEdid(io, port, 0, base)) {
         PutStr("  No valid digital monitor EDID on this connector.\n");

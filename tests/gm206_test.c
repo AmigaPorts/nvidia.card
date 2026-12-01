@@ -148,9 +148,80 @@ static void testPostState(void)
     assert(board.reads == 1 && !board.writes);
 }
 
+struct Crossbar {
+    uint32_t pad[8], armed[8], pending[8], resources;
+    unsigned ignore_write;
+};
+
+static uint32_t crossbarRead(void* context, uint32_t reg)
+{
+    struct Crossbar* hw = context;
+    switch (reg) {
+        case 0:
+            return 0x126010a1;
+        case 0x612004:
+            return hw->resources;
+    }
+    if (reg >= 0x660200 && reg <= 0x6602e0) {
+        return hw->pending[(reg - 0x660200) / 0x20];
+    }
+    if (reg >= 0x640200 && reg <= 0x6402e0) {
+        return hw->armed[(reg - 0x640200) / 0x20];
+    }
+
+    assert(reg >= 0x612308 && reg <= 0x612688 && (reg - 0x612308) % 0x80 == 0);
+    return hw->pad[(reg - 0x612308) / 0x80];
+}
+
+static void crossbarWrite(void* context, uint32_t reg, uint32_t value)
+{
+    struct Crossbar* hw = context;
+    assert(reg >= 0x612308 && reg <= 0x612688 && (reg - 0x612308) % 0x80 == 0);
+    if (reg != hw->ignore_write) {
+        hw->pad[(reg - 0x612308) / 0x80] = value;
+    }
+}
+
+static void testHdmiRouting(void)
+{
+    struct Crossbar hw = {.pad = {1, 0, 0, 0, 0xcafe0010, 0xbeef0000},
+        .armed = {[1] = 4}, .pending = {[2] = 1}, .resources = 0xff0f};
+    struct Gm206HdmiIo io = {.registers = {&hw, 0x1000000, crossbarRead}, .write32 = crossbarWrite};
+    struct Gm206Hdmi output = {.pads = 4};
+    struct Gm206PadBinding binding = {0};
+    struct Gm206SorRoute route;
+
+    for (unsigned links = 1; links <= 3; ++links) {
+        output.links = links;
+        assert(readGm206SorRoute(&io.registers, &output, &route) == GM206_ROUTE_OFF);
+        assert(bindGm206Hdmi(&io, &output, &binding) && binding.sor == 3);
+        assert(hw.pad[4] == ((links & 1) ? 0xcafe0004 : 0xcafe0010));
+        assert(hw.pad[5] == (links == 1 ? 0xbeef0000 : links == 2 ? 0xbeef0004 : 0xbeef0014));
+        assert(readGm206SorRoute(&io.registers, &output, &route) == GM206_ROUTE_ASSIGNED);
+        assert(route.sor == 3 && route.links == (links == 3 ? 3 : 1));
+        assert(unbindGm206Hdmi(&io, &binding) && !binding.links);
+        assert(hw.pad[4] == 0xcafe0010 && hw.pad[5] == 0xbeef0000);
+    }
+
+    hw.ignore_write = 0x612588;
+    assert(!bindGm206Hdmi(&io, &output, &binding) && !binding.links);
+    assert(hw.pad[4] == 0xcafe0010 && hw.pad[5] == 0xbeef0000);
+    hw.resources = 0x70f;
+    assert(!bindGm206Hdmi(&io, &output, &binding));
+    hw.pad[4] = 2;
+    assert(readGm206SorRoute(&io.registers, &output, &route) == GM206_ROUTE_INVALID);
+    assert(!bindGm206Hdmi(&io, &output, &binding));
+    output.links = 1;
+    hw.pad[4] = 0xffffffff;
+    assert(readGm206SorRoute(&io.registers, &output, &route) == GM206_ROUTE_INVALID);
+    output.pads = 0;
+    assert(!bindGm206Hdmi(&io, &output, &binding));
+}
+
 int main(void)
 {
     testPostState();
+    testHdmiRouting();
     struct Fixture fixture = {.boot0 = 0x126000a1, .count = 4, .mask = 15};
     struct NvidiaRegisters registers = {&fixture, 0x1000000, read32};
     struct NvidiaDisplay display;

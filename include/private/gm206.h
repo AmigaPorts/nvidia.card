@@ -74,12 +74,32 @@ struct Gm206Hdmi {
     uint8_t drive, aux;
 };
 
+enum Gm206RouteState { GM206_ROUTE_INVALID, GM206_ROUTE_OFF, GM206_ROUTE_ASSIGNED };
+
+struct Gm206SorRoute {
+    uint8_t sor, links;
+};
+
+enum Gm206RouteState readGm206SorRoute(const struct NvidiaRegisters* registers,
+    const struct Gm206Hdmi* output, struct Gm206SorRoute* route);
+
 struct Gm206HdmiIo {
     struct NvidiaRegisters registers;
     void (*write32)(void* context, uint32_t offset, uint32_t value);
     void* timer;
     void (*delay)(void* timer, unsigned microseconds);
 };
+
+// Exclusive PCI owner only. Bind an idle transmitter while preparing a mode;
+// enabling the head and powering the output are separate operations.
+struct Gm206PadBinding {
+    unsigned base;
+    uint8_t sor, links, saved[2];
+};
+
+bool bindGm206Hdmi(const struct Gm206HdmiIo* io, const struct Gm206Hdmi* output,
+    struct Gm206PadBinding* binding);
+bool unbindGm206Hdmi(const struct Gm206HdmiIo* io, struct Gm206PadBinding* binding);
 
 unsigned copyGm206FirmwareRom(const struct Gm206HdmiIo* io, uint8_t* image, unsigned capacity);
 unsigned copyGm206LegacyRom(const struct Gm206HdmiIo* io, uint8_t* image, unsigned capacity);

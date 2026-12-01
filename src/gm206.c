@@ -26,6 +26,7 @@
  * 3793aefc6f2d8498b9629eec852e1613cf69f21f. See SOURCES.md.
  * Armed SOR state follows Red Hat's MIT-licensed gf119_sor_state and
  * gf119_sor_cnt in Nouveau gf119.c, revision fe6ff8d5d675.
+ * HDMI pad routing follows gm200_sor_route_get/set in disp/gm200.c at the same revision.
  * Copyright 2012 Red Hat Inc.
  * Firmware POST detection follows gf100_devinit_preinit and gm107_devinit_disable
  * from the same revision. Copyright 2013 Red Hat Inc.
@@ -137,6 +138,163 @@ enum NvidiaDisplayResult readGm206Display(const struct NvidiaRegisters* register
     }
     *display = result;
     return NVIDIA_DISPLAY_OK;
+}
+
+enum {
+    PAD_ROUTE = 0x612308,
+    PAD_STRIDE = 0x100,
+    SUBLINK_STRIDE = 0x80,
+    ROUTE_MASK = 0x1f
+};
+
+enum Gm206RouteState readGm206SorRoute(const struct NvidiaRegisters* registers,
+    const struct Gm206Hdmi* output, struct Gm206SorRoute* route)
+{
+    if (!registers || !registers->read32 || !output || !route || !output->pads || output->pads > 15 ||
+        !output->links || output->links > 3) {
+        return GM206_ROUTE_INVALID;
+    }
+
+    // GM20x DCB 4.1 identifies the pad macro. Its crossbar selects a
+    // transmitter independently for each wired pad link.
+    unsigned pad = __builtin_ctz((unsigned)output->pads);
+    unsigned base = PAD_ROUTE + pad * PAD_STRIDE;
+    unsigned last = base + ((output->links & 2) ? SUBLINK_STRIDE : 0);
+    if (registers->size < last + 4 || ((readRegister(registers, 0) >> 20) & 0x1ff) != GM206_CHIPSET) {
+        return GM206_ROUTE_INVALID;
+    }
+
+    uint32_t resources = readRegister(registers, 0x612004);
+    if (resources == UINT32_MAX) {
+        return GM206_ROUTE_INVALID;
+    }
+
+    unsigned wired = 0;
+    struct Gm206SorRoute result = {0};
+    for (unsigned i = 0; i < 2; ++i) {
+        if (!(output->links & (1u << i))) {
+            continue;
+        }
+        uint32_t value = readRegister(registers, base + i * SUBLINK_STRIDE);
+        unsigned id = value & 15;
+        if (!id) {
+            continue;
+        }
+        if (id > GM206_MAX_SORS || !(resources & (1u << (7 + id)))) {
+            return GM206_ROUTE_INVALID;
+        }
+        unsigned link = (value >> 4) & 1;
+        if ((wired && result.sor != id - 1) || (output->links == 3 && link != i)) {
+            return GM206_ROUTE_INVALID;
+        }
+        result.sor = id - 1;
+        result.links |= 1u << link;
+        wired |= 1u << i;
+    }
+
+    if (!wired) {
+        return GM206_ROUTE_OFF;
+    }
+    if (wired != output->links) {
+        return GM206_ROUTE_INVALID;
+    }
+
+    *route = result;
+    return GM206_ROUTE_ASSIGNED;
+}
+
+static bool writePadRoute(const struct Gm206HdmiIo* io, unsigned reg, unsigned from, unsigned to)
+{
+    uint32_t value = readRegister(&io->registers, reg);
+    if (value == UINT32_MAX || (value & ROUTE_MASK) != from) {
+        return false;
+    }
+
+    io->write32(io->registers.context, reg, (value & ~ROUTE_MASK) | to);
+    return (readRegister(&io->registers, reg) & ROUTE_MASK) == to;
+}
+
+static unsigned selectedRoute(const struct Gm206PadBinding* binding, unsigned link)
+{
+    // Single-link TMDS uses transmitter link A even when wired to pad link B.
+    return (binding->sor + 1u) | ((binding->links == 3 && link == 1) ? 0x10 : 0);
+}
+
+bool unbindGm206Hdmi(const struct Gm206HdmiIo* io, struct Gm206PadBinding* binding)
+{
+    if (!io || !io->registers.read32 || !io->write32 || !binding || !binding->links) {
+        return false;
+    }
+
+    for (unsigned i = 0; i < 2; ++i) {
+        if (binding->links & (1u << i)) {
+            unsigned reg = binding->base + i * SUBLINK_STRIDE;
+            unsigned old = binding->saved[i];
+            unsigned current = readRegister(&io->registers, reg) & ROUTE_MASK;
+            if (current != old && !writePadRoute(io, reg, selectedRoute(binding, i), old)) {
+                return false;
+            }
+        }
+    }
+
+    *binding = (struct Gm206PadBinding){0};
+    return true;
+}
+
+bool bindGm206Hdmi(const struct Gm206HdmiIo* io, const struct Gm206Hdmi* output,
+    struct Gm206PadBinding* binding)
+{
+    struct Gm206SorRoute route;
+    if (!io || !io->write32 || !binding || binding->links ||
+        readGm206SorRoute(&io->registers, output, &route) != GM206_ROUTE_OFF ||
+        io->registers.size < 0x660204 + (GM206_MAX_SORS - 1) * 0x20) {
+        return false;
+    }
+
+    unsigned available = (readRegister(&io->registers, 0x612004) >> 8) & 255;
+    struct Gm206PadBinding result = {.base = PAD_ROUTE + __builtin_ctz((unsigned)output->pads) * PAD_STRIDE,
+        .links = output->links};
+    for (unsigned pad = 0; pad < 4; ++pad) {
+        unsigned base = PAD_ROUTE + pad * PAD_STRIDE;
+        for (unsigned i = 0; i < 2; ++i) {
+            uint32_t value = readRegister(&io->registers, base + i * SUBLINK_STRIDE);
+            if (value == UINT32_MAX) {
+                return false;
+            }
+
+            unsigned id = value & 15;
+            if (id) {
+                available &= ~(1u << (id - 1));
+            }
+            if (base == result.base) {
+                if (id && (result.links & (1u << i))) {
+                    return false;
+                }
+                result.saved[i] = value & ROUTE_MASK;
+            }
+        }
+    }
+
+    for (unsigned sor = 0; sor < GM206_MAX_SORS; ++sor) {
+        unsigned offset = sor * 0x20;
+        if (!(available & (1u << sor)) || (readRegister(&io->registers, 0x640200 + offset) & 15) ||
+            (readRegister(&io->registers, 0x660200 + offset) & 15)) {
+            continue;
+        }
+
+        result.sor = sor;
+        *binding = result;
+        for (unsigned i = 0; i < 2; ++i) {
+            if ((result.links & (1u << i)) && !writePadRoute(io, result.base + i * SUBLINK_STRIDE,
+                result.saved[i], selectedRoute(&result, i))) {
+                unbindGm206Hdmi(io, binding);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    return false;
 }
 
 bool validNvidiaTiming(const struct NvidiaHead* head)
