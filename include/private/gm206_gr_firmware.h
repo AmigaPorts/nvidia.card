@@ -33,3 +33,11 @@ extern const char* const gm206GrFileNames[GM206_GR_FILE_COUNT];
 // Authenticity is verified by the GPU when its signed ACR loader runs.
 enum Gm206GrFile inspectGm206GrFirmware(const struct Gm206Blob files[GM206_GR_FILE_COUNT],
     struct Gm206GrFirmware* result);
+
+#define GM206_WPR_ALIGNMENT 0x40000u
+
+// Pass a null image and zero capacity to query the required VRAM allocation.
+// The staging buffer must be separate from the input files. On error return
+// zero without writing to it. GPU addresses refer to the final VRAM allocation.
+uint32_t buildGm206GrWpr(const struct Gm206Blob files[GM206_GR_FILE_COUNT], uint64_t vram,
+    uint8_t* image, uint32_t capacity);

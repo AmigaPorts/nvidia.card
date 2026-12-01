@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * GM206 firmware formats follow Nouveau engine/gr/{gm200,gk20a}.c,
- * subdev/acr/lsfw.c, falcon/fw.c and include/nvfw/{fw,hs,acr}.h at
+ * subdev/acr/{gm200,lsfw}.c, falcon/fw.c and include/nvfw/{fw,hs,acr,flcn}.h at
  * fe6ff8d5d675c01793b9f051d16055dd4aa75244.
  *
  * Copyright 2015, 2019, 2022 Red Hat Inc.
@@ -28,6 +28,7 @@
 #include "gm206_gr_firmware.h"
 
 #include <stdbool.h>
+#include <string.h>
 
 #define MAXWELL_B 0xb197
 
@@ -78,7 +79,7 @@ static bool readContainer(const struct Gm206Blob* file, unsigned header_size, st
     return true;
 }
 
-static bool bootloader(const struct Gm206Blob* file, struct Gm206Bootloader* out)
+static bool bootloader(const struct Gm206Blob* file, bool graphics, struct Gm206Bootloader* out)
 {
     struct Container c;
     if (!readContainer(file, 24, &c)) {
@@ -92,6 +93,11 @@ static bool bootloader(const struct Gm206Blob* file, struct Gm206Bootloader* out
         size > UINT32_MAX - (tag << 8) || !fits(c.data.size, le32(c.header + 16), le32(c.header + 20))) {
         return false;
     }
+    // Graphics boot code starts at the payload base; its final DMA block is signed in full.
+    if (graphics && (offset || size > UINT32_MAX - 255 || ((size + 255) & ~255u) > c.data.size)) {
+        return false;
+    }
+
     out->code = (struct Gm206Blob){c.data.bytes + offset, size};
     out->imem_start = tag << 8;
     return true;
@@ -166,13 +172,13 @@ enum Gm206GrFile inspectGm206GrFirmware(const struct Gm206Blob files[GM206_GR_FI
         bool ok = true;
         switch (i) {
             case GM206_ACR_BL:
-                ok = bootloader(f, &parsed.acr);
+                ok = bootloader(f, false, &parsed.acr);
                 break;
             case GM206_FECS_BL:
-                ok = bootloader(f, &parsed.fecs);
+                ok = bootloader(f, true, &parsed.fecs);
                 break;
             case GM206_GPCCS_BL:
-                ok = bootloader(f, &parsed.gpccs);
+                ok = bootloader(f, true, &parsed.gpccs);
                 break;
             case GM206_ACR_LOAD:
             case GM206_ACR_UNLOAD:
@@ -206,4 +212,123 @@ enum Gm206GrFile inspectGm206GrFirmware(const struct Gm206Blob files[GM206_GR_FI
         *result = parsed;
     }
     return GM206_GR_FILE_COUNT;
+}
+
+// Each v0 WPR header names a Falcon and points to its light-secure bootstrap
+// (LSB) header. All offsets are relative to WPR except the two DMA addresses
+// in the Falcon's bootloader data descriptor.
+struct WprFalcon {
+    uint32_t lsb, image, descriptor;
+    uint32_t boot_size, inst_size, data_size;
+};
+
+static uint64_t alignUp(uint64_t value, uint32_t alignment)
+{
+    return (value + alignment - 1) & ~(uint64_t)(alignment - 1);
+}
+
+static bool layoutFalcon(const struct Gm206Bootloader* boot, const struct Gm206Blob* inst,
+    const struct Gm206Blob* data, uint32_t* cursor, struct WprFalcon* layout)
+{
+    uint64_t lsb = alignUp(*cursor, 256);
+    uint64_t image = alignUp(lsb + 76 + 12 * 4, 4096);
+    uint64_t boot_size = alignUp(boot->code.size, 256);
+    uint64_t inst_size = alignUp(inst->size, 256);
+    uint64_t data_size = alignUp(data->size, 256);
+    uint64_t descriptor = image + boot_size + inst_size + data_size;
+
+    if (descriptor + 256 > UINT32_MAX) {
+        return false;
+    }
+
+    *layout = (struct WprFalcon){lsb, image, descriptor, boot_size, inst_size, data_size};
+    *cursor = descriptor + 256;
+    return true;
+}
+
+static void put32(uint8_t* p, uint32_t value)
+{
+    p[0] = value;
+    p[1] = value >> 8;
+    p[2] = value >> 16;
+    p[3] = value >> 24;
+}
+
+static void put64(uint8_t* p, uint64_t value)
+{
+    put32(p, value);
+    put32(p + 4, value >> 32);
+}
+
+static void writeFalcon(uint8_t* image, uint8_t* header, uint64_t vram, const struct WprFalcon* f,
+    const struct Gm206Bootloader* boot, const struct Gm206Blob* inst, const struct Gm206Blob* data,
+    const struct Gm206Blob* signature, uint32_t flags)
+{
+    put32(header, le32(signature->bytes + 72));
+    put32(header + 4, f->lsb);
+    put32(header + 16, 1);  // COPY. The PMU verifies both Falcons at bootstrap.
+
+    uint32_t code_size = f->boot_size + f->inst_size;
+    uint8_t* tail = image + f->lsb + signature->size;
+    memcpy(image + f->lsb, signature->bytes, signature->size);
+    put32(tail, f->image);
+    put32(tail + 4, code_size);
+    put32(tail + 8, f->data_size);
+    put32(tail + 12, f->boot_size);
+    put32(tail + 16, boot->imem_start);
+    put32(tail + 20, f->descriptor);
+    put32(tail + 24, 256);
+    put32(tail + 28, f->boot_size); // Application instruction offset and size
+    put32(tail + 32, f->inst_size);
+    put32(tail + 36, code_size);    // Application data offset and size
+    put32(tail + 40, f->data_size);
+    put32(tail + 44, flags);
+
+    uint8_t* program = image + f->image;
+    memcpy(program, boot->code.bytes, f->boot_size);
+    memcpy(program + f->boot_size, inst->bytes, inst->size);
+    memcpy(program + code_size, data->bytes, data->size);
+
+    // Both Falcons use the microcode DMA context (0), with entry point 0.
+    uint8_t* descriptor = image + f->descriptor;
+    put64(descriptor + 36, vram + f->image + f->boot_size);
+    put32(descriptor + 48, f->inst_size);
+    put64(descriptor + 64, vram + f->image + code_size);
+    put32(descriptor + 72, f->data_size);
+}
+
+uint32_t buildGm206GrWpr(const struct Gm206Blob files[GM206_GR_FILE_COUNT], uint64_t vram,
+    uint8_t* image, uint32_t capacity)
+{
+    struct Gm206GrFirmware fw;
+    struct WprFalcon fecs, gpccs;
+    uint32_t cursor = 11 * 20; // Firmware reserves eleven WPR headers.
+
+    if (inspectGm206GrFirmware(files, &fw) != GM206_GR_FILE_COUNT ||
+        !layoutFalcon(&fw.fecs, &files[GM206_FECS_INST], &files[GM206_FECS_DATA], &cursor, &fecs) ||
+        !layoutFalcon(&fw.gpccs, &files[GM206_GPCCS_INST], &files[GM206_GPCCS_DATA], &cursor, &gpccs)) {
+        return 0;
+    }
+
+    uint64_t size = alignUp(cursor, GM206_WPR_ALIGNMENT);
+    // ACR records both the start and the exclusive end in 256-byte units.
+    if (size > UINT32_MAX || (vram & (GM206_WPR_ALIGNMENT - 1)) || vram >= (UINT64_C(1) << 40) - size) {
+        return 0;
+    }
+    if (!image) {
+        return capacity ? 0 : (uint32_t)size;
+    }
+    if (capacity < size) {
+        return 0;
+    }
+
+    for (uint32_t i = 0; i < (uint32_t)size; ++i) {
+        image[i] = 0;
+    }
+    writeFalcon(image, image, vram, &fecs, &fw.fecs, &files[GM206_FECS_INST], &files[GM206_FECS_DATA],
+        &files[GM206_FECS_SIG], 0);
+    writeFalcon(image, image + 20, vram, &gpccs, &fw.gpccs, &files[GM206_GPCCS_INST], &files[GM206_GPCCS_DATA],
+        &files[GM206_GPCCS_SIG], 8); // GPCCS requires a privileged load.
+    put32(image + 40, UINT32_MAX);
+    return (uint32_t)size;
 }
