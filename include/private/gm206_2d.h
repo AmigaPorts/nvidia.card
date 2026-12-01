@@ -18,8 +18,8 @@ enum Gm206PixelFormat {
     GM206_A8R8G8B8 = 0xcf
 };
 
-// One canonical GPU virtual address per allocation in the submitting channel.
-// bytes is the mapped size available starting at address. Surfaces are linear.
+// Linear surface. For drawing, address is a GPU virtual address; for scanout,
+// it is a byte offset within the display DMA object. bytes starts at address.
 struct Gm206Surface {
     uint64_t address;
     uint64_t bytes;

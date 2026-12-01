@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * Copyright 2018 Red Hat Inc.
+ * Copyright 2012, 2018 Red Hat Inc.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -20,7 +20,8 @@
  * ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
  * OTHER DEALINGS IN THE SOFTWARE.
  *
- * Adapted from Nouveau dispnv50/head.c and head907d.c in AROS
+ * Adapted from Nouveau dispnv50/{head,head907d}.c, nvkm/core/ramht.c
+ * and nvkm/engine/dma/usergf119.c in AROS
  * 3793aefc6f2d8498b9629eec852e1613cf69f21f. See SOURCES.md.
  */
 #include "display_mode.h"
@@ -102,5 +103,84 @@ bool encodeGm206Mode(unsigned head, const struct NvidiaMode* mode, void* buffer,
     putMethod(&p, 0x0404 + offset, 2);
     putWord(&p, 1 | (depth << 6) | ((uint32_t)mode->negative_vsync << 4) | ((uint32_t)mode->negative_hsync << 3));
     putWord(&p, 0x31ec6000 | (head << 25));
+    return true;
+}
+
+bool encodeGm206Scanout(unsigned head, uint32_t dma_handle, const struct Gm206Surface* surface,
+    struct Gm206Rect viewport, void* buffer, size_t size)
+{
+    if (head >= NVIDIA_MAX_HEADS || !dma_handle || !surface || !buffer || size < GM206_SURFACE_COMMAND_BYTES) {
+        return false;
+    }
+
+    unsigned bytes;
+    switch (surface->format) {
+        case GM206_R5G6B5:
+            bytes = 2;
+            break;
+        case GM206_A8R8G8B8:
+            bytes = 4;
+            break;
+        default:
+            return false;
+    }
+
+    if (!viewport.width || !viewport.height || viewport.x > 0x7fff || viewport.y > 0x7fff ||
+        (uint32_t)viewport.x + viewport.width > surface->width ||
+        (uint32_t)viewport.y + viewport.height > surface->height) {
+        return false;
+    }
+
+    uint32_t row = surface->width * bytes;
+    // GM206 rejects odd SET_OFFSET words. Its pitch still uses 256-byte units.
+    if ((surface->address & 511) || (surface->address >> 8) > UINT32_MAX || (surface->pitch & 255) ||
+        surface->pitch < row || surface->pitch > 0x1fff00) {
+        return false;
+    }
+
+    uint64_t extent = (uint64_t)(surface->height - 1) * surface->pitch + row;
+    if (extent > surface->bytes || extent > (UINT64_C(1) << 40) - surface->address) {
+        return false;
+    }
+
+    uint32_t offset = head * 0x300;
+    uint8_t* p = buffer;
+    putMethod(&p, 0x0460 + offset, 1);
+    putWord(&p, surface->address >> 8);
+    putMethod(&p, 0x0468 + offset, 4);
+    putWord(&p, ((uint32_t)surface->height << 16) | surface->width);
+    putWord(&p, (1u << 24) | surface->pitch);
+    putWord(&p, surface->format << 8);
+    putWord(&p, dma_handle);
+    putMethod(&p, 0x04b0 + offset, 1);
+    putWord(&p, ((uint32_t)viewport.y << 16) | viewport.x);
+    return true;
+}
+
+bool encodeGm206DisplayInstance(uint64_t vram_start, uint64_t vram_bytes, void* buffer, size_t size)
+{
+    const uint64_t limit = UINT64_C(1) << 40;
+    if (!buffer || size < GM206_DISPLAY_INSTANCE_BYTES || !vram_bytes || ((vram_start | vram_bytes) & 4095) ||
+        vram_start >= limit || vram_bytes > limit - vram_start) {
+        return false;
+    }
+
+    // The core channel is channel zero. Handle 1 hashes to the second of 512
+    // eight-byte entries. Object pointers are relative to the instance block.
+    uint8_t* p = buffer;
+    for (unsigned i = 0; i < 4096; ++i) {
+        p[i] = 0;
+    }
+    p += GM206_SCANOUT_HANDLE * 8;
+    putWord(&p, GM206_SCANOUT_HANDLE);
+    putWord(&p, (4096u << 9) | 1);
+
+    p = (uint8_t*)buffer + 4096;
+    putWord(&p, 0x49); // Pitched VRAM, small pages.
+    putWord(&p, vram_start >> 8);
+    putWord(&p, (vram_start + vram_bytes - 1) >> 8);
+    putWord(&p, 0);
+    putWord(&p, 0);
+    putWord(&p, 0);
     return true;
 }
