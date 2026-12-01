@@ -159,6 +159,10 @@ size_t encodeGm206CeCopy(const struct Gm206Surface* src, const struct Gm206Surfa
     unsigned row = rect.width * cpp;
     unsigned rows_per_chunk = rect.height;
     bool stage = overlaps(from, to);
+    if (stage && src->address == dst->address && src->pitch == dst->pitch) {
+        // Identical row starts allow disjoint columns to copy directly.
+        stage = x < rect.x + rect.width && rect.x < x + rect.width;
+    }
     unsigned launches = 1;
     if (stage) {
         // With identical strides, physical byte order also orders the rows.

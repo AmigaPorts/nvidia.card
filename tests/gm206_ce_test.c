@@ -114,9 +114,18 @@ static void consume(struct Gpu* gpu, unsigned put)
         bool last = i + 11 == words;
         assert(p[10] == (last ? 0x38e : 0x386));
         uint64_t from = address(p + 1), to = address(p + 3);
-        // CE BLIT only works without overlapping the physical transfers. Test
-        // all launched rows, including both halves of staged screen scrolls.
-        assert(from + (p[8] - 1) * p[5] + p[7] <= to || to + (p[8] - 1) * p[6] + p[7] <= from);
+        // Compare the actual row intervals, including between different rows.
+        unsigned sy = 0, dy = 0;
+        while (sy < p[8] && dy < p[8]) {
+            uint64_t s = from + (uint64_t)sy * p[5];
+            uint64_t d = to + (uint64_t)dy * p[6];
+            if (s + p[7] <= d) {
+                ++sy;
+            } else {
+                assert(d + p[7] <= s);
+                ++dy;
+            }
+        }
         for (unsigned y = 0; y < p[8]; ++y) {
             for (unsigned x = 0; x < p[7]; ++x) {
                 unsigned src = translate(gpu, from + y * p[5] + x);
@@ -145,6 +154,27 @@ static void delay(void* context, unsigned us)
 {
     (void)context;
     assert(us == 100);
+}
+
+static void checkColumns(struct Gpu* gpu, struct Gm206Ce* ce, unsigned x1, unsigned x2, unsigned base2,
+    unsigned pitch2, unsigned launches)
+{
+    struct Gm206Surface src = {PIXELS, 2048, 64, 30, 30, GM206_R5G6B5};
+    struct Gm206Surface dst = {PIXELS + base2, 2048 - base2, pitch2, 30, 30, GM206_R5G6B5};
+    struct Gm206Rect rect = {x1, 4, 9, 17};
+    uint8_t* pixels = (uint8_t*)gpu->vram + PIXELS;
+    uint8_t expected[2048];
+    for (unsigned i = 0; i < sizeof(expected); ++i) {
+        expected[i] = pixels[i] = i * 19 + (i >> 5);
+    }
+    for (unsigned row = 0; row < rect.height; ++row) {
+        memcpy(expected + base2 + (row + 5) * pitch2 + x2 * 2,
+            pixels + (row + rect.y) * src.pitch + x1 * 2, rect.width * 2);
+    }
+    unsigned previous = gpu->launches;
+    assert(copyGm206Ce(ce, &src, &dst, rect, x2, 5) == GM206_COMPLETED);
+    assert(gpu->launches - previous == launches);
+    assert(!memcmp(expected, pixels, sizeof(expected)));
 }
 
 int main(void)
@@ -250,6 +280,11 @@ int main(void)
         assert(fillGm206Ce(&ce, &colored, (struct Gm206Rect){0, 0, 1, 1}, pen) == GM206_NOT_SUBMITTED);
     }
     assert(gpu.launches == 546);
+    checkColumns(&gpu, &ce, 2, 11, 0, 64, 1); // Touching edges.
+    checkColumns(&gpu, &ce, 18, 3, 0, 64, 1); // Right to left with a gap.
+    checkColumns(&gpu, &ce, 11, 3, 0, 64, 2); // One shared column.
+    checkColumns(&gpu, &ce, 2, 11, 16, 64, 2); // Shifted surface origin.
+    checkColumns(&gpu, &ce, 2, 11, 0, 60, 2); // Different row strides.
     gpu.fetch_only = true;
     assert(copyGm206Ce(&ce, &surf, &surf, (struct Gm206Rect){0, 0, 1, 1}, 1, 0) == GM206_IN_FLIGHT);
     assert(ce.queue.pending);
