@@ -5,6 +5,7 @@
 #include "post.h"
 
 #include <devices/timer.h>
+#include <nvidia/draw.h>
 
 struct ModeInfo;
 
@@ -27,6 +28,9 @@ struct G84Card {
     BOOL initialized, channel, failed, visible;
     ULONG render_base, put, old_engines, old_fifo_irq, old_graph_irq;
     BOOL drawing, triangles;
+    UBYTE render_program; /* Zero until bound, then one plus the number of texture units. */
+    UBYTE render_format;
+    struct G84RenderState render_state;
 };
 
 BOOL readG84Edid(struct G84Card* card, unsigned port, unsigned block, UBYTE* bytes);

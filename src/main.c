@@ -442,7 +442,16 @@ static struct BoardInfo* drawingBoard(const struct RenderInfo* surface asm("a0")
     return card ? card->board : NULL;
 }
 
+static BOOL render(const struct G84RenderCommand* command asm("a0"), struct NvidiaBase* base asm("a6"))
+{
+    if (!command || !command->state) {
+        return FALSE;
+    }
+    struct G84Card* card = renderingCard(base, command->state->target.surface);
+    return card && renderG84(card, command);
+}
+
 static const APTR functions[] = {
-    openLib, closeLib, expungeLib, reserved, findCard, initCard, drawTriangles, drawingBoard, (APTR)-1
+    openLib, closeLib, expungeLib, reserved, findCard, initCard, drawTriangles, drawingBoard, render, (APTR)-1
 };
 static const ULONG init_table[] = {sizeof(struct NvidiaBase), (ULONG)functions, 0, (ULONG)initLib};

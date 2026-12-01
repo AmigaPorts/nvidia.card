@@ -5,6 +5,8 @@
  * Copyright 2008 Ben Skeggs. See COPYING.NOUVEAU (MIT).
  */
 #include "render.h"
+#include <stddef.h>
+#include <string.h>
 
 #define __NOLIBBASE__
 #include <proto/exec.h>
@@ -18,15 +20,40 @@ static const ULONG fragment_program[] = {
     0x80000010, 0x90000810, 0x82010800, 0x82020804, 0x82030808, 0x8204080c, 0x1000060d, 0x0403c781
 };
 
+static const ULONG texture_vertex[] = {
+    0x10000001, 0x0423c788, 0x10000205, 0x0423c788, 0x10000409, 0x0423c788, 0x1000060d, 0x0423c788,
+    0x10000811, 0x0423c788, 0x10000a15, 0x0423c788, 0x10000c19, 0x0423c788, 0x10000e1d, 0x0423c788,
+    0x10001021, 0x0423c788, 0x10001225, 0x0423c788, 0x10001429, 0x0423c788, 0x1000162d, 0x0423c789,
+};
+
+static const ULONG texture_fragment[] = {
+    0x80000030, 0x90001830, 0x82011810, 0x82021814, 0x82031818, 0x8204181c, 0x82051800, 0x82061804,
+    0xf6400001, 0x0000c784, 0xc0040001, 0x00000780, 0xc0050205, 0x00000780, 0xc0060409, 0x00000780,
+    0xc007060d, 0x00000781,
+};
+
+static const ULONG multitexture_fragment[] = {
+    0x80000030, 0x90001830, 0x82011810, 0x82021814, 0x82031818, 0x8204181c, 0x82051800, 0x82061804,
+    0xf6400001, 0x0000c784, 0xc0040011, 0x00000780, 0xc0050215, 0x00000780, 0xc0060419, 0x00000780,
+    0xc007061d, 0x00000780, 0x82071800, 0x82081804, 0xf6400201, 0x0000c784, 0xc0040001, 0x00000780,
+    0xc0050205, 0x00000780, 0xc0060409, 0x00000780, 0xc007060d, 0x00000781,
+};
+
 /* Assembled from src/shaders with envyas -m g80 -V g84 -O vp/fp -w. */
+static void uploadProgram(volatile ULONG* memory, unsigned offset, const ULONG* words, unsigned size)
+{
+    for (unsigned i = 0; i < size / sizeof(ULONG); ++i) {
+        memory[offset / sizeof(ULONG) + i] = __builtin_bswap32(words[i]);
+    }
+}
+
 void installG84Shaders(volatile ULONG* memory)
 {
-    for (unsigned i = 0; i < sizeof(vertex_program) / sizeof(vertex_program[0]); ++i) {
-        memory[G84_VERTEX_PROGRAM / 4 + i] = __builtin_bswap32(vertex_program[i]);
-    }
-    for (unsigned i = 0; i < sizeof(fragment_program) / sizeof(fragment_program[0]); ++i) {
-        memory[G84_FRAGMENT_PROGRAM / 4 + i] = __builtin_bswap32(fragment_program[i]);
-    }
+    uploadProgram(memory, G84_VERTEX_PROGRAM, vertex_program, sizeof(vertex_program));
+    uploadProgram(memory, G84_FRAGMENT_PROGRAM, fragment_program, sizeof(fragment_program));
+    uploadProgram(memory, 0x100, texture_vertex, sizeof(texture_vertex));
+    uploadProgram(memory, 0x900, texture_fragment, sizeof(texture_fragment));
+    uploadProgram(memory, 0xa00, multitexture_fragment, sizeof(multitexture_fragment));
 }
 
 static void method3D(struct G84Card* card, unsigned address, unsigned count)
@@ -46,11 +73,9 @@ static void floatWord(struct G84Card* card, FLOAT value)
     g84Word(card, word.bits);
 }
 
-static void bindTarget(struct G84Card* card, const struct G84DrawTarget* target)
+static void bindLinearTarget(struct G84Card* card, const struct G84DrawTarget* target)
 {
     const struct RenderInfo* surface = target->surface;
-    ULONG width = (ULONG)target->width << 16;
-    ULONG height = (ULONG)target->height << 16;
 
     /* One pitch-linear color target in the board's VRAM DMA object. */
     set3D(card, 0x1c0, 0x80000013);                     /* DMA_COLOR */
@@ -65,6 +90,12 @@ static void bindTarget(struct G84Card* card, const struct G84DrawTarget* target)
     g84Word(card, 0x80000000UL | surface->BytesPerRow);
     g84Word(card, target->height);
     set3D(card, 0x1224, 1);                             /* RT_ARRAY_MODE */
+}
+
+static void bindViewport(struct G84Card* card, const struct G84DrawTarget* target)
+{
+    ULONG width = (ULONG)target->width << 16;
+    ULONG height = (ULONG)target->height << 16;
 
     method3D(card, 0xff4, 2);                            /* SCREEN_SCISSOR */
     g84Word(card, width);
@@ -113,7 +144,9 @@ static void bindPrograms(struct G84Card* card)
         { 0x1798, 0 },              /* GP_ENABLE */
         { 0x1918, 0 },              /* CULL_FACE_ENABLE */
         { 0x12cc, 0 },              /* DEPTH_TEST_ENABLE */
-        { 0x1360, 0 }               /* BLEND_ENABLE */
+        { 0x1360, 0 },              /* BLEND_ENABLE */
+        { 0x12ec, 0 },              /* ALPHA_TEST_ENABLE */
+        { 0x0dc8, 0 }               /* POLYGON_OFFSET_FILL_ENABLE */
     };
 
     for (unsigned i = 0; i < sizeof(state) / sizeof(state[0]); ++i) {
@@ -176,10 +209,10 @@ BOOL drawG84Triangles(struct G84Card* card, const struct G84DrawTarget* target,
         return FALSE;
     }
 
-    set3D(card, 0, 0x80000015);                         /* NV8297 */
-    set3D(card, 0x180, 0x80000014);                     /* DMA_NOTIFY */
-    bindTarget(card, target);
+    bindLinearTarget(card, target);
+    bindViewport(card, target);
     bindPrograms(card);
+    card->render_program = 0;
 
     set3D(card, 0x15dc, 4);                             /* VERTEX_BEGIN_GL: TRIANGLES */
     for (UWORD i = 0; i < count; ++i) {
@@ -197,4 +230,331 @@ BOOL drawG84Triangles(struct G84Card* card, const struct G84DrawTarget* target,
     BOOL completed = submitG84Packet(card, G84_3D_SUBCHANNEL);
     Permit();
     return completed;
+}
+
+static ULONG tileSize(UWORD width, UWORD height, unsigned bytes)
+{
+    ULONG pitch = ((ULONG)width * bytes + 63) & ~63UL;
+    return pitch * (((ULONG)height + 3) & ~3UL);
+}
+
+static BOOL validTile(const struct G84Card* card, APTR memory, ULONG size)
+{
+    ULONG offset = (ULONG)memory - (ULONG)card->memory;
+    ULONG limit = card->board->MemorySize;
+    return !(offset & 4095) && offset < limit && size <= limit - offset;
+}
+
+static BOOL validFactor(UWORD factor)
+{
+    return factor <= 1 || (factor >= 0x300 && factor <= 0x308) || (factor >= 0x8001 && factor <= 0x8004);
+}
+
+static BOOL validEquation(UWORD equation)
+{
+    return equation >= 0x8006 && equation <= 0x800b && equation != 0x8009;
+}
+
+static ULONG blendFactor(UWORD factor)
+{
+    return 0x4000 | factor;
+}
+
+static void bindTiledTarget(struct G84Card* card, const struct G84RenderState* state)
+{
+    const struct G84DrawTarget* target = &state->target;
+    const struct RenderInfo* surface = target->surface;
+    UWORD w = target->width, h = target->height;
+    ULONG format = surface->RGBFormat == RGBFB_R5G6B5PC ? 0xe8 : 0xcf;
+    set3D(card, 0x121c, 1); /* RT_CONTROL */
+    set3D(card, 0x1c0, 0x80000018);
+    method3D(card, 0x200, 5);
+    g84Word(card, 0);
+    g84Word(card, (ULONG)state->color - (ULONG)card->memory);
+    g84Word(card, format);
+    g84Word(card, 0); /* one GOB per tile in each dimension */
+    g84Word(card, tileSize(w, h, format == 0xe8 ? 2 : 4) >> 2);
+    method3D(card, 0x1240, 2);
+    g84Word(card, w);
+    g84Word(card, h);
+    set3D(card, 0x1224, 1);
+    if (state->depth) {
+        set3D(card, 0x184, 0x80000019);
+        method3D(card, 0xfe0, 5);
+        g84Word(card, 0);
+        g84Word(card, (ULONG)state->depth - (ULONG)card->memory);
+        g84Word(card, 0x0a); /* Z32_FLOAT, native to G84 */
+        g84Word(card, 0);
+        g84Word(card, tileSize(w, h, state->depth_bits / 8) >> 2);
+        set3D(card, 0x19cc, 0); /* ZETA_COMP_ENABLE */
+        method3D(card, 0x1228, 3);
+        g84Word(card, w);
+        g84Word(card, h);
+        g84Word(card, 0x10001);
+    }
+    set3D(card, 0x1538, !!state->depth);
+}
+
+static void bindTests(struct G84Card* card, const struct G84RenderState* state)
+{
+    unsigned mask = state->color_mask;
+    set3D(card, 0x1a00, (mask & 1) | ((mask & 2) << 3) | ((mask & 4) << 6) | ((mask & 8) << 9));
+    set3D(card, 0xdc8, !!state->polygon_offset);
+    if (state->polygon_offset) {
+        method3D(card, 0x156c, 1); floatWord(card, state->offset_factor);
+        method3D(card, 0x15bc, 1); floatWord(card, state->offset_units);
+        set3D(card, 0x187c, 0);
+    }
+    set3D(card, 0x12cc, !!state->depth_func);
+    set3D(card, 0x12e8, !!state->depth_write);
+    if (state->depth_func) {
+        set3D(card, 0x130c, state->depth_func);
+    }
+    set3D(card, 0x12ec, !!state->alpha_func);
+    if (state->alpha_func) {
+        method3D(card, 0x1310, 2);
+        floatWord(card, state->alpha_ref);
+        g84Word(card, state->alpha_func);
+    }
+    set3D(card, 0x1360, !!state->blend);
+    if (state->blend) {
+        set3D(card, 0x135c, 1); /* shared blend state across render targets */
+        method3D(card, 0x131c, 4);
+        for (unsigned i = 0; i < 4; ++i) {
+            floatWord(card, state->blend_color[i]);
+        }
+        method3D(card, 0x133c, 6);
+        g84Word(card, 1);
+        g84Word(card, state->equation_rgb);
+        g84Word(card, blendFactor(state->src_rgb));
+        g84Word(card, blendFactor(state->dst_rgb));
+        g84Word(card, state->equation_alpha);
+        g84Word(card, blendFactor(state->src_alpha));
+        set3D(card, 0x1358, blendFactor(state->dst_alpha));
+    }
+}
+
+static void transferSurface(struct G84Card* card, const struct G84RenderState* state, BOOL store)
+{
+    const struct G84DrawTarget* target = &state->target;
+    const struct RenderInfo* surface = target->surface;
+    g84Method(card, 0x184, 2);
+    g84Word(card, store ? 0x80000013 : 0x80000018);
+    g84Word(card, store ? 0x80000018 : 0x80000013);
+    for (unsigned input = 0; input < 2; ++input) {
+        BOOL tiled = input ? store : !store;
+        unsigned reg = input ? 0x230 : 0x200;
+        g84Method(card, reg, 5);
+        g84Word(card, surface->RGBFormat == RGBFB_R5G6B5PC ? 0xe8 : 0xcf);
+        g84Word(card, !tiled);
+        g84Word(card, 0);
+        g84Word(card, 1);
+        g84Word(card, 0);
+        g84Method(card, reg + 0x14, 5);
+        g84Word(card, surface->BytesPerRow);
+        g84Word(card, target->width);
+        g84Word(card, target->height);
+        g84Word(card, 0);
+        g84Word(card, (ULONG)(tiled ? state->color : surface->Memory) - (ULONG)card->memory);
+    }
+    g84Method(card, 0x8b0, 12);
+    g84Word(card, 0); g84Word(card, 0);
+    g84Word(card, target->width); g84Word(card, target->height);
+    g84Word(card, 0); g84Word(card, 1);
+    g84Word(card, 0); g84Word(card, 1);
+    g84Word(card, 0); g84Word(card, 0);
+    g84Word(card, 0); g84Word(card, 0);
+    /* Restore the two pitch-linear bindings used by the P96 callbacks. */
+    g84Method(card, 0x184, 2);
+    g84Word(card, 0x80000013);
+    g84Word(card, 0x80000013);
+}
+
+static BOOL validTexture(const struct G84Card* card, const struct G84TextureView* view)
+{
+    ULONG offset = (ULONG)view->rgba - (ULONG)card->memory;
+    ULONG limit = card->board->MemorySize;
+    return view->width && view->height && view->width <= 4096 && view->height <= 4096 &&
+        view->pitch >= (ULONG)view->width * 4 && view->pitch < 0x100000 && !(view->pitch & 31) &&
+        offset < limit && !(offset & 255) && view->height <= (limit - offset) / view->pitch;
+}
+
+static void bindTextureViews(struct G84Card* card, const struct G84TextureView* textures, unsigned units)
+{
+    volatile ULONG* desc = (volatile ULONG*)(card->memory + card->render_base + 0x13000);
+    for (unsigned unit = 0; unit < units; ++unit) {
+        const struct G84TextureView* tex = &textures[unit];
+        const ULONG tic[8] = {
+            0x2c692488, /* RGBA8 UNORM, xyzw */
+            (ULONG)tex->rgba - (ULONG)card->memory,
+            0xd005d000, /* normalized, pitch layout, 2D without mipmaps */
+            0x00300000 | tex->pitch, tex->width, 0x10000 | tex->height, 0x03000000, 0
+        };
+        const ULONG tsc[8] = {
+            0x24000 | (tex->clamp_s ? 2 : 0) | (tex->clamp_t ? 0x10 : 0),
+            0x40 | (tex->min_linear ? 0x20 : 0x10) | (tex->mag_linear ? 2 : 1), 0, 0, 0, 0, 0, 0
+        };
+        for (unsigned i = 0; i < 8; ++i) {
+            desc[unit * 8 + i] = __builtin_bswap32(tic[i]);
+            desc[0x1000 / 4 + unit * 8 + i] = __builtin_bswap32(tsc[i]);
+        }
+    }
+    (void)desc[0x1000 / 4 + units * 8 - 1];
+    set3D(card, 0x1330, 0); /* TSC_FLUSH */
+    set3D(card, 0x1334, 0); /* TIC_FLUSH */
+    set3D(card, 0x1458, 1);
+    if (units == 2) {
+        set3D(card, 0x1458, 0x203);
+    }
+}
+
+static void bindTextureProgram(struct G84Card* card, unsigned units)
+{
+    set3D(card, 0x19c, 0x80000017); /* DMA_TSC */
+    set3D(card, 0x1a0, 0x80000017); /* DMA_TIC */
+    set3D(card, 0x1a4, 0x80000013); /* DMA_TEXTURE */
+    method3D(card, 0x1574, 3);
+    g84Word(card, 0); g84Word(card, 0); g84Word(card, 1);
+    method3D(card, 0x155c, 3);
+    g84Word(card, 0); g84Word(card, 0x1000); g84Word(card, 1);
+    set3D(card, 0x1234, 1); /* LINKED_TSC */
+    set3D(card, 0x13bc, 0x54);
+    set3D(card, 0x1650, 0xfff);
+    set3D(card, 0x16b8, 12);
+    set3D(card, 0x16ac, 12);
+    set3D(card, 0x16c4, 0x0b0a0908);
+    set3D(card, 0xf80, 0x100);
+    set3D(card, 0xfa8, units == 2 ? 0xa00 : 0x900);
+    set3D(card, 0x1988, 0x08080408);
+    set3D(card, 0x198c, 16);
+    set3D(card, 0x1440, 0);
+}
+
+static BOOL sameBytes(const void* left, const void* right, unsigned size)
+{
+    const UBYTE* a = left;
+    const UBYTE* b = right;
+
+    while (size--) {
+        if (*a++ != *b++) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+static void bindRenderState(struct G84Card* card, const struct G84RenderState* state, BOOL draw)
+{
+    const struct G84DrawTarget* target = &state->target;
+    struct G84RenderState* previous = &card->render_state;
+    unsigned program = card->render_program ? card->render_program : 1;
+
+    if (draw) {
+        program = 1 + !!state->textures[0].rgba + !!state->textures[1].rgba;
+    }
+
+    /* Program setup also restores the initial raster and depth state. */
+    BOOL program_changed = card->render_program != program;
+    if (program_changed) {
+        bindPrograms(card);
+        if (program > 1) {
+            bindTextureProgram(card, program - 1);
+        }
+        card->render_program = program;
+    }
+
+    if (program_changed || !sameBytes(&previous->target.width, &target->width,
+        sizeof(*target) - offsetof(struct G84DrawTarget, width))) {
+        bindViewport(card, target);
+    }
+    if (program_changed || previous->target.width != target->width || previous->target.height != target->height ||
+        previous->color != state->color || previous->depth != state->depth || previous->depth_bits != state->depth_bits ||
+        card->render_format != target->surface->RGBFormat) {
+        bindTiledTarget(card, state);
+        card->render_format = target->surface->RGBFormat;
+    }
+    if (program_changed || !sameBytes(&previous->color_mask, &state->color_mask,
+        offsetof(struct G84RenderState, textures) - offsetof(struct G84RenderState, color_mask))) {
+        bindTests(card, state);
+    }
+    memcpy(previous, state, offsetof(struct G84RenderState, textures));
+
+    if (draw && program > 1) {
+        unsigned units = program - 1;
+        unsigned size = units * sizeof(*state->textures);
+
+        if (program_changed || !sameBytes(previous->textures, state->textures, size)) {
+            bindTextureViews(card, state->textures, units);
+            memcpy(previous->textures, state->textures, size);
+        }
+        /* Clients may update texels while keeping the same VRAM allocation. */
+        set3D(card, 0x1338, 0x20); /* TEX_CACHE_CTL */
+    }
+}
+
+BOOL renderG84(struct G84Card* card, const struct G84RenderCommand* command)
+{
+    const struct G84RenderState* state = command->state;
+    const struct G84DrawTarget* target = &state->target;
+    const struct RenderInfo* surface = target->surface;
+    UWORD width = target->width, height = target->height;
+    if (!surface || !validG84Surface(card, surface, surface->RGBFormat, 0, 0, width, height) ||
+        !validTile(card, state->color, tileSize(width, height, surface->RGBFormat == RGBFB_R5G6B5PC ? 2 : 4)) ||
+        target->scissor_x > width || target->scissor_y > height ||
+        target->scissor_width > width - target->scissor_x || target->scissor_height > height - target->scissor_y ||
+        (state->depth && (state->depth_bits != 32 ||
+            !validTile(card, state->depth, tileSize(width, height, state->depth_bits / 8)))) ||
+        (state->depth_func && (!state->depth || state->depth_func < 0x200 || state->depth_func > 0x207)) ||
+        (state->alpha_func && (state->alpha_func < 0x200 || state->alpha_func > 0x207)) ||
+        (state->blend && (!validFactor(state->src_rgb) || !validFactor(state->src_alpha) ||
+            !validFactor(state->dst_rgb) || !validFactor(state->dst_alpha) ||
+            !validEquation(state->equation_rgb) || !validEquation(state->equation_alpha))) ||
+        (command->operation == NVIDIA_RENDER_DRAW && (state->textures[0].rgba || state->textures[1].rgba) &&
+            (!command->coordinates || !validTexture(card, &state->textures[0]) ||
+             (state->textures[1].rgba && !validTexture(card, &state->textures[1])))) ||
+        command->operation > NVIDIA_RENDER_STORE || command->count > NVIDIA_TRIANGLE_BATCH_MAX ||
+        (command->operation == NVIDIA_RENDER_DRAW && (!command->vertices || command->count % 3 || !command->count))) {
+        return FALSE;
+    }
+    struct ExecBase* SysBase = card->exec;
+    Forbid();
+    if (!beginG84Packet(card, 3072 + 52UL * command->count)) {
+        Permit();
+        return FALSE;
+    }
+    BOOL copy = command->operation == NVIDIA_RENDER_LOAD || command->operation == NVIDIA_RENDER_STORE;
+    if (copy) {
+        transferSurface(card, state, command->operation == NVIDIA_RENDER_STORE);
+    } else {
+        bindRenderState(card, state, command->operation == NVIDIA_RENDER_DRAW);
+        if (command->operation == NVIDIA_RENDER_CLEAR) {
+            method3D(card, 0xd80, 5);
+            for (unsigned i = 0; i < 4; ++i) {
+                floatWord(card, command->color_value[i]);
+            }
+            floatWord(card, command->depth_value);
+            set3D(card, 0x19d0, ((command->clear_channels & 15) << 2) | !!(state->depth && command->clear_depth));
+        } else {
+            BOOL textured = state->textures[0].rgba != NULL;
+            set3D(card, 0x15dc, 4);
+            for (UWORD i = 0; i < command->count; ++i) {
+                const struct G84ClipVertex* v = &command->vertices[i];
+                if (textured) {
+                    const struct G84TextureCoordinates* uv = &command->coordinates[i];
+                    method3D(card, 0x520, 4);
+                    floatWord(card, uv->s0); floatWord(card, uv->t0);
+                    floatWord(card, uv->s1); floatWord(card, uv->t1);
+                }
+                set3D(card, 0x884, v->rgba);
+                method3D(card, 0x500, 4);
+                floatWord(card, v->x); floatWord(card, v->y); floatWord(card, v->z); floatWord(card, v->w);
+            }
+            set3D(card, 0x15e0, 0);
+        }
+        set3D(card, 0x1114, 0); /* WRCACHE_FLUSH */
+        set3D(card, 0x110, 0);  /* SERIALIZE before the P96 engine reads it */
+    }
+    BOOL ok = submitG84Packet(card, copy ? 0 : G84_3D_SUBCHANNEL);
+    Permit();
+    return ok;
 }

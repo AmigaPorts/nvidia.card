@@ -319,6 +319,15 @@ BOOL startG84Drawing(struct G84Card* card)
     store(card, 0x64d4, 0x10000);
     dmaObject(card, 0x64e0, 0x19003d, base + 0x12000, base + 0x12fff);
 
+    bindHandle(card, 7, 0x650);
+    dmaObject(card, 0x6500, 0x19003d, base + 0x13000, base + 0x14fff);
+    /* The ROP and 2D engine both require the blocklinear storage type for
+     * tiled targets. These uncompressed types reorder only within a 4 KiB page. */
+    bindHandle(card, 8, 0x652);
+    dmaObject(card, 0x6520, 0x19003d | (0x70UL << 22), 0, card->board->MemorySize - 1);
+    bindHandle(card, 9, 0x654);
+    dmaObject(card, 0x6540, 0x19003d | (0x40UL << 22), 0, card->board->MemorySize - 1);
+
     volatile ULONG* shaders = instance(card, 0x12000);
     installG84Shaders(shaders);
 
@@ -386,6 +395,7 @@ BOOL startG84Drawing(struct G84Card* card)
     writeReg(card, 0x3204, 0x10001);
 
     card->drawing = TRUE;
+    card->render_program = 0;
     card->put = FIRST_PACKET;
     set(card, 0, 0x80000012);
     g84Method(card, 0x180, 3);
@@ -395,6 +405,12 @@ BOOL startG84Drawing(struct G84Card* card)
     set(card, 0x290, 0);
     set(card, 0x2ac, 3);
     set(card, 0x888, 1);
+    if (card->triangles) {
+        /* The 2D and 3D objects each have their own PFIFO subchannel. */
+        set(card, G84_3D_SUBCHANNEL << 13, 0x80000015);
+        set(card, (G84_3D_SUBCHANNEL << 13) | 0x180, 0x80000014);
+    }
+
     if (!submitG84Packet(card, 0)) {
         return FALSE;
     }

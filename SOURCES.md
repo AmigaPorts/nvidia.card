@@ -15,3 +15,4 @@ The install and release archives include these notices and the [MPL-2.0 license]
 The G84 3D context generator uses Nouveau's [ctxnv50.c and ctxnv40.h](https://github.com/torvalds/linux/tree/fe6ff8d5d675c01793b9f051d16055dd4aa75244/drivers/gpu/drm/nouveau/nvkm/engine/gr).
 Shader setup follows [xf86-video-nouveau 1.0.18](https://www.x.org/releases/individual/driver/xf86-video-nouveau-1.0.18.tar.xz).
 Both use the [MIT license](COPYING.NOUVEAU).
+Tiled surfaces, blending and texture-cache control follow [Mesa’s NV50 driver](https://android.googlesource.com/platform/external/mesa3d/+/224e91e39836d3ca31f80df2e0379e55c70574f8/src/gallium/drivers/nouveau/nv50/) under the same MIT license.

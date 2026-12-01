@@ -18,6 +18,7 @@ unsigned generateG84Context(ULONG units, volatile ULONG* values, ULONG* program)
 void installG84Shaders(volatile ULONG* memory);
 BOOL drawG84Triangles(struct G84Card* card, const struct G84DrawTarget* target,
     const struct G84ClipVertex* vertices, UWORD count);
+BOOL renderG84(struct G84Card* card, const struct G84RenderCommand* command);
 BOOL beginG84Packet(struct G84Card* card, ULONG bytes);
 void g84Word(struct G84Card* card, ULONG value);
 void g84Method(struct G84Card* card, ULONG address, unsigned count);
