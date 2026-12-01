@@ -15,7 +15,7 @@ later. Use `NvidiaInfo` to inspect the card and its output routing.
 When the monitor supplies EDID, the driver publishes it as
 `ENV:P96-<board>-<unit>.edid`. `P96Modes` reads it automatically and adds
 screen modes for an existing board profile to a new Picasso96 settings file.
-Use the profile's board name when generating modes. [P96Modes source](https://github.com/MBeijer/Emu68-tools/tree/feature/wip/P96Modes)
+Use the profile's board name when generating modes. [P96Modes source](https://github.com/AmigaPorts/P96Modes)
 
 ```text
 P96Modes DEVS:Picasso96Settings RAM:Picasso96Settings.new ALL BOARD="GTX 960"
