@@ -62,7 +62,8 @@ static void testTriangles(void)
                 assert(start <= 512 - 80 - 8 && (start + 80) % 128 == 0);
                 const uint32_t* shader = &storage[(256 + start) / 4];
                 assert(shader[0] == (stage == 1 ? 0x02000461 : 0x00001462));
-                assert(shader[20] == 0xe4200701 && shader[21] == (stage == 1 ? 0x002b8400 : 0x005c0401));
+                assert(shader[20] == (stage == 1 ? 0xe4200701 : 0xe5e0070f));
+                assert(shader[21] == (stage == 1 ? 0x002b8400 : 0x005c0401));
                 assert(shader[-1] == 0xabababab);
                 stages |= 1u << stage;
                 break;
