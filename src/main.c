@@ -463,7 +463,29 @@ static BOOL render(const struct G84RenderCommand* command asm("a0"), struct Nvid
     return card ? renderG84(card, command) : renderGm206(&base->gm206_boards, command);
 }
 
+static ULONG programTarget(const struct RenderInfo* surface asm("a0"), struct NvidiaBase* base asm("a6"))
+{
+    return programTargetGm206(&base->gm206_boards, surface);
+}
+
+static struct NvidiaProgramHandle* createProgram(const struct RenderInfo* surface asm("a0"),
+    const void* data asm("a1"), ULONG bytes asm("d0"), struct NvidiaBase* base asm("a6"))
+{
+    return createGm206Program(&base->gm206_boards, surface, data, bytes);
+}
+
+static void deleteProgram(struct NvidiaProgramHandle* program asm("a0"), struct NvidiaBase* base asm("a6"))
+{
+    deleteGm206Program(&base->gm206_boards, program);
+}
+
+static BOOL drawProgram(const struct NvidiaProgramDraw* draw asm("a0"), struct NvidiaBase* base asm("a6"))
+{
+    return drawGm206Program(&base->gm206_boards, draw);
+}
+
 static const APTR functions[] = {
-    openLib, closeLib, expungeLib, reserved, findCard, initCard, drawTriangles, drawingBoard, render, (APTR)-1
+    openLib, closeLib, expungeLib, reserved, findCard, initCard, drawTriangles, drawingBoard, render,
+    programTarget, createProgram, deleteProgram, drawProgram, (APTR)-1
 };
 static const ULONG init_table[] = {sizeof(struct NvidiaBase), (ULONG)functions, 0, (ULONG)initLib};

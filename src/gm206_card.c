@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "gm206_card.h"
+#include "gm206_program_layout.h"
+#include <nvidia/programmable.h>
+#include <nvidia/program.h>
 #include "gm206_channel.h"
 #include "gm206_acr.h"
 #include "gm206_3d.h"
@@ -35,6 +38,13 @@ enum {
     VERTEX_ALLOCATION = VERTEX_BYTES + 4095
 };
 
+struct NvidiaProgramHandle {
+    struct NvidiaProgramHandle* next;
+    APTR storage;
+    uint32_t base, uniform[2], uniform_bytes[2], registers[2];
+    struct Gm206ProgramLayout layout;
+};
+
 struct Gm206Card {
     struct Node node;
     struct ExecBase* exec;
@@ -55,6 +65,7 @@ struct Gm206Card {
     struct Gm206AcrSize acr_size;
     struct Gm206Blob gr_files[GM206_GR_FILE_COUNT];
     struct SignalSemaphore engine_lock;
+    struct NvidiaProgramHandle* programs;
     uint32_t userd;
     BOOL ce_ready, fill_ready, gr_ready, overlap_ready, gr_config_valid;
     struct Gm206Output output;
@@ -1151,7 +1162,11 @@ BOOL drawGm206Triangles(struct List* boards, const struct G84DrawTarget* target,
     return ok;
 }
 
-static BOOL renderCommand(struct Gm206Card* card, const struct G84RenderCommand* command)
+static BOOL submitProgram(struct Gm206Card* card, const struct NvidiaProgramDraw* draw,
+    const struct Gm206Surface* tiled, struct Gm206Rect rect, struct Gm206GrState* gr);
+
+static BOOL renderCommand(struct Gm206Card* card, const struct G84RenderCommand* command,
+    const struct NvidiaProgramDraw* programmable)
 {
     const struct G84RenderState* state = command->state;
     const struct G84DrawTarget* target = &state->target;
@@ -1218,6 +1233,12 @@ static BOOL renderCommand(struct Gm206Card* card, const struct G84RenderCommand*
         size_t n = encodeGm206TiledClear(&tiled, rect, &gr, color, queue->fence_va, seq, packet, 128);
         return n && completeGraphics(card, submitGm206Queue(queue, packet, n, seq));
     }
+    for (unsigned i = 0; i < 4; ++i) {
+        gr.blend_color[i] = floatBits(state->blend_color[i]);
+    }
+    if (programmable) {
+        return submitProgram(card, programmable, &tiled, rect, &gr);
+    }
     struct Gm206TextureBindings textures;
     if (state->textures[0].rgba) {
         if (!command->coordinates) {
@@ -1253,9 +1274,6 @@ static BOOL renderCommand(struct Gm206Card* card, const struct G84RenderCommand*
     } else if (state->textures[1].rgba) {
         return FALSE;
     }
-    for (unsigned i = 0; i < 4; ++i) {
-        gr.blend_color[i] = floatBits(state->blend_color[i]);
-    }
     return submitTriangles(card, target, &tiled, rect, &gr, command->vertices, command->coordinates, command->count);
 }
 
@@ -1268,7 +1286,7 @@ BOOL renderGm206(struct List* boards, const struct G84RenderCommand* command)
 
     struct ExecBase* SysBase = card->exec;
     ObtainSemaphore(&card->engine_lock);
-    BOOL ok = card->gr_ready && card->ce_ready && renderCommand(card, command);
+    BOOL ok = card->gr_ready && card->ce_ready && renderCommand(card, command, NULL);
     ReleaseSemaphore(&card->engine_lock);
     return ok;
 }
@@ -1382,4 +1400,246 @@ BOOL initGm206Card(struct Gm206Card* card)
     card->initialized = TRUE;
     publishEdid(card);
     return TRUE;
+}
+
+ULONG programTargetGm206(struct List* boards, const struct RenderInfo* surface)
+{
+    struct Gm206Card* card = renderingCard(boards, surface);
+
+    return card && card->gr_ready ? 0x126 : 0;
+}
+
+static APTR allocateProgramMemory(struct Gm206Card* card, uint32_t size, uint32_t* address)
+{
+    struct BoardInfo* board = card->board;
+    if (size > board->MemorySize || 255 > board->MemorySize - size ||
+        !board->AllocCardMem || !board->FreeCardMem) {
+        return NULL;
+    }
+
+    APTR storage = board->AllocCardMem(board, size + 255, FALSE, FALSE, 0, NULL, RGBFB_NONE);
+    if (!storage) {
+        return NULL;
+    }
+    ULONG offset = (ULONG)storage - (ULONG)board->MemoryBase;
+    if (offset > board->MemorySize - size - 255) {
+        board->FreeCardMem(board, storage);
+        return NULL;
+    }
+    *address = (card->channel.pixels + offset + 255) & ~255UL;
+    return storage;
+}
+
+static void uploadStage(struct Gm206Card* card, const struct NvidiaProgramStage* stage, uint32_t address)
+{
+    for (uint32_t i = 0; i < stage->size; i += 4) {
+        const uint8_t* b = stage->image + i;
+        uint32_t value = b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
+        writeVram(card, address + i, value);
+    }
+}
+
+struct NvidiaProgramHandle* createGm206Program(struct List* boards, const struct RenderInfo* surface,
+    const void* data, ULONG bytes)
+{
+    struct Gm206Card* card = renderingCard(boards, surface);
+    struct NvidiaProgram image;
+    if (!card || !card->gr_ready || !readNvidiaProgram(data, bytes, &image)) {
+        return NULL;
+    }
+
+    struct Gm206CompiledStage vs = {image.vertex.image, image.vertex.size, image.vertex.registers};
+    struct Gm206CompiledStage fs = {image.fragment.image, image.fragment.size, image.fragment.registers};
+    struct Gm206ProgramLayout layout;
+    if (!layoutGm206Program(&vs, &fs, card->board->MemorySize, &layout)) {
+        return NULL;
+    }
+
+    uint32_t vertex_cb = (layout.end + 255) & ~255UL;
+    uint32_t fragment_cb = vertex_cb + ((image.vertex.uniform_bytes + 255) & ~255UL);
+    uint64_t bytes_needed = (uint64_t)fragment_cb + ((image.fragment.uniform_bytes + 255) & ~255UL);
+    if (vertex_cb < layout.end || fragment_cb < vertex_cb || bytes_needed > card->board->MemorySize) {
+        return NULL;
+    }
+
+    struct ExecBase* SysBase = card->exec;
+    struct NvidiaProgramHandle* program = AllocVec(sizeof(*program), MEMF_PUBLIC | MEMF_CLEAR);
+    if (!program) {
+        return NULL;
+    }
+    program->storage = allocateProgramMemory(card, bytes_needed, &program->base);
+    if (!program->storage) {
+        FreeVec(program);
+        return NULL;
+    }
+    program->layout = layout;
+    program->uniform[0] = program->base + vertex_cb;
+    program->uniform[1] = program->base + fragment_cb;
+    program->uniform_bytes[0] = image.vertex.uniform_bytes;
+    program->uniform_bytes[1] = image.fragment.uniform_bytes;
+    program->registers[0] = vs.registers;
+    program->registers[1] = fs.registers;
+
+    ObtainSemaphore(&card->engine_lock);
+    uploadStage(card, &image.vertex, program->base + layout.vertex);
+    uploadStage(card, &image.fragment, program->base + layout.fragment);
+    readVram(card, program->base + layout.fragment);
+    program->next = card->programs;
+    card->programs = program;
+    ReleaseSemaphore(&card->engine_lock);
+    return program;
+}
+
+void deleteGm206Program(struct List* boards, struct NvidiaProgramHandle* program)
+{
+    for (struct Node* node = boards->lh_Head; program && node->ln_Succ; node = node->ln_Succ) {
+        struct Gm206Card* card = (APTR)node;
+        struct ExecBase* SysBase = card->exec;
+
+        ObtainSemaphore(&card->engine_lock);
+        struct NvidiaProgramHandle** entry = &card->programs;
+        while (*entry && *entry != program) {
+            entry = &(*entry)->next;
+        }
+        BOOL found = *entry != NULL;
+        if (found) {
+            *entry = program->next;
+        }
+        ReleaseSemaphore(&card->engine_lock);
+        if (found) {
+            card->board->FreeCardMem(card->board, program->storage);
+            FreeVec(program);
+            return;
+        }
+    }
+}
+
+static unsigned encodeAttributes(uint32_t* words, unsigned slots, uint64_t address, uint32_t bytes)
+{
+    unsigned n = 0;
+    words[n++] = 0x20100000u | (0x1160 >> 2);
+    for (unsigned i = 0; i < 16; ++i) {
+        // B197 float4 attribute sourced from stream zero, or inactive.
+        words[n++] = i < slots ? 0x38200000u | (i * 16u << 7) : 0x38200040u;
+    }
+    words[n++] = 0x20030000u | (0x1c00 >> 2);
+    words[n++] = slots ? 0x1000u | (16 * slots) : 0;
+    words[n++] = address >> 32;
+    words[n++] = address;
+    uint64_t end = bytes ? address + bytes - 1 : address;
+    words[n++] = 0x20020000u | (0x1f00 >> 2);
+    words[n++] = end >> 32;
+    words[n++] = end;
+    return n;
+}
+
+static BOOL submitProgram(struct Gm206Card* card, const struct NvidiaProgramDraw* draw,
+    const struct Gm206Surface* tiled, struct Gm206Rect rect, struct Gm206GrState* gr)
+{
+    struct NvidiaProgramHandle* program = card->programs;
+    while (program && program != draw->program) {
+        program = program->next;
+    }
+    if (!program || draw->slots > 16 || draw->primitive > 6 ||
+        draw->vertex_uniform_bytes != program->uniform_bytes[0] ||
+        draw->fragment_uniform_bytes != program->uniform_bytes[1] ||
+        (draw->vertex_uniform_bytes && !draw->vertex_uniforms) ||
+        (draw->fragment_uniform_bytes && !draw->fragment_uniforms)) {
+        return FALSE;
+    }
+    if (!draw->vertices) {
+        return TRUE;
+    }
+
+    unsigned stride = 16 * draw->slots;
+    if (stride && (!draw->attributes || draw->vertices > card->board->MemorySize / stride)) {
+        return FALSE;
+    }
+    uint32_t bytes = draw->vertices * stride;
+    uint64_t stream = card->gr_context.scratch_va + VERTEX_DATA;
+    uint32_t physical = card->gr_context.scratch + VERTEX_DATA;
+    APTR larger = NULL;
+    if (bytes > VERTEX_BYTES) {
+        larger = allocateProgramMemory(card, bytes, &physical);
+        if (!larger) {
+            return FALSE;
+        }
+        stream = physical;
+    }
+
+    struct Gm206UniformBinding uniforms[2];
+    unsigned count = 0;
+    const ULONG* values[2] = {draw->vertex_uniforms, draw->fragment_uniforms};
+    for (unsigned stage = 0; stage < 2; ++stage) {
+        unsigned size = program->uniform_bytes[stage];
+        if (size) {
+            uniforms[count++] = (struct Gm206UniformBinding){program->uniform[stage],
+                (size + 255) & ~255UL, 0, stage ? GM206_FRAGMENT_STAGE : GM206_VERTEX_STAGE};
+            for (unsigned i = 0; i < size / 4; ++i) {
+                writeVram(card, program->uniform[stage] + 4*i, values[stage][i]);
+            }
+        }
+    }
+
+    uint32_t binding[64];
+    unsigned n = encodeGm206ProgramBinding(&program->layout, program->base, program->registers[0],
+        program->registers[1], uniforms, count, binding, sizeof(binding) / sizeof(*binding));
+    gr->program_binding = binding;
+    gr->program_words = n + encodeAttributes(binding + n, draw->slots, stream, bytes);
+    gr->program_stride = stride;
+    gr->primitive = draw->primitive;
+
+    uint32_t viewport[6];
+    for (unsigned i = 0; i < 3; ++i) {
+        viewport[i] = floatBits(draw->state->target.scale[i]);
+        viewport[i+3] = floatBits(draw->state->target.translate[i]);
+    }
+    uint32_t packet[256], seq = nextGm206Sequence(&card->gr_queue);
+    size_t words = n ? encodeGm206TiledTriangles(tiled, rect, gr, viewport, program->base, stream,
+        draw->vertices, card->gr_queue.fence_va, seq, packet, 256) : 0;
+    BOOL ok = FALSE;
+    if (words) {
+        BOOL dma = card->vertex_data && !larger && bytes;
+        for (unsigned i = 0; i < bytes / 4; ++i) {
+            uint32_t word = floatBits(draw->attributes[i]);
+            if (dma) {
+                card->vertex_data[i] = __builtin_bswap32(word);
+            } else {
+                writeVram(card, physical + 4*i, word);
+            }
+        }
+        struct ExecBase* SysBase = card->exec;
+        ULONG prepared = bytes;
+        if (dma) {
+            CachePreDMA(card->vertex_data, &prepared, DMA_ReadFromRAM);
+        }
+        readVram(card, program->base + program->layout.vertex);
+        if (prepared == bytes) {
+            ok = completeGraphics(card, submitGm206Queue(&card->gr_queue, packet, words, seq));
+        }
+        if (dma) {
+            CachePostDMA(card->vertex_data, &prepared, DMA_ReadFromRAM);
+        }
+    }
+    if (larger) {
+        card->board->FreeCardMem(card->board, larger);
+    }
+    return ok;
+}
+
+BOOL drawGm206Program(struct List* boards, const struct NvidiaProgramDraw* draw)
+{
+    if (!draw || !draw->state || !draw->program) {
+        return FALSE;
+    }
+    struct Gm206Card* card = renderingCard(boards, draw->state->target.surface);
+    if (!card) {
+        return FALSE;
+    }
+    struct G84RenderCommand command = {.state = draw->state, .operation = NVIDIA_RENDER_DRAW};
+    struct ExecBase* SysBase = card->exec;
+    ObtainSemaphore(&card->engine_lock);
+    BOOL ok = card->gr_ready && card->ce_ready && renderCommand(card, &command, draw);
+    ReleaseSemaphore(&card->engine_lock);
+    return ok;
 }

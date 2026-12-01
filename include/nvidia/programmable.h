@@ -1,0 +1,63 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+#ifndef NVIDIA_PROGRAMMABLE_H
+#define NVIDIA_PROGRAMMABLE_H
+
+#include <nvidia/draw.h>
+
+/* Keep the card open throughout the lifetime of a shader program. */
+struct NvidiaProgramHandle;
+
+struct NvidiaProgramDraw {
+    const struct G84RenderState* state;
+    struct NvidiaProgramHandle* program;
+
+    /* Native-endian CB0 words. Sizes match the linked per-stage reflection. */
+    const ULONG* vertex_uniforms;
+    const ULONG* fragment_uniforms;
+    ULONG vertex_uniform_bytes;
+    ULONG fragment_uniform_bytes;
+
+    /* Tightly packed native-endian float4 values in reflected fetch-slot order. */
+    const FLOAT* attributes;
+    ULONG vertices;
+    UWORD slots;
+    UWORD primitive; /* GLES POINTS through TRIANGLE_FAN, inclusive. */
+};
+
+static inline BOOL nvidiaHasProgramInterface(const struct Library* card)
+{
+    return card && (card->lib_Version > 1 || (card->lib_Version == 1 && card->lib_Revision >= 3)) &&
+        card->lib_NegSize >= 78;
+}
+
+/* Return the GPU compiler target for the board that owns this P96 allocation. */
+static inline ULONG nvidiaProgramTarget(struct Library* card, const struct RenderInfo* surface)
+{
+    return nvidiaHasProgramInterface(card) ?
+        LP1(0x3c, ULONG, ProgramTarget, const struct RenderInfo*, surface, a0, , card) : 0;
+}
+
+/* The linked image and input surface can be released after this call returns. */
+static inline struct NvidiaProgramHandle* nvidiaCreateProgram(struct Library* card,
+    const struct RenderInfo* surface, const void* image, ULONG bytes)
+{
+    return nvidiaHasProgramInterface(card) ?
+        LP3(0x42, struct NvidiaProgramHandle*, CreateProgram, const struct RenderInfo*, surface, a0,
+            const void*, image, a1, ULONG, bytes, d0, , card) : (struct NvidiaProgramHandle*)0;
+}
+
+static inline void nvidiaDeleteProgram(struct Library* card, struct NvidiaProgramHandle* program)
+{
+    if (program && nvidiaHasProgramInterface(card)) {
+        LP1NR(0x48, DeleteProgram, struct NvidiaProgramHandle*, program, a0, , card);
+    }
+}
+
+/* All inputs may be reused after the synchronous draw returns. */
+static inline BOOL nvidiaDrawProgram(struct Library* card, const struct NvidiaProgramDraw* draw)
+{
+    return nvidiaHasProgramInterface(card) &&
+        LP1(0x4e, BOOL, DrawProgram, const struct NvidiaProgramDraw*, draw, a0, , card);
+}
+
+#endif

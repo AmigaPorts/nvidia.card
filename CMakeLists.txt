@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MPL-2.0
 cmake_minimum_required(VERSION 3.14.0)
-project(nvidia.card LANGUAGES C VERSION 1.2)
+project(nvidia.card LANGUAGES C VERSION 1.3)
 
 set(CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
 
@@ -52,6 +52,7 @@ add_executable(nvidia.card
     src/gm206_acr.c
     src/gm206_gr.c
     src/gm206_3d.c
+    src/gm206_program_layout.c
     src/gm206_texture.c
     src/gm206_grctx.c
     src/render.c
@@ -71,7 +72,7 @@ set_property(TARGET nvidia.card APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SO
 target_link_options(nvidia.card PRIVATE -m68020 -nostdlib -nostartfiles -s
     "-Wl,-T${CMAKE_CURRENT_SOURCE_DIR}/ldscript.lds"
     "-Wl,-Map,${CMAKE_CURRENT_BINARY_DIR}/nvidia.card.map")
-target_link_libraries(nvidia.card PRIVATE nvidia_hardware pcie gcc)
+target_link_libraries(nvidia.card PRIVATE nvidia_hardware nvidia_program pcie gcc)
 
 check_rom(nvidia.card nvidia.card)
 bin_to_header(nvidia.card)
@@ -87,7 +88,12 @@ add_aminet_readme_generator(nvidia.card "nvidia.card.readme")
 install(PROGRAMS ${CMAKE_CURRENT_BINARY_DIR}/nvidia.card DESTINATION Libs/Picasso96)
 install(FILES README.md SOURCES.md LICENSE COPYING.MIT COPYING.NVIDIA COPYING.NOUVEAU DESTINATION Nvidia)
 
-install(FILES include/nvidia/draw.h DESTINATION include/nvidia)
+add_library(nvidia_program STATIC src/program.c)
+target_include_directories(nvidia_program PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+    "$<INSTALL_INTERFACE:include>")
+target_compile_options(nvidia_program PRIVATE -Os -m68020 -ffreestanding -fno-builtin -Wall -Wextra -Werror)
+install(TARGETS nvidia_program ARCHIVE DESTINATION lib)
+install(FILES include/nvidia/draw.h include/nvidia/program.h include/nvidia/programmable.h DESTINATION include/nvidia)
 
 add_executable(NvidiaInfo src/probe.c)
 target_include_directories(NvidiaInfo PRIVATE include/private)
@@ -96,5 +102,5 @@ target_compile_options(NvidiaInfo PRIVATE -Os -m68040 -fomit-frame-pointer
     -ffreestanding -fno-builtin -fno-common -Wall -Wextra -Werror)
 set_property(TARGET NvidiaInfo APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/nvidiainfo.lds")
 target_link_options(NvidiaInfo PRIVATE -nostdlib -nostartfiles "-Wl,-T${CMAKE_CURRENT_SOURCE_DIR}/nvidiainfo.lds")
-target_link_libraries(NvidiaInfo PRIVATE nvidia_hardware pcie gcc)
+target_link_libraries(NvidiaInfo PRIVATE nvidia_hardware nvidia_program pcie gcc)
 install(PROGRAMS ${CMAKE_CURRENT_BINARY_DIR}/NvidiaInfo DESTINATION Nvidia/)

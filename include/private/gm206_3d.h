@@ -10,6 +10,8 @@ bool openGm206GrQueue(struct Gm206Queue* queue, struct Gm206Fifo* fifo, const st
 
 struct Gm206GrState {
     const struct Gm206TextureBindings* textures;
+    const uint32_t* program_binding;
+    unsigned program_words, program_stride, primitive;
     uint64_t depth;
     uint32_t depth_pitch, depth_value, alpha_ref, offset_factor, offset_units;
     uint32_t blend_color[4];

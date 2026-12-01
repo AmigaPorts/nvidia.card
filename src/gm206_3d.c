@@ -277,8 +277,11 @@ size_t encodeGm206TiledTriangles(const struct Gm206Surface* s, struct Gm206Rect 
 {
     const uint64_t limit = UINT64_C(1) << 40;
     const struct Gm206TextureBindings* textures = state ? state->textures : NULL;
-    uint64_t bytes = (uint64_t)vertices * (textures ? 36 : 20);
-    if (!words || !viewport || !vertices || vertices % 3 || !validTarget(s, rect, fence, sequence) || !validState(s, state) ||
+    bool programmable = state && state->program_binding;
+    unsigned stride = programmable ? state->program_stride : textures ? 36 : 20;
+    uint64_t bytes = (uint64_t)vertices * stride;
+    if (!words || !viewport || !vertices || (!programmable && vertices % 3) ||
+        (programmable && (state->primitive > 6 || stride > 256 || stride % 16)) || !validTarget(s, rect, fence, sequence) || !validState(s, state) ||
         (programs & 255) || programs > limit - 512 || (vertex_data & 3) || vertex_data >= limit ||
         bytes > limit - vertex_data) {
         return 0;
@@ -325,7 +328,7 @@ size_t encodeGm206TiledTriangles(const struct Gm206Surface* s, struct Gm206Rect 
         method(0x1f00, 2), (uint32_t)(end >> 32), (uint32_t)end,
     };
     const uint32_t draw[] = {
-        method(0x1618, 1), 4, method(0x0d74, 2), 0, vertices, method(0x1614, 1), 0,
+        method(0x1618, 1), programmable ? state->primitive : 4, method(0x0d74, 2), 0, vertices, method(0x1614, 1), 0,
         method(0x0110, 1), 0,
         method(0x1b00, 4), (uint32_t)(fence >> 32), (uint32_t)fence, sequence, 0x1000f010
     };
@@ -339,6 +342,11 @@ size_t encodeGm206TiledTriangles(const struct Gm206Surface* s, struct Gm206Rect 
         }
         input = texture_input;
     }
+    if (programmable) {
+        input = state->program_binding;
+        input_words = state->program_words;
+    }
+
     size_t raster_words = sizeof(raster) / sizeof(*raster);
     size_t draw_words = sizeof(draw) / sizeof(*draw);
     if (setup_count + raster_words + input_words + draw_words > capacity) {

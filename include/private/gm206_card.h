@@ -25,3 +25,12 @@ struct BoardInfo* gm206DrawingBoard(struct List* boards, const struct RenderInfo
 BOOL drawGm206Triangles(struct List* boards, const struct G84DrawTarget* target,
     const struct G84ClipVertex* vertices, UWORD count);
 BOOL renderGm206(struct List* boards, const struct G84RenderCommand* command);
+
+struct NvidiaProgramDraw;
+struct NvidiaProgramHandle;
+
+ULONG programTargetGm206(struct List* boards, const struct RenderInfo* surface);
+struct NvidiaProgramHandle* createGm206Program(struct List* boards, const struct RenderInfo* surface,
+    const void* data, ULONG bytes);
+void deleteGm206Program(struct List* boards, struct NvidiaProgramHandle* program);
+BOOL drawGm206Program(struct List* boards, const struct NvidiaProgramDraw* draw);
