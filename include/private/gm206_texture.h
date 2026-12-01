@@ -1,0 +1,33 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+#pragma once
+
+#include "gm206_vm.h"
+#include <stddef.h>
+
+struct Gm206Texture {
+    uint64_t address, bytes;
+    uint32_t pitch;
+    uint16_t width, height;
+    bool clamp_s, clamp_t, min_linear, mag_linear;
+};
+
+struct Gm206TextureDescriptor {
+    uint32_t image[8], sampler[8];
+};
+
+bool describeGm206Texture(const struct Gm206Texture* texture, struct Gm206TextureDescriptor* descriptor);
+
+// Two 512-byte descriptor pools and a 256-byte constant buffer belong to the
+// calling channel. Each active texture occupies 32 bytes in each pool.
+struct Gm206TextureBindings {
+    uint64_t images, samplers, handles;
+    unsigned units;
+};
+
+// Reserve 1280 bytes of channel VRAM, aligned to 256 bytes, for all three programs.
+bool uploadGm206TexturePrograms(const struct Gm206Memory* mem, uint32_t offset);
+
+// Emits shader and vertex-input setup. Each vertex contains XYZW, RGBA8,
+// and two pairs of floating-point texture coordinates, in that order.
+size_t encodeGm206TexturedInput(const struct Gm206TextureBindings* bindings, uint64_t programs,
+    uint64_t vertices, unsigned count, uint32_t* words, size_t capacity);

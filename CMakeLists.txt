@@ -52,6 +52,7 @@ add_executable(nvidia.card
     src/gm206_acr.c
     src/gm206_gr.c
     src/gm206_3d.c
+    src/gm206_texture.c
     src/gm206_grctx.c
     src/render.c
     src/nouveau/context.c
