@@ -25,11 +25,14 @@
 #include <proto/pcie.h>
 #include <proto/timer.h>
 
-// Shader, texture descriptor and vertex data share private channel scratch.
+// GPU addresses remain in private channel scratch. Vertex pages can instead
+// reference owned PCI DMA RAM, avoiding per-word PCI writes through BAR1.
 enum {
     CLIP_PROGRAM = 0, TEXTURE_PROGRAM = 0x800,
     IMAGE_DESCRIPTORS = 0x1000, SAMPLER_DESCRIPTORS = 0x1200,
-    TEXTURE_HANDLES = 0x1400, VERTEX_DATA = 0x2000
+    TEXTURE_HANDLES = 0x1400, VERTEX_DATA = 0x2000,
+    VERTEX_BYTES = (NVIDIA_TRIANGLE_BATCH_MAX * 36 + 4095) & ~4095,
+    VERTEX_ALLOCATION = VERTEX_BYTES + 4095
 };
 
 struct Gm206Card {
@@ -66,6 +69,9 @@ struct Gm206Card {
     unsigned edid_size;
     UBYTE* bar1;
     unsigned bar1_size;
+    UBYTE* vertex_allocation;
+    ULONG* vertex_data;
+    BOOL enabled_master;
     __typeof__(((struct BoardInfo*)0)->AllocCardMem) allocate;
     __typeof__(((struct BoardInfo*)0)->AllocCardMemAbs) allocate_abs;
     BOOL initialized, selected, visible;
@@ -209,6 +215,65 @@ static BOOL verifyGraphics(struct Gm206Card* card)
     return readVram(card, first - 4) == guard && readVram(card, first + BYTES) == guard;
 }
 
+static BOOL prepareVertexStream(struct Gm206Card* card)
+{
+    struct Library* PCIEBase = card->pci.library;
+    struct ExecBase* SysBase = card->exec;
+    UBYTE* allocation = AllocateDMAMemoryForBoard(card->pci.board, VERTEX_ALLOCATION, 0);
+    if (!allocation) {
+        // Retain the existing VRAM upload path if PCI DMA RAM is unavailable.
+        return TRUE;
+    }
+
+    ULONG bus = (ULONG)pci_logic_to_physic_addr(allocation, card->pci.board);
+    ULONG adjustment = (0UL - bus) & 4095;
+    UBYTE* data = allocation + adjustment;
+    BOOL valid = bus && VERTEX_ALLOCATION - 1 <= ~bus && !((ULONG)data & 3);
+    bus += adjustment;
+
+    // The classic API exposes 32-bit bus addresses. Check both directions
+    // throughout the allocation; never reinterpret an untranslated pointer
+    // or a truncated high bus address as a DMA destination.
+    for (ULONG offset = 0; valid && offset < VERTEX_BYTES; offset += 4096) {
+        valid = (ULONG)pci_logic_to_physic_addr(data + offset, card->pci.board) == bus + offset &&
+            pci_physic_to_logic_addr((APTR)(bus + offset), card->pci.board) == data + offset &&
+            (ULONG)pci_logic_to_physic_addr(data + offset + 4095, card->pci.board) == bus + offset + 4095;
+    }
+
+    ULONG bytes = VERTEX_BYTES;
+    if (valid) {
+        CachePreDMA(data, &bytes, DMA_ReadFromRAM);
+        CachePostDMA(data, &bytes, DMA_ReadFromRAM);
+        valid = bytes == VERTEX_BYTES;
+    }
+    if (!valid) {
+        ReleaseDMAMemoryForBoard(card->pci.board, allocation, VERTEX_ALLOCATION);
+        return TRUE;
+    }
+
+    card->vertex_allocation = allocation;
+    UWORD command = pci_read_config_word(4, card->pci.board);
+    if (command == 0xffff) {
+        return FALSE;
+    }
+    card->enabled_master = !(command & 4);
+    if (!pci_set_master(card->pci.board) ||
+        ((command = pci_read_config_word(4, card->pci.board)) == 0xffff) || !(command & 4)) {
+        return FALSE;
+    }
+
+    struct Gm206GrContext* ctx = &card->gr_context;
+    if (!mapGm206SystemMemory(&card->memory, &ctx->vm, ctx->scratch_va + VERTEX_DATA, bus, VERTEX_BYTES) ||
+        !flushGm206Vm(&card->output.display, &ctx->vm)) {
+        // Keep the DMA allocation pinned on a failed invalidate. Release only
+        // after the channel and engines have been quiesced by releaseCard.
+        return FALSE;
+    }
+
+    card->vertex_data = (ULONG*)data;
+    return TRUE;
+}
+
 static void openEngines(struct Gm206Card* card)
 {
     struct Gm206HdmiIo* io = &card->output.display;
@@ -227,7 +292,8 @@ static void openEngines(struct Gm206Card* card)
     if (card->gr_range.size && card->fifo.owned &&
         buildGm206GrContext(&card->gr_context, &card->gr, io, &card->memory, card->gr_range, pixels, card->gr_files) &&
         uploadGm206ClipPrograms(&card->memory, card->gr_context.scratch + CLIP_PROGRAM) &&
-        uploadGm206TexturePrograms(&card->memory, card->gr_context.scratch + TEXTURE_PROGRAM)) {
+        uploadGm206TexturePrograms(&card->memory, card->gr_context.scratch + TEXTURE_PROGRAM) &&
+        prepareVertexStream(card)) {
         card->gr_ready = openGm206GrQueue(&card->gr_queue, &card->fifo, &card->gr_context) && verifyGraphics(card);
         if (!card->gr_ready && card->gr_queue.fifo && !closeGm206Queue(&card->gr_queue)) {
             abortGm206GrQueue(&card->gr_queue);
@@ -484,6 +550,22 @@ static BOOL releaseCard(struct Gm206Card* card)
     }
     if (card->channel.owned && !closeGm206Channel(&card->channel)) {
         return FALSE;
+    }
+    if (card->vertex_allocation) {
+        if (card->enabled_master) {
+            UWORD command = pci_read_config_word(4, card->pci.board);
+            if (command == 0xffff) {
+                return FALSE;
+            }
+            pci_write_config_word(4, command & ~4u, card->pci.board);
+            if (pci_read_config_word(4, card->pci.board) & 4) {
+                return FALSE;
+            }
+            card->enabled_master = FALSE;
+        }
+        ReleaseDMAMemoryForBoard(card->pci.board, card->vertex_allocation, VERTEX_ALLOCATION);
+        card->vertex_allocation = NULL;
+        card->vertex_data = NULL;
     }
     if (card->output.binding.links && !unbindGm206Hdmi(&card->output.display, &card->output.binding)) {
         return FALSE;
@@ -903,6 +985,37 @@ static BOOL submitTriangles(struct Gm206Card* card, const struct G84DrawTarget* 
         ctx->scratch_va + VERTEX_DATA, count, card->gr_queue.fence_va, seq, packet, 256);
     if (!words) {
         return FALSE;
+    }
+
+    if (card->vertex_data) {
+        ULONG* output = card->vertex_data;
+        for (unsigned i = 0; i < count; ++i) {
+            *output++ = __builtin_bswap32(floatBits(vertices[i].x));
+            *output++ = __builtin_bswap32(floatBits(vertices[i].y));
+            *output++ = __builtin_bswap32(floatBits(vertices[i].z));
+            *output++ = __builtin_bswap32(floatBits(vertices[i].w));
+            *output++ = __builtin_bswap32(vertices[i].rgba);
+            if (textured) {
+                *output++ = __builtin_bswap32(floatBits(uv[i].s0));
+                *output++ = __builtin_bswap32(floatBits(uv[i].t0));
+                *output++ = __builtin_bswap32(floatBits(uv[i].s1));
+                *output++ = __builtin_bswap32(floatBits(uv[i].t1));
+            }
+        }
+
+        struct ExecBase* SysBase = card->exec;
+        ULONG bytes = count * (textured ? 36 : 20);
+        ULONG prepared = bytes;
+        CachePreDMA(card->vertex_data, &prepared, DMA_ReadFromRAM);
+        if (prepared != bytes) {
+            CachePostDMA(card->vertex_data, &prepared, DMA_ReadFromRAM);
+            return FALSE;
+        }
+        BOOL completed = completeGraphics(card, submitGm206Queue(&card->gr_queue, packet, words, seq));
+        // completeGraphics returns only after the fence or a quiescing abort.
+        // The serialized caller may reuse this stream only after that point.
+        CachePostDMA(card->vertex_data, &prepared, DMA_ReadFromRAM);
+        return completed;
     }
 
     for (unsigned i = 0; i < count; ++i) {

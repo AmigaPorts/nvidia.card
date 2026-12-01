@@ -5,7 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 
-static uint32_t words[512 * 1024 / 4];
+static uint32_t words[1024 * 1024 / 4];
 static unsigned writes;
 
 static void put(void* memory, uint32_t off, uint32_t value)
@@ -13,6 +13,12 @@ static void put(void* memory, uint32_t off, uint32_t value)
     assert(!(off & 3) && off < sizeof(words));
     ((uint32_t*)memory)[off / 4] = value;
     ++writes;
+}
+
+static uint32_t get(void* memory, uint32_t off)
+{
+    assert(!(off & 3) && off < sizeof(words));
+    return ((uint32_t*)memory)[off / 4];
 }
 
 static uint32_t policy(void* v, uint32_t addr)
@@ -31,7 +37,7 @@ int main(void)
     }
     cfg = 0x00208001; // R230 GTX 960 firmware default: 64 MiB per PDE.
     assert(gm206VmBigPageShift(&r) == 16);
-    struct Gm206Memory mem = {{words, sizeof(words), NULL}, put};
+    struct Gm206Memory mem = {{words, sizeof(words), get}, put};
     const uint64_t va = UINT64_C(0xe001000000);
     const uint64_t physical = UINT64_C(0xaf10000000);
     struct Gm206VmMapping maps[] = {{va, physical, 4096, false, GM206_PITCH}, {va + 8192, physical + 0x17000, 8192, true, GM206_BLOCK}};
@@ -64,6 +70,44 @@ int main(void)
         writes = 0;
         assert(!buildGm206Vm(&mem, directory, capacity, shift, &bad, 1, &vm));
         assert(!writes);
+
+        // A hole or privileged mapping must reject the entire replacement
+        // before any valid preceding PTE can be changed.
+        assert(!mapGm206SystemMemory(&mem, &vm, va, 0x12345000, 8192));
+        assert(!mapGm206SystemMemory(&mem, &vm, va + 8192, 0x12345000, 4096));
+        assert(!writes);
+
+        // A corrupt PDE cannot redirect writes outside this VM's tables.
+        uint32_t saved = words[pde / 4 + 1];
+        words[pde / 4 + 1] = (directory >> 8) | 1;
+        assert(!mapGm206SystemMemory(&mem, &vm, va, 0x12345000, 4096));
+        words[pde / 4 + 1] = ((directory + capacity) >> 8) | 1;
+        assert(!mapGm206SystemMemory(&mem, &vm, va, 0x12345000, 4096));
+        words[pde / 4 + 1] = saved;
+        assert(!writes);
+
+        assert(mapGm206SystemMemory(&mem, &vm, va, 0x12345000, 4096));
+        assert(words[pte / 4] == 0x00123455 && words[pte / 4 + 1] == 5);
+        assert(writes == 2);
+        assert(!mapGm206SystemMemory(&mem, &vm, va, 0x12345000, 4096));
+        assert(writes == 2);
+
+        // Cross a PDE boundary, with bus addresses beyond 32 bits. The VM
+        // helper must retain them; public PCI callers separately validate
+        // whatever address width their own DMA API can represent.
+        uint64_t boundary = UINT64_C(1) << (shift + 10);
+        struct Gm206VmMapping span = {boundary - 4096, 0x500000, 8192, false, GM206_PITCH};
+        assert(buildGm206Vm(&mem, directory, sizeof(words) - directory, shift, &span, 1, &vm));
+        uint32_t first_pte = table + (8u << (shift - 2)) - 8;
+        uint32_t second_pte = table + (8u << (shift - 2));
+        writes = 0;
+        assert(!mapGm206SystemMemory(&mem, &vm, span.va, UINT64_C(0xfffffff000), 8192));
+        assert(!mapGm206SystemMemory(&mem, &vm, span.va + 1, 0x12345000, 4096));
+        assert(!writes);
+        assert(mapGm206SystemMemory(&mem, &vm, span.va, UINT64_C(0x8123450000), 8192));
+        assert(words[first_pte / 4] == 0x81234505 && words[first_pte / 4 + 1] == 5);
+        assert(words[second_pte / 4] == 0x81234515 && words[second_pte / 4 + 1] == 5);
+        assert(writes == 4);
     }
     // Captured R230 failure. PBDMA requested the first ring entry from
     // VA 0x0fe5c000 while firmware selected 64 MiB per PDE. A directory

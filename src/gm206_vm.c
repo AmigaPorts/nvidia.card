@@ -115,6 +115,57 @@ bool joinGm206Vm(const struct Gm206Memory* memory, uint32_t instance, const stru
     return true;
 }
 
+static uint32_t systemPte(const struct Gm206Memory* memory, const struct Gm206Vm* vm, uint64_t va)
+{
+    unsigned shift = vm->big_page_shift + 10;
+    uint32_t directory_bytes = 8u << (40 - shift);
+    uint32_t table_bytes = 8u << (shift - 12);
+    uint32_t entry = vm->directory + (uint32_t)(va >> shift) * 8;
+    uint32_t large = memory->bar1.read32(memory->bar1.context, entry);
+    uint32_t small = memory->bar1.read32(memory->bar1.context, entry + 4);
+    uint64_t table = (uint64_t)(small & ~15u) << 8;
+
+    if (large || (small & 15) != 1 || table < (uint64_t)vm->directory + directory_bytes ||
+        table > (uint64_t)vm->directory + vm->table_bytes ||
+        table_bytes > (uint64_t)vm->directory + vm->table_bytes - table) {
+        return 0;
+    }
+
+    return (uint32_t)table + ((uint32_t)(va >> 12) * 8 & (table_bytes - 1));
+}
+
+bool mapGm206SystemMemory(const struct Gm206Memory* memory, const struct Gm206Vm* vm,
+    uint64_t va, uint64_t bus, uint32_t bytes)
+{
+    const uint64_t limit = UINT64_C(1) << 40;
+    if (!memory || !memory->bar1.read32 || !memory->write32 || !vm ||
+        (vm->big_page_shift != 16 && vm->big_page_shift != 17) ||
+        !bytes || ((va | bus | bytes | vm->directory) & 4095) ||
+        va >= vm->limit || bytes > vm->limit - va || vm->limit > limit ||
+        bus >= limit || bytes > limit - bus || vm->directory > memory->bar1.size ||
+        vm->table_bytes > memory->bar1.size - vm->directory ||
+        vm->table_bytes < (8u << (30 - vm->big_page_shift))) {
+        return false;
+    }
+
+    for (uint32_t offset = 0; offset < bytes; offset += 4096) {
+        uint32_t pte = systemPte(memory, vm, va + offset);
+        if (!pte || (memory->bar1.read32(memory->bar1.context, pte) & 15) != 1 ||
+            memory->bar1.read32(memory->bar1.context, pte + 4)) {
+            return false;
+        }
+    }
+
+    // gf100_vmm_valid/gf100_vmm_aper: VALID, RO, VOL and coherent HOST
+    // aperture. VOL bypasses GPU L2 caching of the CPU-written stream.
+    const uint64_t flags = UINT64_C(5) | (UINT64_C(5) << 32);
+    for (uint32_t offset = 0; offset < bytes; offset += 4096) {
+        store64(memory, systemPte(memory, vm, va + offset), ((bus + offset) >> 8) | flags);
+    }
+
+    return true;
+}
+
 static bool waitRegister(const struct Gm206HdmiIo* io, unsigned address, uint32_t mask, bool set)
 {
     for (unsigned i = 0; i < 20000; i++) {

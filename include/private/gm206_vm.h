@@ -42,5 +42,12 @@ bool buildGm206Vm(const struct Gm206Memory* memory, uint32_t backing, uint32_t c
 // Join an inactive engine/channel instance to this page directory.
 bool joinGm206Vm(const struct Gm206Memory* memory, uint32_t instance, const struct Gm206Vm* vm);
 
+// Replace an existing pitch-linear VRAM range in an inactive address space
+// with read-only, coherent system-memory pages. The bus address belongs to
+// a PCI DMA allocation, not a CPU pointer. Validate all PTEs before writing;
+// the caller retains the allocation and flushes this PDB before activation.
+bool mapGm206SystemMemory(const struct Gm206Memory* memory, const struct Gm206Vm* vm,
+    uint64_t va, uint64_t bus, uint32_t bytes);
+
 // Drain BAR writes, then invalidate this PDB before activating the engine.
 bool flushGm206Vm(const struct Gm206HdmiIo* io, const struct Gm206Vm* vm);
