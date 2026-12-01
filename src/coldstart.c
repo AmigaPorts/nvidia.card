@@ -28,7 +28,7 @@ enum G84ColdResult coldStartG84(struct NvidiaPci* pci, struct ExecBase* SysBase,
         return G84_COLD_UNAVAILABLE;
     }
     struct NvidiaTimer timer = {0};
-    struct G84PostIo io = {.context = pci,
+    struct NvidiaPostIo io = {.context = pci,
         .read = registers.read32,
         .write = writeNvidiaRegister,
         .read_byte = readNvidiaByte,

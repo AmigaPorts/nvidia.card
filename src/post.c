@@ -9,6 +9,7 @@
  * G84 GPIO drive and mode fields: Nouveau gpio/nv50.c at fe6ff8d5d675c017, same license.
  */
 #include "post.h"
+#include "gm206.h"
 #include "vga.h"
 #include <stddef.h>
 
@@ -16,12 +17,13 @@ struct Post {
     const uint8_t* image;
     unsigned size;
     struct G84Init init;
-    const struct G84PostIo* io;
+    const struct NvidiaPostIo* io;
     unsigned offset;
     unsigned budget;
     bool enabled;
     bool tmds;
     unsigned sor;
+    const struct Gm206ScriptTarget* gm206;
 };
 
 static unsigned word(const uint8_t* p)
@@ -60,6 +62,8 @@ static unsigned length(const uint8_t* p, unsigned available, unsigned groups)
             return 4;
         case 0x69:
             return 5;
+        case 0x47:
+        case 0x48:
         case 0x7a:
         case 0x90:
             return 9;
@@ -95,31 +99,31 @@ static uint32_t shift(uint32_t value, unsigned bits)
     return bits < 32 ? value >> bits : bits > 224 ? value << (256 - bits) : 0;
 }
 
-static void updateBits(const struct G84PostIo* io, uint32_t reg, uint32_t mask, uint32_t value)
+static void updateBits(const struct NvidiaPostIo* io, uint32_t reg, uint32_t mask, uint32_t value)
 {
     io->write(io->context, reg, (io->read(io->context, reg) & ~mask) | value);
 }
 
 #define G84_PRMIO 0x601000u
 
-static uint8_t readIndex(const struct G84PostIo* io, unsigned port, unsigned index)
+static uint8_t readIndex(const struct NvidiaPostIo* io, unsigned port, unsigned index)
 {
     io->write_byte(io->context, G84_PRMIO + port, index);
     return io->read_byte(io->context, G84_PRMIO + port + 1);
 }
 
-static void writeIndex(const struct G84PostIo* io, unsigned port, unsigned index, uint8_t value)
+static void writeIndex(const struct NvidiaPostIo* io, unsigned port, unsigned index, uint8_t value)
 {
     io->write_byte(io->context, G84_PRMIO + port, index);
     io->write_byte(io->context, G84_PRMIO + port + 1, value);
 }
 
-bool readG84BootCrtc(const struct G84PostIo* io, uint8_t* cr00, uint8_t* cr1a)
+bool readG84BootCrtc(const struct NvidiaPostIo* io, uint8_t* cr00, uint8_t* cr1a)
 {
     return io && readNvidiaBootCrtc(io->context, io->read_byte, io->write_byte, cr00, cr1a);
 }
 
-static void enableVga(const struct G84PostIo* io)
+static void enableVga(const struct NvidiaPostIo* io)
 {
     // NV50 display reset sequence used by INIT_IO before setting VGA Enable.
     updateBits(io, 0x614100, 0xf0800000, 0x00800000);
@@ -191,10 +195,33 @@ static bool validReg(uint32_t reg)
     return !(reg & 0xff000003u);
 }
 
-// Display scripts on these internal TMDS transmitters address the SOR relative
-// to its register bank. Keep boot scripts restricted to direct BAR0 offsets.
+// Firmware display scripts can address the selected output and head relative
+// to their register banks. Boot scripts use direct BAR0 offsets.
 static bool scriptRegister(const struct Post* post, uint32_t* reg, unsigned span)
 {
+    if (post->gm206) {
+        uint32_t flags = *reg & 0xe0000000;
+        uint32_t offset = *reg & ~flags;
+        if ((flags & 0x20000000) && !(flags & 0x40000000)) {
+            return false;
+        }
+        if (flags & 0x80000000) {
+            offset += post->gm206->head * 0x800;
+        }
+        if (flags & 0x40000000) {
+            offset += post->gm206->sor * 0x800;
+            if ((flags & 0x20000000) && post->gm206->link == 2) {
+                offset += 0x80;
+            }
+        }
+        // TMDS scripts address display MMIO. VGA indexed I/O is handled by CR.
+        if ((offset & 3) || offset < 0x610000 || offset > 0x61fffc || span > 0x61fffc - offset) {
+            return false;
+        }
+        *reg = offset;
+        return true;
+    }
+
     if (post->tmds) {
         if (*reg < 0x4061c000 || *reg > 0x4061c7fc || (*reg & 3) || span > 0x4061c7fc - *reg) {
             return false;
@@ -207,7 +234,7 @@ static bool scriptRegister(const struct Post* post, uint32_t* reg, unsigned span
 
 static bool operation(struct Post* post, const uint8_t* p)
 {
-    const struct G84PostIo* io = post->io;
+    const struct NvidiaPostIo* io = post->io;
     void* ctx = io ? io->context : NULL;
     bool active = io && post->enabled;
 
@@ -221,7 +248,11 @@ static bool operation(struct Post* post, const uint8_t* p)
         case 0x75:   // CONDITION
         case 0x56: { // CONDITION_TIME
             const uint8_t* cond = record(post, post->init.conditions, p[1], 12);
-            if (!cond || !validReg(dword(cond))) {
+            if (!cond) {
+                return false;
+            }
+            uint32_t reg = dword(cond);
+            if (!scriptRegister(post, &reg, 0)) {
                 return false;
             }
             if (active) {
@@ -231,7 +262,7 @@ static bool operation(struct Post* post, const uint8_t* p)
                 }
                 post->enabled = false;
                 while (tries--) {
-                    if ((io->read(ctx, dword(cond)) & dword(cond + 4)) == dword(cond + 8)) {
+                    if ((io->read(ctx, reg) & dword(cond + 4)) == dword(cond + 8)) {
                         post->enabled = true;
                         break;
                     }
@@ -312,15 +343,28 @@ static bool operation(struct Post* post, const uint8_t* p)
             }
             break;
         }
-        case 0x7a: // ZM_REG: preserve the PMC enable bit used by Nouveau.
-            if (!validReg(dword(p + 1))) {
+        case 0x47: // ANDN_REG
+        case 0x48: { // OR_REG
+            uint32_t reg = dword(p + 1);
+            if (!post->gm206 || !scriptRegister(post, &reg, 0)) {
                 return false;
             }
             if (active) {
-                uint32_t reg = dword(p + 1);
+                uint32_t bits = dword(p + 5);
+                updateBits(io, reg, bits, *p == 0x48 ? bits : 0);
+            }
+            break;
+        }
+        case 0x7a: { // ZM_REG: preserve the PMC enable bit used by Nouveau.
+            uint32_t reg = dword(p + 1);
+            if (!scriptRegister(post, &reg, 0)) {
+                return false;
+            }
+            if (active) {
                 io->write(ctx, reg, dword(p + 5) | (reg == 0x200));
             }
             break;
+        }
         case 0x6e: { // NV_REG
             uint32_t reg = dword(p + 1);
             if (!scriptRegister(post, &reg, 0)) {
@@ -339,16 +383,18 @@ static bool operation(struct Post* post, const uint8_t* p)
                 io->write(ctx, dword(p + 5), io->read(ctx, dword(p + 1)));
             }
             break;
-        case 0x5f: // COPY_NV_REG
-            if (!validReg(dword(p + 1)) || !validReg(dword(p + 14))) {
+        case 0x5f: { // COPY_NV_REG
+            uint32_t src = dword(p + 1);
+            uint32_t reg = dword(p + 14);
+            if (!scriptRegister(post, &src, 0) || !scriptRegister(post, &reg, 0)) {
                 return false;
             }
             if (active) {
-                uint32_t data = shift(io->read(ctx, dword(p + 1)), p[5]) & dword(p + 6);
-                uint32_t reg = dword(p + 14);
+                uint32_t data = shift(io->read(ctx, src), p[5]) & dword(p + 6);
                 io->write(ctx, reg, (io->read(ctx, reg) & dword(p + 18)) | (data ^ dword(p + 10)));
             }
             break;
+        }
         case 0x37: // COPY to an indexed VGA register
             if (!indexedPort(word(p + 7)) || !validReg(dword(p + 1))) {
                 return false;
@@ -424,6 +470,26 @@ static bool walk(struct Post* post, unsigned* pc, unsigned depth, bool repeat)
         }
         *pc += bytes;
 
+        if (post->gm206) {
+            switch (*p) {
+                case 0x47:
+                case 0x48:
+                case 0x52:
+                case 0x56:
+                case 0x58:
+                case 0x5b:
+                case 0x5f:
+                case 0x6e:
+                case 0x71:
+                case 0x72:
+                case 0x74:
+                case 0x75:
+                case 0x7a:
+                    break;
+                default:
+                    return false;
+            }
+        }
         if (post->tmds && *p != 0x58 && *p != 0x5b && *p != 0x6e && *p != 0x71) {
             return false;
         }
@@ -476,7 +542,7 @@ static bool bootScripts(struct Post* post)
     return true;
 }
 
-bool runG84Post(const uint8_t* image, unsigned size, unsigned strap, const struct G84PostIo* io, unsigned* failure)
+bool runG84Post(const uint8_t* image, unsigned size, unsigned strap, const struct NvidiaPostIo* io, unsigned* failure)
 {
     struct Post post = {.image = image, .size = size};
     bool ok = describeG84Init(image, size, strap, &post.init) && bootScripts(&post);
@@ -495,27 +561,51 @@ bool runG84Post(const uint8_t* image, unsigned size, unsigned strap, const struc
     return ok;
 }
 
-bool runG84TmdsScript(const uint8_t* image, unsigned size, unsigned script, unsigned sor, const struct G84PostIo* io)
+static bool runTmdsScript(struct Post* post, unsigned script, const struct NvidiaPostIo* io)
 {
-    if (!image || sor > 3 || (io && (!io->read || !io->write))) {
-        return false;
-    }
     if (!script) {
         return true;
     }
 
-    struct Post post = {.image = image, .size = size, .budget = 65536, .enabled = true, .tmds = true, .sor = sor};
+    post->budget = 65536;
+    post->enabled = true;
     unsigned pc = script;
-    if (!walk(&post, &pc, 0, false)) {
+    if (!walk(post, &pc, 0, false)) {
         return false;
     }
-    if (io) {
-        post.io = io;
-        post.budget = 65536;
-        pc = script;
-        return walk(&post, &pc, 0, false);
+    if (!io) {
+        return true;
     }
-    return true;
+
+    post->io = io;
+    post->enabled = true;
+    post->budget = 65536;
+    pc = script;
+    return walk(post, &pc, 0, false);
+}
+
+bool runG84TmdsScript(const uint8_t* image, unsigned size, unsigned script, unsigned sor, const struct NvidiaPostIo* io)
+{
+    if (!image || sor > 3 || (io && (!io->read || !io->write))) {
+        return false;
+    }
+
+    struct Post post = {.image = image, .size = size, .tmds = true, .sor = sor};
+    return runTmdsScript(&post, script, io);
+}
+
+bool runGm206TmdsScript(const uint8_t* image, unsigned size, unsigned script,
+    const struct Gm206ScriptTarget* target, const struct NvidiaPostIo* io)
+{
+    if (!image || !target || target->head >= NVIDIA_MAX_HEADS || target->sor >= GM206_MAX_SORS ||
+        target->link < 1 || target->link > 2 ||
+        (target->conditions && (target->conditions > UINT16_MAX || target->conditions >= size)) ||
+        (io && (!io->read || !io->write || !io->read_byte || !io->write_byte || !io->delay))) {
+        return false;
+    }
+
+    struct Post post = {.image = image, .size = size, .init.conditions = target->conditions, .gm206 = target};
+    return runTmdsScript(&post, script, io);
 }
 
 bool findNvidiaTmdsScripts(const uint8_t* image, unsigned size, unsigned table, unsigned pads,

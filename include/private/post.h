@@ -3,7 +3,7 @@
 #include "g84.h"
 
 /* Operations on the owned GPU. VGA ports refer to its local VGA aperture. */
-struct G84PostIo {
+struct NvidiaPostIo {
     void* context;
     uint32_t (*read)(void* context, uint32_t reg);
     void (*write)(void* context, uint32_t reg, uint32_t value);
@@ -14,7 +14,7 @@ struct G84PostIo {
 };
 
 /* NV50 devinit inspects CR00 and CR1A before deciding whether to POST. */
-bool readG84BootCrtc(const struct G84PostIo* io, uint8_t* cr00, uint8_t* cr1a);
+bool readG84BootCrtc(const struct NvidiaPostIo* io, uint8_t* cr00, uint8_t* cr1a);
 
 struct NvidiaTmdsScripts {
     unsigned init, off[2], on[2];
@@ -26,7 +26,17 @@ bool findNvidiaTmdsScripts(const uint8_t* image, unsigned size, unsigned table, 
     unsigned links, unsigned head, uint32_t hz, struct NvidiaTmdsScripts* scripts);
 bool findG84TmdsScripts(const uint8_t* image, unsigned size, unsigned table, const struct G84Output* output,
     unsigned head, uint32_t hz, struct NvidiaTmdsScripts* scripts);
-bool runG84TmdsScript(const uint8_t* image, unsigned size, unsigned script, unsigned sor, const struct G84PostIo* io);
+bool runG84TmdsScript(const uint8_t* image, unsigned size, unsigned script, unsigned sor, const struct NvidiaPostIo* io);
+
+struct Gm206ScriptTarget {
+    unsigned head, sor, link;
+    unsigned conditions;
+};
+
+// Validate the full call tree before doing I/O. Pass NULL for a read-only
+// preflight of a script from the board's legacy VBIOS.
+bool runGm206TmdsScript(const uint8_t* image, unsigned size, unsigned script,
+    const struct Gm206ScriptTarget* target, const struct NvidiaPostIo* io);
 
 /* With no I/O backend, validate all boot paths without accessing the GPU. */
-bool runG84Post(const uint8_t* image, unsigned size, unsigned strap, const struct G84PostIo* io, unsigned* failure);
+bool runG84Post(const uint8_t* image, unsigned size, unsigned strap, const struct NvidiaPostIo* io, unsigned* failure);

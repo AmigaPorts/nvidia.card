@@ -87,7 +87,7 @@ static void delay(void* context, unsigned us)
     event(context, 'D', 0, us);
 }
 
-static void testVga(uint8_t* image, unsigned size, const struct G84PostIo* io, struct Bus* bus)
+static void testVga(uint8_t* image, unsigned size, const struct NvidiaPostIo* io, struct Bus* bus)
 {
     bus->selector = 0x88;
     bus->cr[0] = 0x5f;
@@ -123,7 +123,7 @@ static void testVga(uint8_t* image, unsigned size, const struct G84PostIo* io, s
     bus->trace = false;
 }
 
-static void testBootClock(const struct G84PostIo* io, struct Bus* bus)
+static void testBootClock(const struct NvidiaPostIo* io, struct Bus* bus)
 {
     uint8_t image[256] = {0};
     const uint8_t bit[] = {0xff, 0xb8, 'B', 'I', 'T', 0, 0, 1, 12, 6, 3, 0};
@@ -171,7 +171,7 @@ static void testBootClock(const struct G84PostIo* io, struct Bus* bus)
     assert(failure == 89 && bus->writes == 0);
 }
 
-static void testGpio(uint8_t* image, unsigned size, const struct G84PostIo* io, struct Bus* bus)
+static void testGpio(uint8_t* image, unsigned size, const struct NvidiaPostIo* io, struct Bus* bus)
 {
     // Two active lines use different register banks. The middle entry is unused.
     const uint8_t table[] = {0x40, 4, 3, 4, 7, 1, 0, 0x1c, 8, 0xff, 0, 0, 31, 2, 0, 0x63};
@@ -292,7 +292,7 @@ static void testTmds(void)
         0,
         0x71};
     struct Bus bus = {0};
-    struct G84PostIo io = {.context = &bus, .read = readReg, .write = writeReg};
+    struct NvidiaPostIo io = {.context = &bus, .read = readReg, .write = writeReg};
     for (unsigned sor = 0; sor < 2; ++sor) {
         struct G84Output out = {.sor = sor, .heads = 3, .link = 3};
         struct NvidiaTmdsScripts scripts;
@@ -334,11 +334,45 @@ static void testTmds(void)
     assert(!runG84TmdsScript(image, sizeof(image), 90, 0, &io) && bus.writes == writes);
 }
 
+static void testGm206Tmds(void)
+{
+    uint8_t image[] = {
+        [4] = 0x75, 0,                                // CONDITION
+        0x48, 0, 0x66, 0x61, 0x80, 3, 0, 0, 0,       // OR_REG relative to the head
+        0x72,                                         // RESUME
+        0x5b, 32, 0, 0x71,                            // CALL, DONE
+        [32] = 0x47, 0, 0xc1, 0x61, 0x60, 1, 0, 0, 0, // ANDN_REG relative to SOR and link
+        0x52, 0x9d, 0xdf, 0x20, 0x71,
+        [64] = 0, 0xc1, 0x61, 0x40, 4, 0, 0, 0, 4, 0, 0, 0};
+    struct Bus bus = {0};
+    struct NvidiaPostIo io = {&bus, readReg, writeReg, readByte, writeByte, delay, &bus};
+    struct Gm206ScriptTarget target = {.head = 2, .sor = 1, .link = 2, .conditions = 64};
+
+    writeReg(&bus, 0x61c900, 4);
+    writeReg(&bus, 0x61c980, 7);
+    unsigned writes = bus.writes;
+    assert(runGm206TmdsScript(image, sizeof(image), 4, &target, NULL));
+    assert(bus.writes == writes);
+    assert(runGm206TmdsScript(image, sizeof(image), 4, &target, &io));
+    assert(readReg(&bus, 0x617600) == 3 && readReg(&bus, 0x61c980) == 6);
+    assert(bus.cr[0x9d] == 0x20 && readReg(&bus, 0x616600) == 0);
+
+    writeReg(&bus, 0x61c900, 0);
+    writeReg(&bus, 0x617600, 0);
+    assert(runGm206TmdsScript(image, sizeof(image), 4, &target, &io));
+    assert(readReg(&bus, 0x617600) == 0);
+    writes = bus.writes;
+    image[36] = 0x20; // Link-relative register access requires a transmitter.
+    assert(!runGm206TmdsScript(image, sizeof(image), 4, &target, &io));
+    assert(bus.writes == writes);
+}
+
 int main(int argc, char** argv)
 {
+    testGm206Tmds();
     testTmds();
     struct Bus bus = {0};
-    struct G84PostIo io = {&bus, readReg, writeReg, readByte, writeByte, delay, &bus};
+    struct NvidiaPostIo io = {&bus, readReg, writeReg, readByte, writeByte, delay, &bus};
     unsigned failure = 0;
     /* BIT I/M directory, script table, MMIO condition, main, subroutine and final script. */
     uint8_t image[192] = {

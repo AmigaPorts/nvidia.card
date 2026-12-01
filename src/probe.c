@@ -176,6 +176,44 @@ static BOOL saveSnapshot(struct ExecBase* SysBase, struct DosLibrary* DOSBase, C
     return saved;
 }
 
+static void reportTmdsScripts(struct DosLibrary* DOSBase, struct Gm206HdmiIo* io, const struct Gm206Hdmi* port,
+    const uint8_t* image, unsigned image_size, uint32_t hz)
+{
+    struct NvidiaDisplay display;
+    if (readGm206Display(&io->registers, &display) != NVIDIA_DISPLAY_OK || !(display.head_mask & port->heads)) {
+        return;
+    }
+
+    struct Gm206DisplayDirectory directory;
+    struct NvidiaTmdsScripts scripts;
+    unsigned head = __builtin_ctz(display.head_mask & port->heads);
+    if (!readGm206DisplayDirectory(image, image_size, &directory) ||
+        !findNvidiaTmdsScripts(image, directory.legacy_size, directory.table, port->pads, port->links, head, hz, &scripts)) {
+        PutStr("  No matching TMDS firmware configuration for this timing.\n");
+        return;
+    }
+
+    Printf((CONST_STRPTR) "  Head %lu TMDS firmware scripts: attach %04lx/%04lx, detach %04lx/%04lx.\n",
+        (ULONG)head, (ULONG)scripts.on[0], (ULONG)scripts.on[1], (ULONG)scripts.off[0], (ULONG)scripts.off[1]);
+    const unsigned steps[] = {scripts.init, scripts.on[0], scripts.on[1], scripts.off[0], scripts.off[1]};
+    for (unsigned sor = 0; sor < GM206_MAX_SORS; ++sor) {
+        if (!(display.sor_mask & (1u << sor))) {
+            continue;
+        }
+        struct Gm206ScriptTarget target = {.head = head, .sor = sor,
+            .link = port->links == 2 ? 2 : 1, .conditions = directory.conditions};
+        for (unsigned i = 0; i < sizeof(steps) / sizeof(*steps); ++i) {
+            if (!runGm206TmdsScript(image, directory.legacy_size, steps[i], &target, NULL)) {
+                Printf((CONST_STRPTR) "  Unsupported TMDS script %04lx on SOR %lu.\n", (ULONG)steps[i], (ULONG)sor);
+                return;
+            }
+        }
+    }
+    if (display.sor_mask) {
+        PutStr("  TMDS firmware scripts validated.\n");
+    }
+}
+
 static LONG probeMonitor(struct ExecBase* SysBase, struct DosLibrary* DOSBase, struct Gm206HdmiIo* io,
     const struct Gm206Hdmi* port, const uint8_t* image, unsigned image_size, CONST_STRPTR* path)
 {
@@ -211,16 +249,7 @@ static LONG probeMonitor(struct ExecBase* SysBase, struct DosLibrary* DOSBase, s
         Printf((CONST_STRPTR) "  First detailed timing %lux%lu at %lu kHz.\n",
             base[56] | ((ULONG)(base[58] & 0xf0) << 4), base[59] | ((ULONG)(base[61] & 0xf0) << 4), clock_khz);
 
-        unsigned table, legacy_size;
-        unsigned head = __builtin_ctz((unsigned)port->heads);
-        struct NvidiaTmdsScripts scripts;
-        if (readGm206DisplayDirectory(image, image_size, &table, &legacy_size) &&
-            findNvidiaTmdsScripts(image, legacy_size, table, port->pads, port->links, head, clock_khz * 1000, &scripts)) {
-            Printf((CONST_STRPTR) "  Head %lu TMDS firmware scripts: attach %04lx/%04lx, detach %04lx/%04lx.\n",
-                (ULONG)head, (ULONG)scripts.on[0], (ULONG)scripts.on[1], (ULONG)scripts.off[0], (ULONG)scripts.off[1]);
-        } else {
-            PutStr("  No matching TMDS firmware configuration for this timing.\n");
-        }
+        reportTmdsScripts(DOSBase, io, port, image, image_size, clock_khz * 1000);
     }
 
     ULONG size = (base[126] + 1u) * sizeof(base);
@@ -428,7 +457,7 @@ static LONG probe(struct ExecBase* SysBase)
             if (device == 0x0402) {
                 if (enable_decode && registers.size >= 0x6013d6 &&
                     ((registers.read32(registers.context, 0) >> 20) & 0x1ff) == 0x84) {
-                    struct G84PostIo io = {
+                    struct NvidiaPostIo io = {
                         .context = state, .read_byte = readNvidiaByte, .write_byte = writeNvidiaByte};
                     uint8_t horizontal, repaint;
                     if (readG84BootCrtc(&io, &horizontal, &repaint)) {

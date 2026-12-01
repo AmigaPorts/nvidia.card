@@ -286,7 +286,7 @@ static void setPixelClock(struct G84Card* card)
 static BOOL transmitterScript(struct G84Card* card, unsigned script)
 {
     struct NvidiaRegisters regs = nvidiaRegisterAccess(&card->pci);
-    struct G84PostIo io = {.context = regs.context, .read = regs.read32, .write = writeNvidiaRegister};
+    struct NvidiaPostIo io = {.context = regs.context, .read = regs.read32, .write = writeNvidiaRegister};
     return runG84TmdsScript(card->bios, card->bios_size, script, card->output.sor, &io);
 }
 
