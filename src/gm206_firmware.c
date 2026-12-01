@@ -144,7 +144,14 @@ bool readGm206DisplayDirectory(const uint8_t* image, unsigned size, struct Gm206
     if (conditions > part.size - 12) {
         return false;
     }
-    *directory = (struct Gm206DisplayDirectory){.table = offset, .legacy_size = part.size, .conditions = conditions};
+    entry = bitData(&layout, bit, 'C', 1, 10);
+    uint32_t pll = entry ? read16(entry + 8) : 0;
+    if (!entry) {
+        entry = bitData(&layout, bit, 'C', 2, 4);
+        pll = entry ? read32(entry) : 0;
+    }
+    *directory = (struct Gm206DisplayDirectory){.table = offset, .legacy_size = part.size,
+        .conditions = conditions, .pll_table = pll};
     return true;
 }
 

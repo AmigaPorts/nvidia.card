@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "g84.h"
+#include "gm206.h"
 #include <assert.h>
 #include <string.h>
 
@@ -10,8 +11,36 @@ static void put32(uint8_t* p, uint32_t value)
     }
 }
 
+static void testGm206Clock(void)
+{
+    uint8_t image[64] = {[4] = 0x40, 4, 11, 1, 0x81, 32, 0};
+    put32(image + 11, 0x614940);
+    image[17] = 27;
+    uint8_t* limits = image + 32;
+    put32(limits, 1200u << 16 | 600);
+    put32(limits + 4, 75u << 16 | 25);
+    put32(limits + 8, 0xff08ff01);
+    limits[12] = 1;
+    limits[13] = 63;
+
+    struct Gm206PixelClock clock;
+    assert(calculateGm206PixelClock(image, sizeof(image), 4, 1, 148500000, &clock));
+    assert(clock.reg == 0x614940 && clock.hz == 148500000 && clock.m == 1 && clock.n == 43 &&
+        clock.p == 8 && clock.fraction == 4096);
+    assert(calculateGm206PixelClock(image, sizeof(image), 4, 1, 146250000, &clock));
+    assert(clock.n == 42 && clock.p == 8 && clock.fraction == 6827 && clock.hz == 146250137);
+    assert(!calculateGm206PixelClock(image, sizeof(image), 4, 1, 0, &clock));
+    assert(!calculateGm206PixelClock(image, sizeof(image), 4, 0, 148500000, &clock));
+    assert(!calculateGm206PixelClock(image, sizeof(image), 4, 1, 1000000, &clock));
+    assert(!calculateGm206PixelClock(image, 45, 4, 1, 148500000, &clock));
+    image[11] = 0;
+    assert(!calculateGm206PixelClock(image, sizeof(image), 4, 1, 148500000, &clock));
+    assert(clock.hz == 146250137);
+}
+
 int main(void)
 {
+    testGm206Clock();
     uint8_t image[80] = {0};
     uint8_t* table = image + 6;
     table[0] = 0x21;

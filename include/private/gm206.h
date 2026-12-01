@@ -90,6 +90,18 @@ struct Gm206HdmiIo {
     void (*delay)(void* timer, unsigned microseconds);
 };
 
+struct Gm206PixelClock {
+    uint32_t reg, hz;
+    uint8_t m, n, p;
+    uint16_t fraction;
+};
+
+bool calculateGm206PixelClock(const uint8_t* image, unsigned size, unsigned table,
+    unsigned head, uint32_t hz, struct Gm206PixelClock* clock);
+
+// Called for this head during the display supervisor's pixel-clock phase.
+bool programGm206PixelClock(const struct Gm206HdmiIo* io, unsigned head, const struct Gm206PixelClock* clock);
+
 // Exclusive PCI owner only. Bind an idle transmitter while preparing a mode;
 // enabling the head and powering the output are separate operations.
 struct Gm206PadBinding {

@@ -193,6 +193,14 @@ static void reportTmdsScripts(struct DosLibrary* DOSBase, struct Gm206HdmiIo* io
         return;
     }
 
+    struct Gm206PixelClock clock;
+    if (calculateGm206PixelClock(image, directory.legacy_size, directory.pll_table, head, hz, &clock)) {
+        Printf((CONST_STRPTR) "  Head %lu VPLL resolves %lu Hz to %lu Hz (M %lu N %lu P %lu fraction %lu).\n",
+            (ULONG)head, (ULONG)hz, (ULONG)clock.hz, (ULONG)clock.m, (ULONG)clock.n, (ULONG)clock.p, (ULONG)clock.fraction);
+    } else {
+        PutStr("  No matching VPLL configuration for this timing.\n");
+    }
+
     Printf((CONST_STRPTR) "  Head %lu TMDS firmware scripts: attach %04lx/%04lx, detach %04lx/%04lx.\n",
         (ULONG)head, (ULONG)scripts.on[0], (ULONG)scripts.on[1], (ULONG)scripts.off[0], (ULONG)scripts.off[1]);
     const unsigned steps[] = {scripts.init, scripts.on[0], scripts.on[1], scripts.off[0], scripts.off[1]};

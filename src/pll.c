@@ -24,9 +24,12 @@
  * SOFTWARE.
  *
  * NV50 register encoding: Nouveau devinit/nv50.c, Copyright 2013 Red Hat Inc.
+ * GM206 fractional PLL encoding: Nouveau clk/pllgt215.c and devinit/gf100.c,
+ * Copyright 2010, 2013 Red Hat Inc., MIT.
  * See COPYING.MIT.
  */
 #include "g84.h"
+#include "gm206.h"
 #include <stddef.h>
 
 static unsigned u16le(const uint8_t* data)
@@ -37,6 +40,104 @@ static unsigned u16le(const uint8_t* data)
 static uint32_t u32le(const uint8_t* data)
 {
     return u16le(data) | (uint32_t)u16le(data + 2) << 16;
+}
+
+static uint32_t gm206HeadPll(unsigned head)
+{
+    return 0x614140 + head * 0x800;
+}
+
+bool calculateGm206PixelClock(const uint8_t* image, unsigned size, unsigned table,
+    unsigned head, uint32_t hz, struct Gm206PixelClock* clock)
+{
+    if (!image || !clock || !hz || head >= NVIDIA_MAX_HEADS || !table || table > size || size - table < 4) {
+        return false;
+    }
+    const uint8_t* header = image + table;
+    if (header[0] != 0x40 || header[1] < 4 || header[2] < 11 ||
+        header[1] + (unsigned)header[2] * header[3] > size - table) {
+        return false;
+    }
+
+    const uint8_t* entry = header + header[1];
+    unsigned i;
+    for (i = 0; i < header[3]; ++i, entry += header[2]) {
+        if (entry[0] == 0x80 + head) {
+            break;
+        }
+    }
+    if (i == header[3] || u32le(entry + 3) != gm206HeadPll(head)) {
+        return false;
+    }
+
+    unsigned offset = u16le(entry + 1);
+    if (!offset || offset > size || size - offset < 14) {
+        return false;
+    }
+    const uint8_t* limits = image + offset;
+    uint64_t ref = (uint64_t)u16le(entry + 9) * 1000000;
+    uint64_t min_vco = (uint64_t)u16le(limits) * 1000000;
+    uint64_t max_vco = (uint64_t)u16le(limits + 2) * 1000000;
+    uint64_t min_input = (uint64_t)u16le(limits + 4) * 1000000;
+    uint64_t max_input = (uint64_t)u16le(limits + 6) * 1000000;
+    if (!ref || !min_input || min_input > max_input || !min_vco || min_vco > max_vco ||
+        !limits[8] || limits[8] > limits[9] || !limits[10] || limits[10] > limits[11] ||
+        !limits[12] || limits[12] > limits[13] || limits[13] > 63) {
+        return false;
+    }
+
+    // Prefer the highest permitted VCO. The feedback ratio is
+    // N + 1/2 + fraction/8192, with a linear output divider P.
+    for (unsigned p = limits[13]; p >= limits[12]; --p) {
+        uint64_t vco = (uint64_t)hz * p;
+        if (vco < min_vco || vco > max_vco) {
+            continue;
+        }
+        for (unsigned m = limits[8]; m <= limits[9]; ++m) {
+            if (ref < min_input * m || ref > max_input * m) {
+                continue;
+            }
+
+            uint64_t units = (vco * m * 8192 + ref / 2) / ref;
+            if (units < 4096) {
+                continue;
+            }
+            uint64_t n = (units - 4096) >> 13;
+            if (n < limits[10] || n > limits[11]) {
+                continue;
+            }
+
+            uint64_t actual = units * ref;
+            unsigned divisor = 8192 * m * p;
+            uint64_t rounded = (actual + divisor / 2) / divisor;
+            if (actual < min_vco * m * 8192 || actual > max_vco * m * 8192 || rounded > UINT32_MAX) {
+                continue;
+            }
+            *clock = (struct Gm206PixelClock){.reg = u32le(entry + 3), .hz = rounded,
+                .m = m, .n = n, .p = p, .fraction = (units - 4096) & 8191};
+            return true;
+        }
+    }
+    return false;
+}
+
+bool programGm206PixelClock(const struct Gm206HdmiIo* io, unsigned head, const struct Gm206PixelClock* clock)
+{
+    if (!io || !io->registers.read32 || !io->write32 || !clock || head >= NVIDIA_MAX_HEADS ||
+        clock->reg != gm206HeadPll(head) || io->registers.size < clock->reg + 0x14 ||
+        !clock->m || !clock->n || !clock->p || clock->p > 63 || clock->fraction > 8191) {
+        return false;
+    }
+
+    void* ctx = io->registers.context;
+    uint32_t control = io->registers.read32(ctx, clock->reg + 0x0c);
+    if (control == UINT32_MAX) {
+        return false;
+    }
+    io->write32(ctx, clock->reg + 0x0c, control | 0x100);
+    io->write32(ctx, clock->reg + 0x04, (uint32_t)clock->p << 16 | (uint32_t)clock->n << 8 | clock->m);
+    io->write32(ctx, clock->reg + 0x10, (uint32_t)clock->fraction << 16);
+    return true;
 }
 
 static const uint8_t* findLimits(const uint8_t* image, unsigned size, unsigned table, uint32_t reg)

@@ -37,7 +37,7 @@ bool readGm206Firmware(const uint8_t* image, unsigned size, struct Gm206Firmware
 // The display-script directory lives in the legacy image and can be read
 // independently of the PMU firmware in the later PCI ROM images.
 struct Gm206DisplayDirectory {
-    unsigned table, legacy_size, conditions;
+    unsigned table, legacy_size, conditions, pll_table;
 };
 
 bool readGm206DisplayDirectory(const uint8_t* image, unsigned size, struct Gm206DisplayDirectory* directory);
