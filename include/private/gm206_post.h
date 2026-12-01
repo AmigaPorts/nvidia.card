@@ -2,6 +2,18 @@
 #pragma once
 
 #include "gm206.h"
+#include "gm206_firmware.h"
+
+// The exclusive owner of the PMU may reset it for a new Falcon program.
+bool resetGm206Pmu(const struct Gm206HdmiIo* io);
+
+struct Gm206Preos {
+    const uint8_t* image;
+    struct Gm206PmuApplication app;
+};
+
+// Keep the checked ROM image alive for as long as the driver owns this application.
+bool startGm206Preos(const struct Gm206HdmiIo* io, const struct Gm206Preos* preos);
 
 enum Gm206ColdResult {
     GM206_COLD_READY,

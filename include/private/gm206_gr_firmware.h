@@ -21,9 +21,16 @@ struct Gm206Bootloader {
     uint32_t imem_start;
 };
 
+struct Gm206HsImage {
+    struct Gm206Blob payload, signature;
+    uint32_t signature_offset, normal_offset, normal_bytes;
+    uint32_t secure_offset, secure_bytes, data_offset, data_bytes;
+};
+
 // A guest loader owns the input buffers. Views remain valid for their lifetime.
 struct Gm206GrFirmware {
     struct Gm206Bootloader acr, fecs, gpccs;
+    struct Gm206HsImage load, unload;
     const struct Gm206Blob* files;
 };
 

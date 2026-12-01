@@ -10,6 +10,7 @@ root = Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory(prefix="nvidia-gm206-") as directory:
     for source in (
         "gm206", "gm206_2d", "gm206_ce", "gm206_vm", "gm206_hdmi", "gm206_firmware", "gm206_gr_firmware",
+        "gm206_acr", "gm206_gr",
         "gm206_vram", "gm206_channel", "gm206_output", "gm206_post", "display_mode", "g84", "devinit", "pll", "post",
     ):
         output = Path(directory) / source
@@ -17,6 +18,9 @@ with tempfile.TemporaryDirectory(prefix="nvidia-gm206-") as directory:
             os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
             "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
             "-I", str(root / "include/private"), str(root / f"src/{source}.c"),
+            *([str(root / f"src/{name}.c") for name in ("gm206", "gm206_vram", "gm206_vm", "gm206_channel",
+                "gm206_post", "gm206_rom", "gm206_firmware", "gm206_gr_firmware", "display_mode", "post",
+                "devinit", "pll")] if source == "gm206_acr" else []),
             *([str(root / "src/gm206_rom.c")] if source in ("gm206_hdmi", "gm206_firmware") else []),
             *([str(root / "src/gm206.c"), str(root / "src/gm206_rom.c"), str(root / "src/gm206_firmware.c")]
               if source == "gm206_post" else []),

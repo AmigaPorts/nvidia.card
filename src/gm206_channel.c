@@ -57,7 +57,7 @@ static bool flushVram(const struct Gm206HdmiIo* io)
     return waitReg(io, BAR_FLUSH, 2, 0);
 }
 
-static bool readWpr(const struct Gm206HdmiIo* io, uint64_t* first, uint64_t* end)
+bool readGm206Wpr(const struct Gm206HdmiIo* io, uint64_t* first, uint64_t* end)
 {
     uint32_t saved = readReg(io, WPR_SELECT);
     if (saved == UINT32_MAX) {
@@ -91,7 +91,7 @@ bool findGm206VramRange(const struct Gm206HdmiIo* io, struct Gm206VramRange owne
     struct Gm206Vram vram;
     uint64_t wpr_start, wpr_end;
     if (!owned.size || owned.size > UINT64_MAX - owned.start ||
-        !readGm206Vram(&io->registers, &vram) || !readWpr(io, &wpr_start, &wpr_end)) {
+        !readGm206Vram(&io->registers, &vram) || !readGm206Wpr(io, &wpr_start, &wpr_end)) {
         return false;
     }
 

@@ -103,7 +103,7 @@ static bool bootloader(const struct Gm206Blob* file, bool graphics, struct Gm206
     return true;
 }
 
-static bool acrImage(const struct Gm206Blob* file)
+static bool acrImage(const struct Gm206Blob* file, struct Gm206HsImage* out)
 {
     struct Container c;
     if (!readContainer(file, 32, &c)) {
@@ -144,6 +144,24 @@ static bool acrImage(const struct Gm206Blob* file)
             return false;
         }
     }
+
+    uint32_t secure = le32(l + 20);
+    uint32_t secure_bytes = le32(l + 20 + 4 * apps);
+    if (secure > UINT32_MAX - 255) {
+        return false;
+    }
+
+    *out = (struct Gm206HsImage){
+        .payload = c.data,
+        .signature = {file->bytes + le32(h + 8) + signature, sig_size},
+        .signature_offset = location,
+        .normal_offset = le32(l),
+        .normal_bytes = le32(l + 4),
+        .secure_offset = (secure + 255) & ~255u,
+        .secure_bytes = secure_bytes,
+        .data_offset = dmem,
+        .data_bytes = dmem_size,
+    };
     return true;
 }
 
@@ -181,8 +199,10 @@ enum Gm206GrFile inspectGm206GrFirmware(const struct Gm206Blob files[GM206_GR_FI
                 ok = bootloader(f, true, &parsed.gpccs);
                 break;
             case GM206_ACR_LOAD:
+                ok = acrImage(f, &parsed.load);
+                break;
             case GM206_ACR_UNLOAD:
-                ok = acrImage(f);
+                ok = acrImage(f, &parsed.unload);
                 break;
             case GM206_FECS_SIG:
             case GM206_GPCCS_SIG:

@@ -34,7 +34,7 @@ static bool waitReg(const struct Gm206HdmiIo* io, unsigned reg, uint32_t mask, u
     return false;
 }
 
-static bool resetPmu(const struct Gm206HdmiIo* io)
+bool resetGm206Pmu(const struct Gm206HdmiIo* io)
 {
     uint32_t enabled = readReg(io, PMC_ENABLE);
     if (enabled == UINT32_MAX) {
@@ -92,7 +92,7 @@ static void loadData(const struct Gm206HdmiIo* io, unsigned address, const uint8
 static bool loadApplication(const struct Gm206HdmiIo* io, const uint8_t* image, const struct Gm206PmuApplication* app,
     unsigned* data_limit)
 {
-    if (!resetPmu(io)) {
+    if (!resetGm206Pmu(io)) {
         return false;
     }
     uint32_t caps = readReg(io, PMU + 0x108);
@@ -131,6 +131,17 @@ static void execApplication(const struct Gm206HdmiIo* io, uint32_t entry)
     writeReg(io, PMU + 0x104, entry);
     writeReg(io, PMU + 0x10c, 0);
     writeReg(io, PMU + 0x100, 2);
+}
+
+bool startGm206Preos(const struct Gm206HdmiIo* io, const struct Gm206Preos* preos)
+{
+    unsigned limit;
+    if (!loadApplication(io, preos->image, &preos->app, &limit)) {
+        return false;
+    }
+
+    execApplication(io, preos->app.entry);
+    return true;
 }
 
 static bool dmemPointer(const struct Gm206HdmiIo* io, unsigned base, unsigned offset, unsigned limit, unsigned* result)
@@ -181,10 +192,10 @@ enum Gm206ColdResult postGm206(const struct Gm206HdmiIo* io,
         return GM206_COLD_TIMEOUT;
     }
     if (fw.has_preos) {
-        if (!loadApplication(io, image, &fw.preos, &limit)) {
+        struct Gm206Preos preos = {image, fw.preos};
+        if (!startGm206Preos(io, &preos)) {
             return GM206_COLD_PREOS;
         }
-        execApplication(io, fw.preos.entry);
     }
     return GM206_COLD_READY;
 }

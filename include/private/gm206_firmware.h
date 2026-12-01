@@ -41,3 +41,11 @@ struct Gm206DisplayDirectory {
 };
 
 bool readGm206DisplayDirectory(const uint8_t* image, unsigned size, struct Gm206DisplayDirectory* directory);
+
+// Optional BIT P v2 graphics controls, followed by one common array of values.
+struct Gm206GrConfig {
+    uint32_t offset;
+    uint8_t controls, values;
+};
+
+bool readGm206GrConfig(const uint8_t* image, unsigned size, struct Gm206GrConfig* config);

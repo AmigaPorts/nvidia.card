@@ -265,6 +265,12 @@ int main(int argc, char** argv)
         initPmu(&pmu, physical, size);
         assert(run(&pmu, physical, size) == GM206_COLD_READY);
         assert(pmu.starts == 1u + pmu.fw.has_preos);
+        if (pmu.fw.has_preos) {
+            const struct Gm206HdmiIo io = {{&pmu, PMU + 0x1c8, readReg}, writeReg, &pmu, delay};
+            const struct Gm206Preos preos = {physical, pmu.fw.preos};
+            assert(startGm206Preos(&io, &preos));
+            assert(pmu.starts == 3 && pmu.entry == pmu.fw.preos.entry);
+        }
         free(physical);
     }
     return 0;

@@ -120,6 +120,39 @@ static bool initRange(const struct RomLayout* layout, const uint8_t* entry, stru
     return (!range->size || pointer) && resolve(layout, pointer, range->size, &range->offset);
 }
 
+// Nouveau bios/P0260.c, version 0x10. The optional table may be in the
+// legacy image or the separate data image following the EFI ROM.
+bool readGm206GrConfig(const uint8_t* image, unsigned size, struct Gm206GrConfig* config)
+{
+    struct RomLayout layout = {0};
+    if (!image || !config || !romLayout(image, size, &layout)) {
+        return false;
+    }
+
+    const uint8_t* bit = bitHeader(&layout);
+    if (!bit) {
+        return false;
+    }
+    const uint8_t* power = bitData(&layout, bit, 'P', 2, 0x64);
+    uint32_t pointer = power ? read32(power + 0x60) : 0;
+    if (!pointer) {
+        *config = (struct Gm206GrConfig){0};
+        return true;
+    }
+
+    uint32_t offset;
+    if (!resolve(&layout, pointer, 4, &offset)) {
+        return false;
+    }
+    const uint8_t* table = image + offset;
+    unsigned bytes = table[1] + 4u * (table[2] + table[3]);
+    if (table[0] != 0x10 || table[1] < 4 || !resolve(&layout, pointer, bytes, &offset)) {
+        return false;
+    }
+    *config = (struct Gm206GrConfig){offset + table[1], table[2], table[3]};
+    return true;
+}
+
 bool readGm206DisplayDirectory(const uint8_t* image, unsigned size, struct Gm206DisplayDirectory* directory)
 {
     struct Gm206RomPart part;
