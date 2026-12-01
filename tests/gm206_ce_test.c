@@ -14,12 +14,17 @@ struct Gpu {
     unsigned launches;
     bool fetch_only;
     bool block_reset;
+    unsigned flush_busy_reads, sleeps;
 };
 
 static uint32_t rd(void* context, uint32_t n)
 {
     struct Gpu* gpu = context;
     assert(!(n & 3) && n <= BAR0 - 4);
+    if (n == 0x70000 && gpu->flush_busy_reads) {
+        --gpu->flush_busy_reads;
+        return 2;
+    }
     return gpu->regs[n / 4];
 }
 
@@ -146,13 +151,15 @@ static void store(void* context, uint32_t off, uint32_t v)
     assert(!(off & 3) && off <= BAR1 - 4);
     gpu->vram[off / 4] = v;
     if (off == USERD + 0x8c && rd(gpu, 0x800000) & 0x80000000u) {
+        assert(!gpu->flush_busy_reads);
         consume(gpu, v);
     }
 }
 
 static void delay(void* context, unsigned us)
 {
-    (void)context;
+    struct Gpu* gpu = context;
+    ++gpu->sleeps;
     assert(us == 100);
 }
 
@@ -216,7 +223,7 @@ int main(void)
     checkFencePoll(4, 3, 0);   // Fence becomes visible before GP_GET.
     checkFencePoll(17, 3, 2);  // A delayed job returns to the timer poll.
 
-    struct Gpu gpu = {calloc(BAR0 / 4, 4), calloc(BAR1 / 4, 4), 0, 0, false, false};
+    struct Gpu gpu = {.regs = calloc(BAR0 / 4, 4), .vram = calloc(BAR1 / 4, 4)};
     assert(gpu.regs && gpu.vram);
     const struct Gm206HdmiIo io = {{&gpu, BAR0, rd}, wr, &gpu, delay};
     const struct Gm206Memory mem = {{&gpu, BAR1, load}, store};
@@ -276,8 +283,11 @@ int main(void)
         }
     }
     assert(gpu.launches == 17);
+    unsigned sleeps = gpu.sleeps;
     for (unsigned i = 0; i < 513; ++i) {
+        gpu.flush_busy_reads = i == 0 ? 17 : 3;
         assert(copyGm206Ce(&ce, &surf, &surf, (struct Gm206Rect){0, 0, 1, 1}, 25, 30) == GM206_COMPLETED);
+        assert(gpu.sleeps == sleeps + 1);
     }
     assert(ce.queue.put == 10 && gpu.launches == 530);
     struct Gm206Surface large = {PIXELS, drawable.size, 4096, 1024, 600, GM206_A8R8G8B8};

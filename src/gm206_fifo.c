@@ -37,7 +37,9 @@ static void store(const struct Gm206Fifo* f, unsigned offset, uint32_t value)
 
 static bool waitClear(const struct Gm206Fifo* f, unsigned n, uint32_t bits)
 {
-    for (unsigned i = 0; i < 20000; ++i) {
+    // Posted command writes usually drain within a few PCI reads.
+    unsigned fast_polls = n == BAR_FLUSH ? 16 : 0;
+    for (unsigned i = 0; i < fast_polls + 20000; ++i) {
         uint32_t v = reg(f, n);
         if (v == UINT32_MAX) {
             break;
@@ -45,7 +47,9 @@ static bool waitClear(const struct Gm206Fifo* f, unsigned n, uint32_t bits)
         if (!(v & bits)) {
             return true;
         }
-        f->io.delay(f->io.timer, 100);
+        if (i >= fast_polls) {
+            f->io.delay(f->io.timer, 100);
+        }
     }
     return false;
 }
