@@ -1,13 +1,21 @@
 # nvidia.card
 
-Picasso96 driver for the GeForce 8600 GT (G84, `10de:0402`) on AmigaOS 3.x.
-The driver supports digital DVI and linear RGB565 and 32-bit modes on a board with
-initialized video memory. Picasso96 currently supplies software drawing. DVI output
-on the PowerEdge R230 is still under test.
+Picasso96 driver for AmigaOS 3.x. Both cards support RGB565 and 32-bit BGRA
+display modes, hardware rectangle fills and copies, and textured 3D rendering.
 
-Install `nvidia.card` in `LIBS:Picasso96/`. The Picasso96 monitor tooltype is
-`BOARDTYPE=nvidia`. Requires Picasso96 and `pcie.library` 2.0 or later.
-The included `NvidiaInfo` command reports the GPU and firmware output routing.
+| Card | PCI ID | Supported output |
+|---|---|---|
+| GeForce 8600 GT (G84) | `10de:0402` | Digital DVI |
+| GeForce GTX 960 (GM206) | `10de:1401` | HDMI, including 1920×1080 |
+
+Install `nvidia.card` in `LIBS:Picasso96/` and set `BOARDTYPE=nvidia` in the
+Picasso96 monitor tooltypes. Requires Picasso96 and `pcie.library` 2.0 or
+later. Use `NvidiaInfo` to inspect the card and its output routing.
+
+For textured 3D, install `minigl.library` in `LIBS:`. The GTX 960 fetches
+vertices by DMA and accelerates overlapping framebuffer copies for scrolling.
+For GTX 960 3D, copy `acr/` and `gr/` from the `linux-firmware`
+package's `nvidia/gm206/` directory into `DEVS:Firmware/nvidia/gm206/`.
 
 ## Building
 
