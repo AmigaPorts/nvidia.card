@@ -132,7 +132,7 @@ static void testMixedBatch(void)
         .count = 6, .min_index = 0, .max_index = 3, .vertex_id_base = -2};
     const int32_t bias[] = {41, -2, 0};
 
-    uint32_t expected[1024], packet[1024], individual[256];
+    uint32_t expected[GM206_GR_PUSH_WORDS], packet[GM206_GR_PUSH_WORDS], individual[256];
     size_t body = 0;
     for (unsigned i = 0; i < 3; ++i) {
         struct VertexBases bases = {0};
@@ -149,7 +149,7 @@ static void testMixedBatch(void)
         }
     }
 
-    for (unsigned capacity = 0; capacity <= 1025; ++capacity) {
+    for (unsigned capacity = 0; capacity <= GM206_GR_PUSH_WORDS + 1; ++capacity) {
         memset(packet, 0xa5, sizeof(packet));
         struct Gm206DrawBatch batch = {.words = packet, .capacity = capacity,
             .fence = UINT64_C(0x310000000), .sequence = 17};
@@ -167,7 +167,7 @@ static void testMixedBatch(void)
         }
 
         assert(!memcmp(packet, expected, batch.used * sizeof(*packet)));
-        if (capacity >= body + 7 && capacity <= 1024) {
+        if (capacity >= body + 7 && capacity <= GM206_GR_PUSH_WORDS) {
             assert(batch.used == body && finishGm206DrawBatch(&batch) == body + 7);
             assert(!memcmp(packet, expected, batch.used * sizeof(*packet)));
             assert(!finishGm206DrawBatch(&batch));
@@ -176,9 +176,52 @@ static void testMixedBatch(void)
         } else {
             assert(batch.used < body);
         }
-        for (size_t j = batch.used; j < 1024; ++j) {
+        for (size_t j = batch.used; j < GM206_GR_PUSH_WORDS; ++j) {
             assert(packet[j] == 0xa5a5a5a5);
         }
+    }
+}
+
+static void testEightIndexed(void)
+{
+    uint32_t program[88], reference[GM206_GR_PUSH_WORDS], guarded[GM206_GR_PUSH_WORDS + 2];
+    uint32_t single[256];
+    const uint32_t guard = 0xcafefeed;
+    const struct Gm206IndexBuffer index = {.address = 0x200000, .bytes = 12, .element_bytes = 2,
+        .count = 6, .min_index = 0, .max_index = 3, .vertex_id_base = -2};
+    struct Gm206GrState state = {.indices = &index, .program_binding = program,
+        .program_words = sizeof(program) / sizeof(*program), .program_stride = 16, .primitive = 4};
+    size_t body = 0;
+
+    for (unsigned capacity = 1024; capacity <= GM206_GR_PUSH_WORDS; capacity += 1024) {
+        struct Gm206DrawBatch batch = {.words = guarded + 1, .capacity = capacity,
+            .fence = UINT64_C(0x310000000), .sequence = 17};
+        guarded[0] = guarded[capacity + 1] = guard;
+        body = 0;
+        unsigned member;
+        for (member = 0; member < 8; ++member) {
+            for (unsigned j = 0; j < state.program_words; j += 2) {
+                program[j] = binding[0];
+                program[j + 1] = member * 100 + j;
+            }
+            size_t n = encode(&state, 4, single, sizeof(single) / sizeof(*single));
+            assert(n > 7 && n <= sizeof(single) / sizeof(*single));
+            bool ok = appendGm206Draw(&batch, &surface, rect, &state, viewport,
+                UINT64_C(0x110000000), UINT64_C(0x1ffffffc0), 4);
+            if (!ok) {
+                assert(batch.used == body && capacity == 1024 && member > 0);
+                break;
+            }
+            memcpy(reference + body, single, (n - 7) * sizeof(*single));
+            body += n - 7;
+            memcpy(reference + body, single + n - 7, 7 * sizeof(*single));
+        }
+        assert((member == 8) == (capacity == GM206_GR_PUSH_WORDS));
+        assert(finishGm206DrawBatch(&batch) == body + 7);
+        assert(!memcmp(reference, guarded + 1, batch.used * sizeof(*guarded)));
+        assert(guarded[0] == guard && guarded[capacity + 1] == guard);
+        printf("Indexed packet with %u command words accepted %u/8 members, %zu words used.\n",
+            capacity, member, batch.used);
     }
 }
 
@@ -219,6 +262,7 @@ int main(void)
 
     b.element_bytes = 2;
     testMixedBatch();
+    testEightIndexed();
     testBounds(&state, &b);
     state.indices = &b;
     b.address = (UINT64_C(1) << 40) - 24;

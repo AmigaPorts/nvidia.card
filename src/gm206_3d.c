@@ -512,7 +512,7 @@ bool appendGm206Draw(struct Gm206DrawBatch* batch, const struct Gm206Surface* su
     struct Gm206Rect rect, const struct Gm206GrState* state, const uint32_t viewport[6],
     uint64_t programs, uint64_t vertices, unsigned count)
 {
-    if (!batch || !batch->words || batch->sealed || batch->capacity > 1024 ||
+    if (!batch || !batch->words || batch->sealed || batch->capacity > GM206_GR_PUSH_WORDS ||
         batch->used > batch->capacity || batch->capacity - batch->used < GM206_DRAW_RELEASE_WORDS) {
         return false;
     }
@@ -525,7 +525,7 @@ bool appendGm206Draw(struct Gm206DrawBatch* batch, const struct Gm206Surface* su
 
 size_t finishGm206DrawBatch(struct Gm206DrawBatch* batch)
 {
-    if (!batch || !batch->used || !batch->words || batch->sealed || batch->capacity > 1024 ||
+    if (!batch || !batch->used || !batch->words || batch->sealed || batch->capacity > GM206_GR_PUSH_WORDS ||
         batch->used > batch->capacity || batch->capacity - batch->used < GM206_DRAW_RELEASE_WORDS) {
         return 0;
     }

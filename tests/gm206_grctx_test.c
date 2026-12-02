@@ -88,7 +88,7 @@ int main(int argc, char** argv)
     registers[0x500c30 / 4] = registers[0x508c30 / 4] = 3;
     registers[0x500c34 / 4] = registers[0x508c34 / 4] = 12;
     expected_instance = BASE;
-    image_offset = BASE + 6 * 4096 + 0x40000 + 0x80000;
+    image_offset = BASE + 7 * 4096 + 0x40000 + 0x80000;
     uint32_t bytes = sizeGm206GrContext(&gr, 16, (struct Gm206VramRange){0});
     struct Gm206VramRange range = {BASE, bytes};
     struct Gm206GrContext ctx = {0};
@@ -97,6 +97,16 @@ int main(int argc, char** argv)
     assert(!buildGm206GrContext(&ctx, &gr, &io, &mem, (struct Gm206VramRange){BASE, bytes - 1}, (struct Gm206VramRange){0}, files));
     assert(!writes);
     assert(buildGm206GrContext(&ctx, &gr, &io, &mem, range, (struct Gm206VramRange){0}, files));
+    uint32_t queue_pde = ctx.tables + (ctx.entries_va >> 26) * 8;
+    uint32_t queue_table = (memory[queue_pde / 4 + 1] & ~1u) << 8;
+    unsigned first_queue_page = (ctx.entries_va >> 12) & 16383;
+    // The GPFIFO entries, both command pages and the semaphore have disjoint
+    // contiguous mappings. The first page beyond the queue is inaccessible.
+    for (unsigned i = 0; i < 4; ++i) {
+        uint32_t physical = ctx.queue + (2 + i) * 4096;
+        assert(memory[queue_table / 4 + 2 * (first_queue_page + i)] == ((physical >> 8) | 1));
+    }
+    assert(!memory[queue_table / 4 + 2 * (first_queue_page + 4)]);
     assert(saves == 1 && ctx.ready && !ctx.bound && ctx.patch_count == 36);
     assert(memory[(ctx.image + 0x100) / 4] == 0x98765123 && memory[(ctx.image + 0x10) / 4] == 36);
     assert(memory[(BASE - 4) / 4] == 0xabababab && memory[(BASE + bytes) / 4] == 0xabababab);

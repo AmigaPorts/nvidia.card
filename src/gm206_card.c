@@ -109,7 +109,7 @@ struct Gm206Card {
     UBYTE* vertex_allocation;
     ULONG* vertex_data;
     ULONG vertex_bytes;
-    uint32_t batch_words[1024];
+    uint32_t batch_words[GM206_GR_PUSH_WORDS];
     BOOL enabled_master;
     __typeof__(((struct BoardInfo*)0)->AllocCardMem) allocate;
     __typeof__(((struct BoardInfo*)0)->AllocCardMemAbs) allocate_abs;
@@ -2330,7 +2330,7 @@ LONG drawGm206ProgramBatch(struct List* boards, const struct NvidiaProgramBatchD
         goto finished;
     }
 
-    struct ProgramBatch batch = {.push = {.words = card->batch_words, .capacity = 1024,
+    struct ProgramBatch batch = {.push = {.words = card->batch_words, .capacity = GM206_GR_PUSH_WORDS,
         .fence = card->gr_queue.fence_va, .sequence = nextGm206Sequence(&card->gr_queue)}};
     for (ULONG i = 0; i < count; ++i) {
         const struct NvidiaProgramDraw* draw = draws[i].draw;

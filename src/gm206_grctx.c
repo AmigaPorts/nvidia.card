@@ -4,10 +4,11 @@
  * gk104,gm107,gm200}.c and gf100.c at fe6ff8d5d675c01793b9f051d16055dd4aa75244.
  */
 #include "gm206_grctx.h"
+#include "gm206_fifo.h"
 
 enum {
     PAGE = 4096,
-    QUEUE_PAGES = 5,
+    QUEUE_PAGES = 4 + GM206_GR_PUSH_PAGES,
     GOLDEN_PREFIX = 0x80000,
     POOL_BYTES = 0x20000,
     BUNDLE_BYTES = 0x3000,
@@ -425,7 +426,7 @@ bool buildGm206GrContext(struct Gm206GrContext* ctx, const struct Gm206Gr* gr, c
         {PRIVATE_VA, working, patches, false, GM206_PITCH},
         {PRIVATE_VA + patches, working + patches, PAGE + POOL_BYTES + BUNDLE_BYTES, true, GM206_PITCH},
         {PRIVATE_VA + buffers.attributes, working + buffers.attributes, attributeBytes(gr) + SCRATCH_BYTES, false, GM206_PITCH},
-        {entries_va, start + 3 * PAGE, 3 * PAGE, false, GM206_PITCH},
+        {entries_va, start + 3 * PAGE, (QUEUE_PAGES - 2) * PAGE, false, GM206_PITCH},
         {GM206_COLOR_VA + pixels.start, pixels.start, pixels.size, false, GM206_BLOCK},
         {GM206_Z16_VA + pixels.start, pixels.start, pixels.size, false, GM206_Z16},
         {GM206_ZF32_VA + pixels.start, pixels.start, pixels.size, false, GM206_ZF32},

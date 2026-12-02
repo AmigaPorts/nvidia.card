@@ -13,6 +13,12 @@ struct Gm206Fifo {
     bool owned;
 };
 
+enum {
+    GM206_CE_PUSH_PAGES = 1,
+    GM206_GR_PUSH_PAGES = 2,
+    GM206_GR_PUSH_WORDS = GM206_GR_PUSH_PAGES * 4096 / 4
+};
+
 struct Gm206Queue {
     struct Gm206Fifo* fifo;
     uint32_t instance, runlist_page, entries, push, fence;
@@ -22,7 +28,7 @@ struct Gm206Queue {
     uint32_t format_before, timeout_before, pmc_bit, pmc_restore, sequence;
     bool bound, stalled, pending;
     unsigned uploaded_words;
-    uint32_t push_shadow[1024];
+    uint32_t push_shadow[GM206_GR_PUSH_WORDS];
 };
 
 enum Gm206Submit {
@@ -32,9 +38,9 @@ enum Gm206Submit {
 };
 
 // BAR1 must be an identity aperture. The caller must exclusively own the
-// physical allocations. Each queue uses five consecutive 4 KiB pages:
-// instance, runlist, GPFIFO entries, command words, completion semaphore.
-// Map the last three contiguous pages at entries_va, outside drawable VRAM.
+// physical allocations. The instance, runlist and GPFIFO entries each use
+// one page, followed by the command pages and a separate semaphore page.
+// Map the entries, commands and semaphore at entries_va, outside drawable VRAM.
 bool openGm206Fifo(struct Gm206Fifo* fifo, const struct Gm206HdmiIo* io,
     const struct Gm206Memory* memory, uint32_t userd);
 bool openGm206Queue(struct Gm206Queue* queue, struct Gm206Fifo* fifo, const struct Gm206Vm* vm,

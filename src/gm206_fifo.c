@@ -119,13 +119,17 @@ static bool intersects(uint64_t a, uint64_t size, uint64_t b, uint64_t length)
 bool openGm206Queue(struct Gm206Queue* queue, struct Gm206Fifo* f, const struct Gm206Vm* vm,
     uint32_t pages, uint64_t entries_va, unsigned run, unsigned pb, unsigned reset_bit, uint64_t gr_context_va)
 {
+    unsigned push_pages = gr_context_va ? GM206_GR_PUSH_PAGES : GM206_CE_PUSH_PAGES;
+    unsigned queue_bytes = (4 + push_pages) * 4096;
+    unsigned mapped_bytes = (2 + push_pages) * 4096;
+
     if (!queue || queue->fifo || !f || !f->owned || !vm || run >= 16 || pb >= 32 || reset_bit >= 32 ||
         (f->runlists & (1u << run)) || (f->pbdmas & (1u << pb)) || (pages & 4095) || (entries_va & 4095) ||
         (gr_context_va & 4095) || gr_context_va >= vm->limit ||
-        pages > f->memory.bar1.size || f->memory.bar1.size - pages < 5 * 4096 ||
-        entries_va >= vm->limit || vm->limit - entries_va < 3 * 4096 ||
-        intersects(pages, 5 * 4096, f->userd, 4096) ||
-        intersects(pages, 5 * 4096, vm->directory, vm->table_bytes)) {
+        pages > f->memory.bar1.size || f->memory.bar1.size - pages < queue_bytes ||
+        entries_va >= vm->limit || vm->limit - entries_va < mapped_bytes ||
+        intersects(pages, queue_bytes, f->userd, 4096) ||
+        intersects(pages, queue_bytes, vm->directory, vm->table_bytes)) {
         return false;
     }
     unsigned nr = reg(f, 0x2004) & 255;
@@ -155,7 +159,7 @@ bool openGm206Queue(struct Gm206Queue* queue, struct Gm206Fifo* f, const struct 
     for (unsigned i = 0; i < 0x200; i += 4) {
         store(f, control + i, 0);
     }
-    for (unsigned i = 0; i < 5 * 4096; i += 4) {
+    for (unsigned i = 0; i < queue_bytes; i += 4) {
         store(f, pages + i, 0);
     }
     static const struct { unsigned off; uint32_t value; } ramfc[] = {
@@ -186,10 +190,10 @@ bool openGm206Queue(struct Gm206Queue* queue, struct Gm206Fifo* f, const struct 
     queue->runlist_page = runlist_page;
     queue->entries = pages + 2 * 4096;
     queue->push = pages + 3 * 4096;
-    queue->fence = pages + 4 * 4096;
+    queue->fence = queue->push + push_pages * 4096;
     queue->entries_va = entries_va;
     queue->push_va = entries_va + 4096;
-    queue->fence_va = entries_va + 8192;
+    queue->fence_va = queue->push_va + push_pages * 4096;
     queue->slot = slot;
     queue->runlist = run;
     queue->pbdma = pb;
@@ -241,7 +245,7 @@ enum Gm206Submit submitGm206Queue(struct Gm206Queue* q, const uint32_t* words,
     if (q && q->stalled) {
         return GM206_IN_FLIGHT;
     }
-    if (!q || !q->bound || !words || !count || count > sizeof(q->push_shadow) / sizeof(*q->push_shadow) ||
+    if (!q || !q->bound || !words || !count || count > (q->fence - q->push) / sizeof(*words) ||
         sequence != nextGm206Sequence(q)) {
         return GM206_NOT_SUBMITTED;
     }
@@ -252,7 +256,7 @@ enum Gm206Submit submitGm206Queue(struct Gm206Queue* q, const uint32_t* words,
     if (load(f, control + 0x88) != q->put) {
         return GM206_NOT_SUBMITTED;
     }
-    // PFIFO only reads the queue's private command page. Submit the full
+    // PFIFO only reads the queue's private command pages. Submit the full
     // packet each time, writing only words that changed since the last flush.
     unsigned uploaded = q->uploaded_words;
     for (unsigned i = 0; i < count; ++i) {
