@@ -159,9 +159,18 @@ size_t encodeGm206CeCopy(const struct Gm206Surface* src, const struct Gm206Surfa
     unsigned row = rect.width * cpp;
     unsigned rows_per_chunk = rect.height;
     bool stage = overlaps(from, to);
-    if (stage && src->address == dst->address && src->pitch == dst->pitch) {
-        // Identical row starts allow disjoint columns to copy directly.
-        stage = x < rect.x + rect.width && rect.x < x + rect.width;
+    if (stage && src->pitch == dst->pitch) {
+        if (src->address == dst->address) {
+            stage = x < rect.x + rect.width && rect.x < x + rect.width;
+        } else {
+            // With equal strides the same gap repeats on every row. Check
+            // both directions in case the displaced view crosses a row end.
+            uint64_t distance = to.start > from.start ? to.start - from.start : from.start - to.start;
+            if (distance <= UINT32_MAX) {
+                unsigned gap = (uint32_t)distance % src->pitch;
+                stage = gap < row || src->pitch - gap < row;
+            }
+        }
     }
     unsigned launches = 1;
     if (stage) {

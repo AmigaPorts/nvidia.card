@@ -330,7 +330,10 @@ int main(void)
     checkColumns(&gpu, &ce, 2, 11, 0, 64, 1); // Touching edges.
     checkColumns(&gpu, &ce, 18, 3, 0, 64, 1); // Right to left with a gap.
     checkColumns(&gpu, &ce, 11, 3, 0, 64, 2); // One shared column.
-    checkColumns(&gpu, &ce, 2, 11, 16, 64, 2); // Shifted surface origin.
+    checkColumns(&gpu, &ce, 2, 11, 16, 64, 1); // Shifted origin, disjoint rows.
+    checkColumns(&gpu, &ce, 2, 11, 28, 64, 1); // Exactly touches the next row.
+    checkColumns(&gpu, &ce, 2, 11, 30, 64, 2); // Shares a pixel with the next row.
+    checkColumns(&gpu, &ce, 20, 1, 16, 64, 1); // Destination lies to the left.
     checkColumns(&gpu, &ce, 2, 11, 0, 60, 2); // Different row strides.
     gpu.fetch_only = true;
     assert(copyGm206Ce(&ce, &surf, &surf, (struct Gm206Rect){0, 0, 1, 1}, 1, 0) == GM206_IN_FLIGHT);
