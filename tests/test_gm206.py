@@ -10,14 +10,15 @@ root = Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory(prefix="nvidia-gm206-") as directory:
     for source in (
         "program", "gm206_program_layout", "gm206", "gm206_2d", "gm206_ce", "gm206_vm", "gm206_hdmi", "gm206_firmware", "gm206_gr_firmware",
-        "gm206_acr", "gm206_gr", "gm206_grctx", "gm206_3d", "gm206_texture",
+        "gm206_acr", "gm206_gr", "gm206_grctx", "gm206_3d", "gm206_index", "gm206_texture",
         "gm206_vram", "gm206_channel", "gm206_output", "gm206_post", "display_mode", "g84", "devinit", "pll", "post",
     ):
+        implementation = "gm206_3d" if source == "gm206_index" else source
         output = Path(directory) / source
         subprocess.run([
             os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
             "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
-            "-I", str(root / "include"), "-I", str(root / "include/private"), str(root / f"src/{source}.c"),
+            "-I", str(root / "include"), "-I", str(root / "include/private"), str(root / f"src/{implementation}.c"),
             *([str(root / f"src/{name}.c") for name in ("gm206", "gm206_vram", "gm206_vm", "gm206_channel",
                 "gm206_post", "gm206_rom", "gm206_firmware", "gm206_gr_firmware", "display_mode", "post",
                 "devinit", "pll")] if source == "gm206_acr" else []),
@@ -30,9 +31,9 @@ with tempfile.TemporaryDirectory(prefix="nvidia-gm206-") as directory:
             *([str(root / f"src/{name}.c") for name in ("gm206", "gm206_rom", "gm206_firmware", "gm206_hdmi",
                                                          "display_mode", "pll", "post", "devinit")]
               if source == "gm206_output" else []),
-            *([str(root / f"src/{name}.c") for name in ("gm206_fifo", "gm206_vm")] if source in ("gm206_ce", "gm206_3d") else []),
+            *([str(root / f"src/{name}.c") for name in ("gm206_fifo", "gm206_vm")] if implementation in ("gm206_ce", "gm206_3d") else []),
             *([str(root / "src/gm206_vm.c")] if source == "gm206_grctx" else []),
-            *([str(root / "src/gm206_texture.c")] if source == "gm206_3d" else []),
+            *([str(root / "src/gm206_texture.c")] if implementation == "gm206_3d" else []),
             str(root / f"tests/{source}_test.c"), "-o", str(output),
         ], check=True)
         subprocess.run([str(output)], check=True)

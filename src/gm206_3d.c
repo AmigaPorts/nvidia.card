@@ -330,7 +330,48 @@ static unsigned bindStencil(const struct Gm206GrState* state, uint32_t* words)
     return sizeof(packet) / sizeof(*packet);
 }
 
-size_t encodeGm206TiledTriangles(const struct Gm206Surface* s, struct Gm206Rect rect, const struct Gm206GrState* state, const uint32_t viewport[6],
+static unsigned bindIndexBuffer(const struct Gm206IndexBuffer* indices, unsigned vertices, uint32_t* words)
+{
+    const uint64_t limit = UINT64_C(1) << 40;
+    unsigned width = indices->element_bytes;
+    if ((width != 1 && width != 2 && width != 4) || (indices->address & (width - 1)) ||
+        !indices->count || indices->count - 1 > UINT32_MAX - indices->first ||
+        indices->address >= limit || indices->bytes > limit - indices->address ||
+        ((uint64_t)indices->first + indices->count) * width > indices->bytes ||
+        indices->min_index > indices->max_index ||
+        (width == 1 && indices->max_index > UINT8_MAX) || (width == 2 && indices->max_index > UINT16_MAX) ||
+        (int64_t)indices->min_index + indices->fetch_base < 0 ||
+        (int64_t)indices->max_index + indices->fetch_base >= vertices) {
+        return 0;
+    }
+
+    uint64_t end = indices->address + indices->bytes - 1;
+    words[0] = method(0x1644, 1);
+    words[1] = 0;
+    words[2] = method(0x17c8, 5);
+    words[3] = (uint32_t)(indices->address >> 32);
+    words[4] = (uint32_t)indices->address;
+    words[5] = (uint32_t)(end >> 32);
+    words[6] = (uint32_t)end;
+    words[7] = width >> 1;
+    return 8;
+}
+
+static unsigned setIndexBases(const struct Gm206IndexBuffer* indices, bool restore, uint32_t* words)
+{
+    unsigned n = 0;
+    if (indices->fetch_base) {
+        words[n++] = method(0x1434, 1);
+        words[n++] = restore ? 0 : (uint32_t)indices->fetch_base;
+    }
+    if (indices->vertex_id_base) {
+        words[n++] = method(0x1118, 1);
+        words[n++] = restore ? 0 : (uint32_t)indices->vertex_id_base;
+    }
+    return n;
+}
+
+static size_t encodeTiledDraw(const struct Gm206Surface* s, struct Gm206Rect rect, const struct Gm206GrState* state, const uint32_t viewport[6],
     uint64_t programs, uint64_t vertex_data, unsigned vertices, uint64_t fence, uint32_t sequence,
     uint32_t* words, size_t capacity)
 {
@@ -387,10 +428,30 @@ size_t encodeGm206TiledTriangles(const struct Gm206Surface* s, struct Gm206Rect 
         method(0x1c00, 3), 0x1014, (uint32_t)(vertex_data >> 32), (uint32_t)vertex_data,
         method(0x1f00, 2), (uint32_t)(end >> 32), (uint32_t)end,
     };
+    const struct Gm206IndexBuffer* indices = state ? state->indices : NULL;
+    uint32_t index_binding[12], restore[4];
+    unsigned index_words = 0, restore_words = 0;
+    if (indices) {
+        if (!programmable) {
+            return 0;
+        }
+        index_words = bindIndexBuffer(indices, vertices, index_binding);
+        if (!index_words) {
+            return 0;
+        }
+        index_words += setIndexBases(indices, false, index_binding + index_words);
+        restore_words = setIndexBases(indices, true, restore);
+    } else if (programmable && state->array_id_base) {
+        index_binding[index_words++] = method(0x1118, 1);
+        index_binding[index_words++] = (uint32_t)state->array_id_base;
+        restore[restore_words++] = method(0x1118, 1);
+        restore[restore_words++] = 0;
+    }
+
     const uint32_t draw[] = {
-        method(0x1618, 1), programmable ? state->primitive : 4, method(0x0d74, 2), 0, vertices, method(0x1614, 1), 0,
-        method(0x0110, 1), 0,
-        method(0x1b00, 4), (uint32_t)(fence >> 32), (uint32_t)fence, sequence, 0x1000f010
+        method(0x1618, 1), programmable ? state->primitive : 4,
+        method(indices ? 0x17dc : 0x0d74, 2), indices ? indices->first : 0, indices ? indices->count : vertices,
+        method(0x1614, 1), 0,
     };
     uint32_t texture_input[64];
     const uint32_t* input = clip_input;
@@ -409,12 +470,72 @@ size_t encodeGm206TiledTriangles(const struct Gm206Surface* s, struct Gm206Rect 
 
     size_t raster_words = sizeof(raster) / sizeof(*raster);
     size_t draw_words = sizeof(draw) / sizeof(*draw);
-    if (setup_count + raster_words + input_words + draw_words > capacity) {
+    size_t fixed_words = setup_count + raster_words + index_words + draw_words + restore_words;
+    if (fixed_words > capacity || input_words > capacity - fixed_words) {
         return 0;
     }
     size_t n = renderPacket(words, capacity, setup, setup_count, raster, raster_words);
-    return n + renderPacket(words + n, capacity - n, input, input_words, draw, draw_words);
+    n += renderPacket(words + n, capacity - n, input, input_words, index_binding, index_words);
+    return n + renderPacket(words + n, capacity - n, draw, draw_words, restore, restore_words);
 }
+
+enum { GM206_DRAW_RELEASE_WORDS = 7 };
+
+static void encodeDrawRelease(uint32_t* words, uint64_t fence, uint32_t sequence)
+{
+    words[0] = method(0x0110, 1);
+    words[1] = 0;
+    words[2] = method(0x1b00, 4);
+    words[3] = (uint32_t)(fence >> 32);
+    words[4] = (uint32_t)fence;
+    words[5] = sequence;
+    words[6] = 0x1000f010;
+}
+
+size_t encodeGm206TiledTriangles(const struct Gm206Surface* s, struct Gm206Rect rect, const struct Gm206GrState* state, const uint32_t viewport[6],
+    uint64_t programs, uint64_t vertex_data, unsigned vertices, uint64_t fence, uint32_t sequence,
+    uint32_t* words, size_t capacity)
+{
+    if (capacity < GM206_DRAW_RELEASE_WORDS) {
+        return 0;
+    }
+    size_t n = encodeTiledDraw(s, rect, state, viewport, programs, vertex_data, vertices, fence, sequence,
+        words, capacity - GM206_DRAW_RELEASE_WORDS);
+    if (!n) {
+        return 0;
+    }
+    encodeDrawRelease(words + n, fence, sequence);
+    return n + GM206_DRAW_RELEASE_WORDS;
+}
+
+bool appendGm206Draw(struct Gm206DrawBatch* batch, const struct Gm206Surface* surface,
+    struct Gm206Rect rect, const struct Gm206GrState* state, const uint32_t viewport[6],
+    uint64_t programs, uint64_t vertices, unsigned count)
+{
+    if (!batch || !batch->words || batch->sealed || batch->capacity > 1024 ||
+        batch->used > batch->capacity || batch->capacity - batch->used < GM206_DRAW_RELEASE_WORDS) {
+        return false;
+    }
+
+    size_t n = encodeTiledDraw(surface, rect, state, viewport, programs, vertices, count, batch->fence,
+        batch->sequence, batch->words + batch->used, batch->capacity - batch->used - GM206_DRAW_RELEASE_WORDS);
+    batch->used += n;
+    return n != 0;
+}
+
+size_t finishGm206DrawBatch(struct Gm206DrawBatch* batch)
+{
+    if (!batch || !batch->used || !batch->words || batch->sealed || batch->capacity > 1024 ||
+        batch->used > batch->capacity || batch->capacity - batch->used < GM206_DRAW_RELEASE_WORDS) {
+        return 0;
+    }
+
+    encodeDrawRelease(batch->words + batch->used, batch->fence, batch->sequence);
+    batch->used += GM206_DRAW_RELEASE_WORDS;
+    batch->sealed = true;
+    return batch->used;
+}
+
 
 size_t encodeGm206Triangles(const struct Gm206Surface* s, struct Gm206Rect rect, const uint32_t viewport[6],
     uint64_t programs, uint64_t vertex_data, unsigned vertices, uint64_t fence, uint32_t sequence,

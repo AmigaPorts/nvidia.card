@@ -29,6 +29,8 @@ BOOL renderGm206(struct List* boards, const struct G84RenderCommand* command,
     const struct NvidiaStencilState* stencil);
 
 struct NvidiaProgramDraw;
+struct NvidiaProgramBatchDraw;
+LONG drawGm206ProgramBatch(struct List* boards, const struct NvidiaProgramBatchDraw* draws, ULONG count);
 struct NvidiaProgramHandle;
 struct NvidiaProgramSamplers;
 

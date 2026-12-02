@@ -62,6 +62,12 @@ struct Gm206MipImage {
     unsigned uploaded;
 };
 
+struct ProgramBatch {
+    struct Gm206DrawBatch push;
+    const struct NvidiaProgramBatchDraw* member;
+    ULONG used;
+};
+
 struct Gm206Card {
     struct Node node;
     struct ExecBase* exec;
@@ -103,6 +109,7 @@ struct Gm206Card {
     UBYTE* vertex_allocation;
     ULONG* vertex_data;
     ULONG vertex_bytes;
+    uint32_t batch_words[1024];
     BOOL enabled_master;
     __typeof__(((struct BoardInfo*)0)->AllocCardMem) allocate;
     __typeof__(((struct BoardInfo*)0)->AllocCardMemAbs) allocate_abs;
@@ -1206,9 +1213,12 @@ static BOOL submitProgram(struct Gm206Card* card, const struct NvidiaProgramDraw
     const struct Gm206Surface* tiled, struct Gm206Rect rect, struct Gm206GrState* gr,
     const struct NvidiaProgramSamplers* samplers);
 
+static BOOL appendProgram(struct Gm206Card* card, struct ProgramBatch* batch,
+    const struct Gm206Surface* tiled, struct Gm206Rect rect, struct Gm206GrState* gr);
+
 static BOOL renderCommand(struct Gm206Card* card, const struct G84RenderCommand* command,
     const struct NvidiaProgramDraw* programmable, const struct NvidiaProgramSamplers* samplers,
-    const struct NvidiaStencilState* stencil)
+    const struct NvidiaStencilState* stencil, struct ProgramBatch* batch)
 {
     const struct G84RenderState* state = command->state;
     const struct G84DrawTarget* target = &state->target;
@@ -1315,6 +1325,9 @@ static BOOL renderCommand(struct Gm206Card* card, const struct G84RenderCommand*
     for (unsigned i = 0; i < 4; ++i) {
         gr.blend_color[i] = floatBits(state->blend_color[i]);
     }
+    if (batch) {
+        return appendProgram(card, batch, &tiled, rect, &gr);
+    }
     if (programmable) {
         return submitProgram(card, programmable, &tiled, rect, &gr, samplers);
     }
@@ -1367,7 +1380,7 @@ BOOL renderGm206(struct List* boards, const struct G84RenderCommand* command, co
 
     struct ExecBase* SysBase = card->exec;
     ObtainSemaphore(&card->engine_lock);
-    BOOL ok = card->gr_ready && card->ce_ready && renderCommand(card, command, NULL, NULL, stencil);
+    BOOL ok = card->gr_ready && card->ce_ready && renderCommand(card, command, NULL, NULL, stencil, NULL);
     ReleaseSemaphore(&card->engine_lock);
     return ok;
 }
@@ -2056,10 +2069,314 @@ BOOL drawGm206Program(struct List* boards, const struct NvidiaProgramDraw* draw,
     struct G84RenderCommand command = {.state = draw->state, .operation = NVIDIA_RENDER_DRAW};
     struct ExecBase* SysBase = card->exec;
     ObtainSemaphore(&card->engine_lock);
-    BOOL ok = card->gr_ready && card->ce_ready && renderCommand(card, &command, draw, samplers, stencil);
+    BOOL ok = card->gr_ready && card->ce_ready && renderCommand(card, &command, draw, samplers, stencil, NULL);
     if (!ok) {
         card->valid_samplers = 0;
     }
     ReleaseSemaphore(&card->engine_lock);
     return ok;
+}
+
+/* The graphics VM maps the entire stream to owned PCI DMA memory. Each member
+ * gets immutable, disjoint slices until the one queue completion. */
+static BOOL batchSlice(struct Gm206Card* card, struct ProgramBatch* batch, ULONG align, ULONG size,
+    ULONG** cpu, uint64_t* gpu)
+{
+    ULONG offset = (batch->used + align - 1) & ~(align - 1);
+
+    if (offset > card->vertex_bytes || size > card->vertex_bytes - offset) {
+        return FALSE;
+    }
+
+    *cpu = (ULONG*)((UBYTE*)card->vertex_data + offset);
+    *gpu = card->gr_context.scratch_va + VERTEX_DATA + offset;
+    batch->used = offset + size;
+    return TRUE;
+}
+
+static BOOL batchUniform(struct Gm206Card* card, struct ProgramBatch* batch, const ULONG* data,
+    ULONG bytes, unsigned stage, unsigned slot, struct Gm206UniformBinding* u)
+{
+    ULONG* words;
+    uint64_t address;
+    ULONG extent = (bytes + 255) & ~255UL;
+
+    if (!data || !bytes || bytes > 65536 || (bytes & 3) ||
+        !batchSlice(card, batch, 256, extent, &words, &address)) {
+        return FALSE;
+    }
+
+    for (unsigned i = 0; i < bytes / 4; ++i) {
+        words[i] = __builtin_bswap32(data[i]);
+    }
+
+    *u = (struct Gm206UniformBinding){address, extent, slot, stage};
+    return TRUE;
+}
+
+static BOOL overlap(uint64_t a, uint64_t a_size, uint64_t b, uint64_t b_size)
+{
+    return a < b + b_size && b < a + a_size;
+}
+
+static BOOL samplesTarget(struct Gm206Card* card, const struct NvidiaSampler2D* view,
+    const struct G84RenderState* state)
+{
+    // describeSampler has already validated image storage and ownership.
+    uint64_t size = (uint64_t)view->pitch * view->height;
+    if (view->min_filter >= 0x2700 && view->min_filter <= 0x2703) {
+        struct Gm206MipImage* image = card->mip_images;
+        while (image && image->view.rgba != view->rgba) {
+            image = image->next;
+        }
+        if (!image) {
+            return TRUE;
+        }
+        size = image->layout.bytes;
+    }
+
+    unsigned rows = (state->target.height + 7u) & ~7u;
+    unsigned width = state->target.width;
+    unsigned cpp = state->target.surface->RGBFormat == RGBFB_R5G6B5PC ? 2 : 4;
+    ULONG pitch = (width * cpp + 63u) & ~63u;
+    ULONG address = (ULONG)view->rgba;
+
+    if (overlap(address, size, (ULONG)state->color, (uint64_t)rows * pitch) ||
+        overlap(address, size, (ULONG)state->target.surface->Memory,
+            (uint64_t)state->target.surface->BytesPerRow * state->target.height)) {
+        return TRUE;
+    }
+
+    if (state->depth_bits) {
+        pitch = (width * (state->depth_bits == 16 ? 2u : 4u) + 63u) & ~63u;
+        return overlap(address, size, (ULONG)state->depth, (uint64_t)rows * pitch);
+    }
+    return FALSE;
+}
+
+static BOOL batchSamplers(struct Gm206Card* card, struct ProgramBatch* batch, const struct NvidiaProgramHandle* program,
+    struct Gm206UniformBinding* uniforms, unsigned* count, uint32_t* binding, unsigned* words)
+{
+    const struct NvidiaProgramSamplers* samplers = batch->member->samplers;
+    unsigned sizes[2] = {samplers ? samplers->vertex_count : 0, samplers ? samplers->fragment_count : 0};
+    const struct NvidiaSampler2D* views[2] = {samplers ? samplers->vertex : NULL, samplers ? samplers->fragment : NULL};
+
+    for (unsigned s = 0; s < 2; ++s) {
+        if (sizes[s] != program->sampler_count[s] || sizes[s] > 16 || (sizes[s] && !views[s])) {
+            return FALSE;
+        }
+    }
+
+    if (!sizes[0] && !sizes[1]) {
+        return TRUE;
+    }
+
+    ULONG *images, *filters;
+    uint64_t image_va, filter_va;
+
+    if (!batchSlice(card, batch, 512, 1024, &images, &image_va) ||
+        !batchSlice(card, batch, 512, 1024, &filters, &filter_va)) {
+        return FALSE;
+    }
+
+    for (unsigned s = 0; s < 2; ++s) {
+        ULONG handles[16];
+
+        for (unsigned i = 0; i < sizes[s]; ++i) {
+            struct Gm206TextureDescriptor d;
+            unsigned index = 16 * s + i;
+            const struct NvidiaSampler2D* view = &views[s][i];
+            if (!describeSampler(card, view, &d) || samplesTarget(card, view, batch->member->draw->state)) {
+                return FALSE;
+            }
+            handles[i] = index;
+            for (unsigned j = 0; j < 8; ++j) {
+                images[8 * index + j] = __builtin_bswap32(d.image[j]);
+                filters[8 * index + j] = __builtin_bswap32(d.sampler[j]);
+            }
+        }
+        if (sizes[s]) {
+            if (!batchUniform(card, batch, handles, 4 * sizes[s],
+                s ? GM206_FRAGMENT_STAGE : GM206_VERTEX_STAGE, 1, &uniforms[*count])) {
+                return FALSE;
+            }
+            ++*count;
+        }
+    }
+
+    *words = encodeGm206SamplerPools(image_va, filter_va, binding, 96);
+    return *words != 0;
+}
+
+static BOOL appendProgram(struct Gm206Card* card, struct ProgramBatch* batch,
+    const struct Gm206Surface* tiled, struct Gm206Rect rect, struct Gm206GrState* gr)
+{
+    const struct NvidiaProgramBatchDraw* member = batch->member;
+    const struct NvidiaProgramDraw* draw = member->draw;
+    struct NvidiaProgramHandle* program = card->programs;
+
+    while (program && program != draw->program) {
+        program = program->next;
+    }
+    if (!program || draw->slots > 16 || draw->primitive > 6 ||
+        draw->vertex_uniform_bytes != program->uniform_bytes[0] ||
+        draw->fragment_uniform_bytes != program->uniform_bytes[1] ||
+        (draw->slots && (!draw->attributes || draw->vertices > UINT32_MAX / (16u * draw->slots)))) {
+        return FALSE;
+    }
+
+    struct Gm206UniformBinding uniforms[4];
+    unsigned count = 0, texture_words = 0;
+    uint32_t binding[96];
+    if (!batchSamplers(card, batch, program, uniforms, &count, binding, &texture_words)) {
+        return FALSE;
+    }
+
+    const ULONG* values[2] = {draw->vertex_uniforms, draw->fragment_uniforms};
+    for (unsigned s = 0; s < 2; ++s) {
+        if (program->uniform_bytes[s]) {
+            if (!batchUniform(card, batch, values[s], program->uniform_bytes[s],
+                s ? GM206_FRAGMENT_STAGE : GM206_VERTEX_STAGE, 0, &uniforms[count])) {
+                return FALSE;
+            }
+            ++count;
+        }
+    }
+
+    unsigned n = encodeGm206ProgramBinding(&program->layout, program->base, program->registers[0],
+        program->registers[1], uniforms, count, binding + texture_words, 96 - texture_words);
+    if (!n) {
+        return FALSE;
+    }
+    n += texture_words;
+
+    ULONG* cpu;
+    uint64_t stream;
+    unsigned stride = 4u * program->attribute_offset[draw->slots];
+    ULONG bytes = draw->vertices * stride;
+
+    if (!batchSlice(card, batch, 4, bytes, &cpu, &stream)) {
+        return FALSE;
+    }
+    if (bytes) {
+        copyPackedVertices(cpu, draw, program);
+    }
+
+    struct Gm206IndexBuffer indices = {0};
+    if (member->indices) {
+        if (member->index_count > card->vertex_bytes / 2 ||
+            !batchSlice(card, batch, 4, member->index_count * 2, &cpu, &indices.address)) {
+            return FALSE;
+        }
+
+        UWORD* output = (UWORD*)cpu;
+        for (ULONG i = 0; i < member->index_count; ++i) {
+            UWORD index = member->indices[i];
+            if (index >= draw->vertices) {
+                return FALSE;
+            }
+            output[i] = __builtin_bswap16(index);
+        }
+
+        indices.count = member->index_count;
+        indices.bytes = 2 * member->index_count;
+        indices.max_index = draw->vertices > 65536 ? 65535 : draw->vertices - 1;
+        indices.vertex_id_base = member->vertex_id_base;
+        indices.element_bytes = 2;
+        gr->indices = &indices;
+    } else {
+        gr->array_id_base = member->vertex_id_base;
+    }
+
+    gr->program_binding = binding;
+    gr->program_words = n + encodeAttributes(binding + n, draw->slots, stream, bytes, stride, program);
+    gr->program_stride = stride;
+    gr->primitive = draw->primitive;
+    uint32_t viewport[6];
+    for (unsigned i = 0; i < 3; ++i) {
+        viewport[i] = floatBits(draw->state->target.scale[i]);
+        viewport[i + 3] = floatBits(draw->state->target.translate[i]);
+    }
+
+    return appendGm206Draw(&batch->push, tiled, rect, gr, viewport, program->base, stream, draw->vertices);
+}
+
+static BOOL sameTarget(const struct G84RenderState* a, const struct G84RenderState* b)
+{
+    const struct RenderInfo* src = a->target.surface;
+    const struct RenderInfo* dst = b->target.surface;
+
+    return src && dst && src->Memory == dst->Memory && src->BytesPerRow == dst->BytesPerRow &&
+        src->RGBFormat == dst->RGBFormat && a->target.width == b->target.width &&
+        a->target.height == b->target.height && a->color == b->color && a->depth == b->depth &&
+        a->depth_bits == b->depth_bits;
+}
+
+LONG drawGm206ProgramBatch(struct List* boards, const struct NvidiaProgramBatchDraw* draws, ULONG count)
+{
+    if (!count || count > NVIDIA_PROGRAM_BATCH_MAX || !draws || !draws[0].draw || !draws[0].draw->state) {
+        return NVIDIA_BATCH_REJECTED;
+    }
+    const struct G84RenderState* target = draws[0].draw->state;
+    struct Gm206Card* card = renderingCard(boards, target->target.surface);
+    if (!card) {
+        return NVIDIA_BATCH_REJECTED;
+    }
+
+    struct ExecBase* SysBase = card->exec;
+    ObtainSemaphore(&card->engine_lock);
+    LONG result = NVIDIA_BATCH_REJECTED;
+    if (!card->gr_ready || !card->ce_ready || !card->vertex_data) {
+        goto finished;
+    }
+
+    struct ProgramBatch batch = {.push = {.words = card->batch_words, .capacity = 1024,
+        .fence = card->gr_queue.fence_va, .sequence = nextGm206Sequence(&card->gr_queue)}};
+    for (ULONG i = 0; i < count; ++i) {
+        const struct NvidiaProgramDraw* draw = draws[i].draw;
+        if (!draw || !draw->state || !draw->program || !sameTarget(target, draw->state) ||
+            (!!draws[i].indices != !!draws[i].index_count) || (draws[i].index_count && !draw->vertices)) {
+            goto finished;
+        }
+
+        if (draw->vertices) {
+            const struct G84RenderCommand command = {.state = draw->state, .operation = NVIDIA_RENDER_DRAW};
+            batch.member = &draws[i];
+            if (!renderCommand(card, &command, draw, draws[i].samplers, draws[i].stencil, &batch)) {
+                goto finished;
+            }
+        }
+    }
+
+    if (!batch.push.used) {
+        result = NVIDIA_BATCH_COMPLETE;
+        goto finished;
+    }
+    size_t words = finishGm206DrawBatch(&batch.push);
+    if (!words) {
+        goto finished;
+    }
+
+    ULONG prepared = batch.used;
+    if (prepared) {
+        CachePreDMA(card->vertex_data, &prepared, DMA_ReadFromRAM);
+    }
+
+    if (prepared == batch.used) {
+        // Drain client BAR writes to programs and texture storage before the doorbell.
+        readVram(card, card->gr_queue.fence);
+        enum Gm206Submit status = submitGm206Queue(&card->gr_queue, card->batch_words, words, batch.push.sequence);
+        if (completeGraphics(card, status)) {
+            result = NVIDIA_BATCH_COMPLETE;
+        } else if (status != GM206_NOT_SUBMITTED) {
+            result = NVIDIA_BATCH_FAILED;
+        }
+    }
+
+    if (batch.used) {
+        CachePostDMA(card->vertex_data, &prepared, DMA_ReadFromRAM);
+    }
+finished:
+    ReleaseSemaphore(&card->engine_lock);
+    return result;
 }

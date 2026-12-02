@@ -520,9 +520,15 @@ static void deleteMipImage(const struct NvidiaMipImage* image asm("a0"), struct 
     deleteGm206MipImage(&base->gm206_boards, image);
 }
 
+static LONG drawProgramBatch(const struct NvidiaProgramBatchDraw* draws asm("a0"), ULONG count asm("d0"),
+    struct NvidiaBase* base asm("a6"))
+{
+    return drawGm206ProgramBatch(&base->gm206_boards, draws, count);
+}
+
 static const APTR functions[] = {
     openLib, closeLib, expungeLib, reserved, findCard, initCard, drawTriangles, drawingBoard, render,
     programTarget, createProgram, deleteProgram, drawProgram, drawSampledProgram, drawStencilProgram, renderStencil,
-    createMipImage, uploadMipLevel, deleteMipImage, (APTR)-1
+    createMipImage, uploadMipLevel, deleteMipImage, drawProgramBatch, (APTR)-1
 };
 static const ULONG init_table[] = {sizeof(struct NvidiaBase), (ULONG)functions, 0, (ULONG)initLib};

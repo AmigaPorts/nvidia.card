@@ -164,4 +164,40 @@ static inline void nvidiaDeleteMipImage(struct Library* card, const struct Nvidi
     }
 }
 
+/* Submit 1..NVIDIA_PROGRAM_BATCH_MAX draws to the same locked linear surface
+ * and tiled color/depth attachments. Each draw retains its own state, shader
+ * and samplers. Keep all referenced objects and memory valid until return.
+ * Sampling a target attachment is rejected. Array draws use NULL/0 indices.
+ * Indexed draws use native-endian UWORDs in [0, draw->vertices).
+ * COMPLETE has finished in submission order. REJECTED issued no draws.
+ * FAILED may have executed draws and must never be replayed. */
+enum {
+    NVIDIA_PROGRAM_BATCH_MAX = 8,
+    NVIDIA_BATCH_FAILED = -1,
+    NVIDIA_BATCH_REJECTED = 0,
+    NVIDIA_BATCH_COMPLETE = 1
+};
+
+struct NvidiaProgramBatchDraw {
+    const struct NvidiaProgramDraw* draw;
+    const struct NvidiaProgramSamplers* samplers;
+    const struct NvidiaStencilState* stencil;
+    const UWORD* indices;
+    ULONG index_count;
+    LONG vertex_id_base; /* Added to the GPU vertex ID; does not change attribute fetches. */
+};
+
+static inline BOOL nvidiaHasBatchInterface(const struct Library* card)
+{
+    return card && (card->lib_Version > 1 || (card->lib_Version == 1 && card->lib_Revision >= 7)) &&
+        card->lib_NegSize >= 120;
+}
+
+static inline LONG nvidiaDrawProgramBatch(struct Library* card, const struct NvidiaProgramBatchDraw* draws, ULONG count)
+{
+    return nvidiaHasBatchInterface(card) ?
+        LP2(0x78, LONG, DrawProgramBatch, const struct NvidiaProgramBatchDraw*, draws, a0,
+            ULONG, count, d0, , card) : NVIDIA_BATCH_REJECTED;
+}
+
 #endif

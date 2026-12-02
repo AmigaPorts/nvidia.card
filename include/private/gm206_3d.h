@@ -13,6 +13,16 @@ struct Gm206StencilFace {
     uint8_t ref, read_mask, write_mask;
 };
 
+struct Gm206IndexBuffer {
+    // Little-endian unsigned indices. first and count are in elements.
+    uint64_t address, bytes;
+    uint32_t first, count;
+    // Extrema of the selected elements before applying either base.
+    uint32_t min_index, max_index;
+    int32_t fetch_base, vertex_id_base;
+    unsigned element_bytes;
+};
+
 struct Gm206GrState {
     const struct Gm206TextureBindings* textures;
     const uint32_t* program_binding;
@@ -28,6 +38,8 @@ struct Gm206GrState {
     uint16_t front_face;
     uint8_t stencil_value;
     bool stencil_test, clear_stencil;
+    const struct Gm206IndexBuffer* indices;
+    int32_t array_id_base;
 };
 
 size_t encodeGm206TiledClear(const struct Gm206Surface* surface, struct Gm206Rect rect,
@@ -50,3 +62,16 @@ bool uploadGm206ClipPrograms(const struct Gm206Memory* mem, uint32_t offset);
 size_t encodeGm206Triangles(const struct Gm206Surface* surface, struct Gm206Rect rect, const uint32_t viewport[6],
     uint64_t programs, uint64_t vertex_data, unsigned vertices, uint64_t fence, uint32_t sequence,
     uint32_t* words, size_t capacity);
+
+struct Gm206DrawBatch {
+    uint32_t* words;
+    size_t capacity, used;
+    uint64_t fence;
+    uint32_t sequence;
+    bool sealed;
+};
+
+bool appendGm206Draw(struct Gm206DrawBatch* batch, const struct Gm206Surface* surface,
+    struct Gm206Rect rect, const struct Gm206GrState* state, const uint32_t viewport[6],
+    uint64_t programs, uint64_t vertices, unsigned count);
+size_t finishGm206DrawBatch(struct Gm206DrawBatch* batch);
