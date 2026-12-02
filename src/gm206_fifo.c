@@ -12,7 +12,7 @@ enum {
     PMC = 0x200, PBDMA_ENABLE = 0x204,
     USERD = 0x2254, RUN_BASE = 0x2270, RUN_LENGTH = 0x2274,
     RUN_STATUS = 0x2284, PREEMPT = 0x2634, SLOT = 0x800000,
-    BAR_FLUSH = 0x70000, ENT_COUNT = 512, PUSH_WORDS = 1024
+    BAR_FLUSH = 0x70000, ENT_COUNT = 512
 };
 
 static uint32_t reg(const struct Gm206Fifo* f, unsigned n)
@@ -144,14 +144,10 @@ bool openGm206Queue(struct Gm206Queue* queue, struct Gm206Fifo* f, const struct 
         return false;
     }
 
-    struct Gm206Queue q = {.fifo = f, .instance = pages, .runlist_page = pages + 4096,
-        .entries = pages + 2 * 4096, .push = pages + 3 * 4096, .fence = pages + 4 * 4096,
-        .entries_va = entries_va, .push_va = entries_va + 4096, .fence_va = entries_va + 8192,
-        .slot = slot, .runlist = run, .pbdma = pb, .pmc_bit = 1u << reset_bit};
     unsigned hw = 0x040000 + 0x2000 * pb;
-    q.format_before = reg(f, hw + 0x13c);
-    q.timeout_before = reg(f, hw + 0x12c);
-    if (q.format_before == UINT32_MAX || q.timeout_before == UINT32_MAX) {
+    uint32_t format = reg(f, hw + 0x13c);
+    uint32_t timeout = reg(f, hw + 0x12c);
+    if (format == UINT32_MAX || timeout == UINT32_MAX) {
         return false;
     }
 
@@ -177,25 +173,48 @@ bool openGm206Queue(struct Gm206Queue* queue, struct Gm206Fifo* f, const struct 
         store(f, pages + 0x210, (uint32_t)gr_context_va | 4);
         store(f, pages + 0x214, gr_context_va >> 32);
     }
-    store(f, q.runlist_page, slot);
-    store(f, q.runlist_page + 4, pages >> 12);
+    uint32_t runlist_page = pages + 4096;
+    store(f, runlist_page, slot);
+    store(f, runlist_page + 4, pages >> 12);
     if (!joinGm206Vm(&f->memory, pages, vm) || !flushGm206Vm(&f->io, vm)) {
         return false;
     }
 
-    q.pmc_restore = q.pmc_bit & ~pmc;
-    *queue = q;
+    uint32_t pmc_bit = 1u << reset_bit;
+    queue->fifo = f;
+    queue->instance = pages;
+    queue->runlist_page = runlist_page;
+    queue->entries = pages + 2 * 4096;
+    queue->push = pages + 3 * 4096;
+    queue->fence = pages + 4 * 4096;
+    queue->entries_va = entries_va;
+    queue->push_va = entries_va + 4096;
+    queue->fence_va = entries_va + 8192;
+    queue->slot = slot;
+    queue->runlist = run;
+    queue->pbdma = pb;
+    queue->format_before = format;
+    queue->timeout_before = timeout;
+    queue->pmc_bit = pmc_bit;
+    queue->pmc_restore = pmc_bit & ~pmc;
+    queue->gr_engines = 0;
+    queue->put = 0;
+    queue->sequence = 0;
+    queue->pending = false;
+    queue->stalled = false;
+    queue->bound = false;
+    queue->uploaded_words = 0;
     f->slots |= 1u << slot;
     f->runlists |= 1u << run;
     f->pbdmas |= 1u << pb;
-    if (q.pmc_restore) {
-        setReg(f, PMC, pmc | q.pmc_bit);
-        if ((reg(f, PMC) & q.pmc_bit) == 0) {
+    if (queue->pmc_restore) {
+        setReg(f, PMC, pmc | pmc_bit);
+        if ((reg(f, PMC) & pmc_bit) == 0) {
             closeGm206Queue(queue);
             return false;
         }
     }
-    setReg(f, hw + 0x13c, q.format_before & ~0x10000100u);
+    setReg(f, hw + 0x13c, format & ~0x10000100u);
     setReg(f, hw + 0x12c, 0xffff);
     uint32_t addr = SLOT + 8 * slot;
     setReg(f, addr + 4, (reg(f, addr + 4) & ~0xf0000u) | (run << 16));
@@ -222,7 +241,7 @@ enum Gm206Submit submitGm206Queue(struct Gm206Queue* q, const uint32_t* words,
     if (q && q->stalled) {
         return GM206_IN_FLIGHT;
     }
-    if (!q || !q->bound || !words || !count || count > PUSH_WORDS ||
+    if (!q || !q->bound || !words || !count || count > sizeof(q->push_shadow) / sizeof(*q->push_shadow) ||
         sequence != nextGm206Sequence(q)) {
         return GM206_NOT_SUBMITTED;
     }
@@ -233,13 +252,24 @@ enum Gm206Submit submitGm206Queue(struct Gm206Queue* q, const uint32_t* words,
     if (load(f, control + 0x88) != q->put) {
         return GM206_NOT_SUBMITTED;
     }
+    // PFIFO only reads the queue's private command page. Submit the full
+    // packet each time, writing only words that changed since the last flush.
+    unsigned uploaded = q->uploaded_words;
     for (unsigned i = 0; i < count; ++i) {
-        store(f, q->push + 4 * i, words[i]);
+        uint32_t value = words[i];
+        if (i >= uploaded || value != q->push_shadow[i]) {
+            store(f, q->push + 4 * i, value);
+            q->push_shadow[i] = value;
+        }
     }
     store(f, q->entries + 8 * q->put, (uint32_t)q->push_va);
     store(f, q->entries + 8 * q->put + 4, (q->push_va >> 32) | (count << 10));
     if (!drain(f)) {
+        q->uploaded_words = 0;
         return GM206_NOT_SUBMITTED;
+    }
+    if (count > uploaded) {
+        q->uploaded_words = count;
     }
 
     q->put = (q->put + 1) & (ENT_COUNT - 1);

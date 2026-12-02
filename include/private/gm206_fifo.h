@@ -21,6 +21,8 @@ struct Gm206Queue {
     unsigned gr_engines;
     uint32_t format_before, timeout_before, pmc_bit, pmc_restore, sequence;
     bool bound, stalled, pending;
+    unsigned uploaded_words;
+    uint32_t push_shadow[1024];
 };
 
 enum Gm206Submit {
