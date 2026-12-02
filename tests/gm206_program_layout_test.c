@@ -31,11 +31,28 @@ int main(void)
     assert(!encodeGm206SamplerPools(image, (UINT64_C(1) << 40) - 512, words, 48));
     assert(!encodeGm206SamplerPools(image, sampler, words, n - 1));
 
-    const struct Gm206ProgramLayout program = {0x30, 0x130, 0x200};
+    struct Gm206ProgramLayout program = {.vertex = 0x30, .fragment = 0x130, .end = 0x200};
     const struct Gm206UniformBinding handles[2] = {
         {0x1800, 256, 1, GM206_VERTEX_STAGE}, {0x1900, 256, 1, GM206_FRAGMENT_STAGE}
     };
-    n = encodeGm206ProgramBinding(&program, 0, 16, 16, handles, 2, words, 48);
+    n = encodeGm206ProgramBinding(&program, 0, 16, 16, false, handles, 2, words, 48);
     assert(n && value(words, n, 0x2410) == 0x11 && value(words, n, 0x2490) == 0x11);
+    uint8_t vertex[96] = {0x61, 0x04}, fragment[96] = {0x62, 0x14};
+    struct Gm206CompiledStage vs = {vertex, sizeof(vertex), 4}, fs = {fragment, sizeof(fragment), 4};
+    struct Gm206ProgramLayout layout;
+    vertex[53] = 4;
+    assert(layoutGm206Program(&vs, &fs, 512, &layout) && !layout.vertex_point_size);
+    vertex[53] |= 8;
+    assert(layoutGm206Program(&vs, &fs, 512, &layout) && layout.vertex_point_size);
+
+    unsigned triangles = n;
+    n = encodeGm206ProgramBinding(&program, 0, 16, 16, true, handles, 2, words, 48);
+    assert(n == triangles + 4 && value(words, n, 0x1910) == 0 && value(words, n, 0x1518) == 0x3f800000);
+    assert(!encodeGm206ProgramBinding(&program, 0, 16, 16, true, handles, 2, words, n - 1));
+    program.vertex_point_size = true;
+    n = encodeGm206ProgramBinding(&program, 0, 16, 16, true, handles, 2, words, 48);
+    assert(n == triangles + 2 && value(words, n, 0x1910) == 1);
+    assert(!encodeGm206ProgramBinding(&program, 0, 16, 16, true, handles, 2, words, n - 1));
+
     return 0;
 }

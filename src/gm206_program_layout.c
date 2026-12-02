@@ -41,6 +41,8 @@ bool layoutGm206Program(const struct Gm206CompiledStage* vertex,
     }
 
     layout.end = layout.fragment + fragment->size;
+    /* The SPHv3 type-1 output map declares point size at bit 427. */
+    layout.vertex_point_size = (vertex->image[427 / 8] & (1u << (427 % 8))) != 0;
     *result = layout;
     return true;
 }
@@ -77,12 +79,12 @@ unsigned encodeGm206SamplerPools(uint64_t image, uint64_t sampler, uint32_t* wor
 }
 
 unsigned encodeGm206ProgramBinding(const struct Gm206ProgramLayout* layout,
-    uint64_t base, unsigned vertex_registers, unsigned fragment_registers,
+    uint64_t base, unsigned vertex_registers, unsigned fragment_registers, bool points,
     const struct Gm206UniformBinding* uniforms, unsigned count, uint32_t* words,
     unsigned capacity)
 {
     const uint64_t limit = UINT64_C(1) << 40;
-    const unsigned setup = 15;
+    const unsigned setup = 15 + (points && layout ? (layout->vertex_point_size ? 2 : 4) : 0);
 
     if (!layout || !words || (base & 255) || base >= limit || layout->end > limit - base ||
         (layout->vertex & 127) != 48 || (layout->fragment & 127) != 48 ||
@@ -124,6 +126,14 @@ unsigned encodeGm206ProgramBinding(const struct Gm206ProgramLayout* layout,
     *p++ = layout->fragment;
     *p++ = 0;
     *p++ = fragment_registers;
+    if (points) {
+        *p++ = method(0x1910, 1); // SET_ATTRIBUTE_POINT_SIZE
+        *p++ = layout->vertex_point_size;
+        if (!layout->vertex_point_size) {
+            *p++ = method(0x1518, 1); // SET_POINT_SIZE
+            *p++ = 0x3f800000; // One pixel when the shader provides no size.
+        }
+    }
     for (unsigned i = 0; i < count; ++i) {
         const struct Gm206UniformBinding* u = &uniforms[i];
         unsigned group = u->stage == GM206_VERTEX_STAGE ? 0 : 4;

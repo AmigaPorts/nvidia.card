@@ -14,6 +14,7 @@ struct Gm206CompiledStage {
 
 struct Gm206ProgramLayout {
     uint32_t vertex, fragment, end;
+    bool vertex_point_size;
 };
 
 struct Gm206UniformBinding {
@@ -28,7 +29,7 @@ unsigned encodeGm206SamplerPools(uint64_t image, uint64_t sampler, uint32_t* wor
 /* Encode ordinary B197 shader state. The caller has already pinned the program
  * and every constant buffer in the queue's address space through completion. */
 unsigned encodeGm206ProgramBinding(const struct Gm206ProgramLayout* layout,
-    uint64_t base, unsigned vertex_registers, unsigned fragment_registers,
+    uint64_t base, unsigned vertex_registers, unsigned fragment_registers, bool points,
     const struct Gm206UniformBinding* uniforms, unsigned count, uint32_t* words,
     unsigned capacity);
 

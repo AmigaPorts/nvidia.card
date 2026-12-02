@@ -2003,7 +2003,7 @@ static BOOL submitProgram(struct Gm206Card* card, const struct NvidiaProgramDraw
     }
 
     unsigned n = encodeGm206ProgramBinding(&program->layout, program->base, program->registers[0],
-        program->registers[1], uniforms, count, binding + texture_words, capacity - texture_words);
+        program->registers[1], draw->primitive == 0, uniforms, count, binding + texture_words, capacity - texture_words);
     if (n) {
         n += texture_words;
     }
@@ -2244,7 +2244,7 @@ static BOOL appendProgram(struct Gm206Card* card, struct ProgramBatch* batch,
     }
 
     unsigned n = encodeGm206ProgramBinding(&program->layout, program->base, program->registers[0],
-        program->registers[1], uniforms, count, binding + texture_words, 96 - texture_words);
+        program->registers[1], draw->primitive == 0, uniforms, count, binding + texture_words, 96 - texture_words);
     if (!n) {
         return FALSE;
     }
