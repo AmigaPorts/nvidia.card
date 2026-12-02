@@ -92,6 +92,7 @@ struct ProgramBatch {
     struct Gm206DrawBatch push;
     const struct NvidiaProgramBatchDraw* member;
     const struct NvidiaVertexInput* inputs;
+    const struct NvidiaRasterState* raster;
     UWORD bound_streams;
     ULONG used;
 };
@@ -1453,15 +1454,6 @@ static BOOL renderCommand(struct Gm206Card* card, const struct G84RenderCommand*
         gr.clear_stencil = stencil->clear;
         gr.stencil_value = stencil->clear_value;
         gr.front_face = stencil->front_face;
-        // B197 uses an upper-left window origin. A conventional GLES viewport
-        // has negative Y scale here; that reflection already accounts for it.
-        bool mirrored = (floatBits(target->scale[0]) ^ floatBits(target->scale[1])) >> 31;
-        if (!mirrored) {
-            if (gr.front_face == 0x0900 || gr.front_face == 0x0901) {
-                gr.front_face ^= 1;
-            }
-        }
-
         const struct NvidiaStencilFace* faces[] = {&stencil->front, &stencil->back};
         for (unsigned i = 0; i < 2; ++i) {
             const struct NvidiaStencilFace* face = faces[i];
@@ -1469,6 +1461,19 @@ static BOOL renderCommand(struct Gm206Card* card, const struct G84RenderCommand*
                 .func = face->function, .fail = face->stencil_fail, .zfail = face->depth_fail, .zpass = face->pass,
                 .ref = face->reference, .read_mask = face->read_mask, .write_mask = face->write_mask
             };
+        }
+    }
+
+    if (batch && batch->raster) {
+        gr.raster_face = true;
+        gr.front_face = batch->raster->front_face;
+        gr.cull_face = batch->raster->cull_face;
+    }
+    if (gr.front_face == 0x900 || gr.front_face == 0x901) {
+        // B197 uses an upper-left window origin. Reflect winding for both
+        // stencil and polygon facing when the viewport does not already do so.
+        if (!((floatBits(target->scale[0]) ^ floatBits(target->scale[1])) >> 31)) {
+            gr.front_face ^= 1;
         }
     }
 
@@ -1504,6 +1509,9 @@ static BOOL renderCommand(struct Gm206Card* card, const struct G84RenderCommand*
         for (unsigned i = 0; i < 4; ++i) {
             color[i] = floatBits(command->color_value[i]);
         }
+        if (batch) {
+            return appendGm206Clear(&batch->push, &tiled, rect, &gr, color);
+        }
         queue = &card->gr_queue;
         uint32_t seq = nextGm206Sequence(queue);
         size_t n = encodeGm206TiledClear(&tiled, rect, &gr, color, queue->fence_va, seq, packet, 128);
@@ -1516,7 +1524,11 @@ static BOOL renderCommand(struct Gm206Card* card, const struct G84RenderCommand*
         return appendProgram(card, batch, &tiled, rect, &gr);
     }
     if (programmable) {
-        return submitProgram(card, programmable, &tiled, rect, &gr, samplers);
+        BOOL ok = submitProgram(card, programmable, &tiled, rect, &gr, samplers);
+        if (ok && programmable->vertices && gr.stencil_test) {
+            card->gr_context.legacy_front_face = gr.front_face;
+        }
+        return ok;
     }
     struct Gm206TextureBindings textures;
     if (state->textures[0].rgba) {
@@ -1555,7 +1567,11 @@ static BOOL renderCommand(struct Gm206Card* card, const struct G84RenderCommand*
     } else if (state->textures[1].rgba) {
         return FALSE;
     }
-    return submitTriangles(card, target, &tiled, rect, &gr, command->vertices, command->coordinates, command->count);
+    BOOL ok = submitTriangles(card, target, &tiled, rect, &gr, command->vertices, command->coordinates, command->count);
+    if (ok && gr.stencil_test) {
+        card->gr_context.legacy_front_face = gr.front_face;
+    }
+    return ok;
 }
 
 BOOL renderGm206(struct List* boards, const struct G84RenderCommand* command, const struct NvidiaStencilState* stencil)
@@ -2642,14 +2658,94 @@ static BOOL sameTarget(const struct G84RenderState* a, const struct G84RenderSta
         a->depth_bits == b->depth_bits;
 }
 
+// Called with engine_lock held until the prepared packet is published or discarded.
+static LONG selectAsyncSlot(struct Gm206Card* card, struct NvidiaBatchFence* fence, unsigned* slot)
+{
+    struct AsyncRing* ring = &card->async;
+    if (ring->failed || ring->issued == UINT64_MAX || !ring->data) {
+        return NVIDIA_QUEUE_REJECTED;
+    }
+    reapAsync(card);
+    if (ring->count == ASYNC_SLOTS) {
+        setFence(fence, card, ring->completed + 1);
+        return NVIDIA_QUEUE_BUSY;
+    }
+    *slot = (ring->head + ring->count) % ASYNC_SLOTS;
+    return NVIDIA_QUEUE_ACCEPTED;
+}
+
+static LONG publishAsyncPacket(struct Gm206Card* card, unsigned slot, const struct Gm206DrawBatch* packet,
+    ULONG dma_bytes, struct NvidiaBatchFence* fence)
+{
+    struct AsyncSlot* next = &card->async.slots[slot];
+    ULONG offset = asyncPacketOffset(card, slot);
+    if (!enqueueGm206Packet(&card->gr_queue, &next->packet, card->gr_context.scratch + offset,
+            card->gr_context.scratch_va + offset, card->gr_queue.fence + asyncFenceOffset(slot),
+            packet->words, packet->used, packet->sequence)) {
+        return NVIDIA_QUEUE_REJECTED;
+    }
+    ++card->async.count;
+    next->used = dma_bytes;
+    setFence(fence, card, ++card->async.issued);
+    return NVIDIA_QUEUE_ACCEPTED;
+}
+
+// Size the same per-draw staging used by appendProgram for an exceptional
+// synchronous draw. Keep vertex IDs, native indices and stream offsets intact.
+static BOOL singleRasterBytes(struct Gm206Card* card, const struct NvidiaStreamBatchDraw* item, ULONG* bytes)
+{
+    const struct NvidiaProgramDraw* draw = item->command.draw;
+    struct NvidiaProgramHandle* program = card->programs;
+    while (program && program != draw->program) {
+        program = program->next;
+    }
+    if (!program || draw->slots > 16) {
+        return FALSE;
+    }
+
+    uint64_t size = (program->sampler_count[0] || program->sampler_count[1]) ? 2048 : 0;
+    for (unsigned s = 0; s < 2; ++s) {
+        if (program->sampler_count[s]) {
+            size += 256;
+        }
+        size += (program->uniform_bytes[s] + 255UL) & ~255UL;
+    }
+    if (item->inputs) {
+        for (unsigned i = 0; i < draw->slots; ++i) {
+            if (!item->inputs[i].stream) {
+                ULONG rows = item->inputs[i].stride ? draw->vertices : 1;
+                size += (uint64_t)rows * 4 * program->attribute_words[i];
+            }
+        }
+    } else {
+        size += (uint64_t)draw->vertices * 4 * program->attribute_offset[draw->slots];
+    }
+    size += (uint64_t)item->command.index_count * 2;
+    if (size > UINT32_MAX - 511) {
+        return FALSE;
+    }
+    *bytes = (ULONG)size;
+    return TRUE;
+}
+
 static LONG drawBatch(struct List* boards, const struct NvidiaProgramBatchDraw* draws,
-    const struct NvidiaStreamBatchDraw* streamed, ULONG count, struct NvidiaBatchFence* fence)
+    const struct NvidiaStreamBatchDraw* streamed, ULONG count, struct NvidiaBatchFence* fence,
+    const struct NvidiaRasterState* const* raster)
 {
     if (streamed) {
         draws = &streamed[0].command;
     }
     if (!count || count > NVIDIA_PROGRAM_BATCH_MAX || !draws || !draws[0].draw || !draws[0].draw->state) {
         return NVIDIA_BATCH_REJECTED;
+    }
+    if (raster) {
+        for (ULONG i = 0; i < count; ++i) {
+            const struct NvidiaRasterState* state = raster[i];
+            if (state && (state->size < sizeof(*state) || (state->front_face != 0x900 && state->front_face != 0x901) ||
+                    (state->cull_face && state->cull_face != 0x404 && state->cull_face != 0x405 && state->cull_face != 0x408))) {
+                return NVIDIA_BATCH_REJECTED;
+            }
+        }
     }
     const struct G84RenderState* target = draws[0].draw->state;
     struct Gm206Card* card = renderingCard(boards, target->target.surface);
@@ -2663,32 +2759,47 @@ static LONG drawBatch(struct List* boards, const struct NvidiaProgramBatchDraw* 
     } else {
         lockSynchronous(card);
     }
+    APTR temporary = NULL;
     LONG result = NVIDIA_BATCH_REJECTED;
-    if (!card->gr_ready || !card->ce_ready || !card->vertex_data) {
+    if (!card->gr_ready || !card->ce_ready || (!card->vertex_data && !(raster && !fence && count == 1))) {
         goto finished;
     }
 
     struct AsyncRing* ring = &card->async;
     unsigned slot = 0;
     if (fence) {
-        if (ring->failed || ring->issued == UINT64_MAX || !ring->data) {
+        result = selectAsyncSlot(card, fence, &slot);
+        if (result != NVIDIA_QUEUE_ACCEPTED) {
             goto finished;
         }
-        reapAsync(card);
-        if (ring->count == ASYNC_SLOTS) {
-            setFence(fence, card, ring->completed + 1);
-            result = NVIDIA_QUEUE_BUSY;
-            goto finished;
-        }
-        slot = (ring->head + ring->count) % ASYNC_SLOTS;
+        result = NVIDIA_QUEUE_REJECTED;
     }
 
     struct ProgramBatch batch = {
         .data = fence ? ring->data + slot * VERTEX_BYTES : (UBYTE*)card->vertex_data,
         .va = fence ? ring->va + slot * VERTEX_BYTES : card->gr_context.scratch_va + VERTEX_DATA,
         .bytes = fence ? VERTEX_BYTES : card->vertex_bytes, .push = {.words = card->batch_words, .capacity = GM206_GR_PUSH_WORDS,
+        .legacy_front_face = card->gr_context.legacy_front_face,
         .fence = card->gr_queue.fence_va + (fence ? asyncFenceOffset(slot) : 0),
         .sequence = nextGm206Sequence(&card->gr_queue)}};
+    if (raster && !fence && count == 1 && draws[0].draw->vertices) {
+        ULONG size;
+        if (!singleRasterBytes(card, &streamed[0], &size)) {
+            goto finished;
+        }
+        if (!card->vertex_data || size > batch.bytes) {
+            // Targets can exceed one ring slot. Use the same packet encoder
+            // against P96-owned linear VRAM, held until completion or GR reset.
+            uint32_t gpu;
+            temporary = allocateProgramMemory(card, size + 511, &gpu);
+            if (!temporary) {
+                goto finished;
+            }
+            batch.va = ((uint64_t)gpu + 511) & ~UINT64_C(511);
+            batch.data = (UBYTE*)card->board->MemoryBase + (uint32_t)(batch.va - card->channel.pixels);
+            batch.bytes = size;
+        }
+    }
     for (ULONG i = 0; i < count; ++i) {
         const struct NvidiaProgramBatchDraw* member = streamed ? &streamed[i].command : &draws[i];
         const struct NvidiaProgramDraw* draw = member->draw;
@@ -2700,6 +2811,7 @@ static LONG drawBatch(struct List* boards, const struct NvidiaProgramBatchDraw* 
         if (draw->vertices) {
             const struct G84RenderCommand command = {.state = draw->state, .operation = NVIDIA_RENDER_DRAW};
             batch.member = member;
+            batch.raster = raster ? raster[i] : NULL;
             batch.inputs = streamed ? streamed[i].inputs : NULL;
             if (!renderCommand(card, &command, draw, member->samplers, member->stencil, &batch)) {
                 goto finished;
@@ -2732,7 +2844,7 @@ static LONG drawBatch(struct List* boards, const struct NvidiaProgramBatchDraw* 
     }
 
     ULONG prepared = batch.used;
-    if (prepared) {
+    if (prepared && !temporary) {
         CachePreDMA(batch.data, &prepared, DMA_ReadFromRAM);
     }
 
@@ -2740,20 +2852,15 @@ static LONG drawBatch(struct List* boards, const struct NvidiaProgramBatchDraw* 
         // Drain client BAR writes to programs and texture storage before the doorbell.
         readVram(card, card->gr_queue.fence);
         if (fence) {
-            ULONG offset = asyncPacketOffset(card, slot);
-            struct AsyncSlot* next = &ring->slots[slot];
-            if (enqueueGm206Packet(&card->gr_queue, &next->packet, card->gr_context.scratch + offset,
-                    card->gr_context.scratch_va + offset, card->gr_queue.fence + asyncFenceOffset(slot),
-                    card->batch_words, words, batch.push.sequence)) {
-                ++ring->count;
-                next->used = prepared;
-                setFence(fence, card, ++ring->issued);
-                result = NVIDIA_QUEUE_ACCEPTED;
+            result = publishAsyncPacket(card, slot, &batch.push, prepared, fence);
+            if (result == NVIDIA_QUEUE_ACCEPTED) {
+                card->gr_context.legacy_front_face = batch.push.legacy_front_face;
                 goto finished;
             }
         } else {
             enum Gm206Submit status = submitGm206Queue(&card->gr_queue, card->batch_words, words, batch.push.sequence);
             if (completeGraphics(card, status)) {
+                card->gr_context.legacy_front_face = batch.push.legacy_front_face;
                 result = NVIDIA_BATCH_COMPLETE;
             } else if (status != GM206_NOT_SUBMITTED) {
                 result = NVIDIA_BATCH_FAILED;
@@ -2761,26 +2868,74 @@ static LONG drawBatch(struct List* boards, const struct NvidiaProgramBatchDraw* 
         }
     }
 
-    if (batch.used) {
+    if (batch.used && !temporary) {
         CachePostDMA(batch.data, &prepared, DMA_ReadFromRAM);
     }
 finished:
+    if (temporary) {
+        card->board->FreeCardMem(card->board, temporary);
+    }
     ReleaseSemaphore(&card->engine_lock);
     return result;
 }
 
 LONG drawGm206ProgramBatch(struct List* boards, const struct NvidiaProgramBatchDraw* draws, ULONG count)
 {
-    return drawBatch(boards, draws, NULL, count, NULL);
+    return drawBatch(boards, draws, NULL, count, NULL, NULL);
 }
 
 LONG drawGm206StreamBatch(struct List* boards, const struct NvidiaStreamBatchDraw* draws, ULONG count)
 {
-    return drawBatch(boards, NULL, draws, count, NULL);
+    return drawBatch(boards, NULL, draws, count, NULL, NULL);
 }
 
 LONG queueGm206StreamBatch(struct List* boards, const struct NvidiaStreamBatchDraw* draws, ULONG count,
     struct NvidiaBatchFence* fence)
 {
-    return fence ? drawBatch(boards, NULL, draws, count, fence) : NVIDIA_QUEUE_REJECTED;
+    return fence ? drawBatch(boards, NULL, draws, count, fence, NULL) : NVIDIA_QUEUE_REJECTED;
+}
+
+LONG queueGm206Clear(struct List* boards, const struct G84RenderCommand* clear,
+    const struct NvidiaStencilState* stencil, struct NvidiaBatchFence* fence)
+{
+    if (!clear || !clear->state || clear->operation != NVIDIA_RENDER_CLEAR || !fence) {
+        return NVIDIA_QUEUE_REJECTED;
+    }
+    struct Gm206Card* card = renderingCard(boards, clear->state->target.surface);
+    if (!card) {
+        return NVIDIA_QUEUE_REJECTED;
+    }
+
+    struct ExecBase* SysBase = card->exec;
+    ObtainSemaphore(&card->engine_lock);
+    unsigned slot;
+    LONG result = NVIDIA_QUEUE_REJECTED;
+    if (card->gr_ready && card->ce_ready) {
+        result = selectAsyncSlot(card, fence, &slot);
+    }
+    if (result == NVIDIA_QUEUE_ACCEPTED) {
+        struct ProgramBatch batch = {.push = {.words = card->batch_words, .capacity = GM206_GR_PUSH_WORDS,
+            .fence = card->gr_queue.fence_va + asyncFenceOffset(slot), .sequence = nextGm206Sequence(&card->gr_queue)}};
+        if (!renderCommand(card, clear, NULL, NULL, stencil, &batch)) {
+            result = NVIDIA_QUEUE_REJECTED;
+        } else if (!batch.push.used) {
+            setFence(fence, card, card->async.issued);
+        } else if (finishQueuedGm206DrawBatch(&batch.push)) {
+            result = publishAsyncPacket(card, slot, &batch.push, 0, fence);
+        } else {
+            result = NVIDIA_QUEUE_REJECTED;
+        }
+    }
+    ReleaseSemaphore(&card->engine_lock);
+    return result;
+}
+
+LONG drawGm206RasterBatch(struct List* boards, const struct NvidiaStreamBatchDraw* draws, ULONG count,
+    const struct NvidiaRasterState* const* raster, struct NvidiaBatchFence* fence)
+{
+    const struct NvidiaRasterState* legacy = NULL;
+    if (!raster && !fence && count == 1) {
+        raster = &legacy;
+    }
+    return drawBatch(boards, NULL, draws, count, fence, raster);
 }

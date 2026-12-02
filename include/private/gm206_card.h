@@ -59,3 +59,8 @@ struct NvidiaBatchFence;
 LONG queueGm206StreamBatch(struct List* boards, const struct NvidiaStreamBatchDraw* draws, ULONG count,
     struct NvidiaBatchFence* fence);
 LONG getGm206Fence(struct List* boards, const struct NvidiaBatchFence* fence, BOOL wait);
+LONG queueGm206Clear(struct List* boards, const struct G84RenderCommand* clear,
+    const struct NvidiaStencilState* stencil, struct NvidiaBatchFence* fence);
+struct NvidiaRasterState;
+LONG drawGm206RasterBatch(struct List* boards, const struct NvidiaStreamBatchDraw* draws, ULONG count,
+    const struct NvidiaRasterState* const* raster, struct NvidiaBatchFence* fence);

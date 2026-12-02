@@ -11,6 +11,7 @@ struct Gm206GrContext {
     uint64_t image_va, entries_va, scratch_va;
     uint32_t patch_count;
     bool bound, ready;
+    uint16_t legacy_front_face;
 };
 
 // Includes the firmware-sized image, global graphics buffers, one private

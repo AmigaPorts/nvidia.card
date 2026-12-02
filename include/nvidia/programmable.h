@@ -297,4 +297,49 @@ static inline LONG nvidiaWaitBatchFence(struct Library* card, const struct Nvidi
         LP1(0x9c, LONG, WaitBatchFence, const struct NvidiaBatchFence*, fence, a0, , card) : NVIDIA_FENCE_FAILED;
 }
 
+static inline BOOL nvidiaHasQueuedClearInterface(const struct Library* card)
+{
+    return card && (card->lib_Version > 1 || (card->lib_Version == 1 && card->lib_Revision >= 10)) &&
+        card->lib_NegSize >= 162;
+}
+
+/* Enqueue NVIDIA_RENDER_CLEAR on the board's draw queue. The color and
+ * depth/stencil targets remain owned by the caller through completion.
+ * Return values and fence ordering are the same as nvidiaQueueStreamBatch. */
+static inline LONG nvidiaQueueClear(struct Library* card, const struct G84RenderCommand* clear,
+    const struct NvidiaStencilState* stencil, struct NvidiaBatchFence* fence)
+{
+    return nvidiaHasQueuedClearInterface(card) ?
+        LP3(0xa2, LONG, QueueClear, const struct G84RenderCommand*, clear, a0,
+            const struct NvidiaStencilState*, stencil, a1, struct NvidiaBatchFence*, fence, a2, , card) :
+        NVIDIA_QUEUE_REJECTED;
+}
+
+/* One optional record per draw. front_face is the GL winding before the
+ * viewport transform. cull_face is zero, FRONT, BACK or FRONT_AND_BACK.
+ * The caller initializes size to sizeof(struct NvidiaRasterState). */
+struct NvidiaRasterState {
+    ULONG size;
+    UWORD front_face, cull_face;
+};
+
+static inline BOOL nvidiaHasRasterInterface(const struct Library* card)
+{
+    return card && (card->lib_Version > 1 || (card->lib_Version == 1 && card->lib_Revision >= 11)) &&
+        card->lib_NegSize >= 168;
+}
+
+/* Non-NULL fence selects the same queue and statuses as nvidiaQueueStreamBatch.
+ * NULL fence completes synchronously and returns a NVIDIA_BATCH_* result.
+ * An oversized single draw can use the synchronous path with its indices and
+ * vertex streams intact. A NULL raster or member retains legacy raster state. */
+static inline LONG nvidiaQueueRasterBatch(struct Library* card, const struct NvidiaStreamBatchDraw* draws,
+    ULONG count, const struct NvidiaRasterState* const* raster, struct NvidiaBatchFence* fence)
+{
+    return nvidiaHasRasterInterface(card) ?
+        LP4(0xa8, LONG, QueueRasterBatch, const struct NvidiaStreamBatchDraw*, draws, a0, ULONG, count, d0,
+            const struct NvidiaRasterState* const*, raster, a2, struct NvidiaBatchFence*, fence, a1, , card) :
+        NVIDIA_QUEUE_REJECTED;
+}
+
 #endif

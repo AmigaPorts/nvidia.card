@@ -120,6 +120,70 @@ static bool findWord(const uint32_t* packet, size_t count, unsigned sub, unsigne
     return false;
 }
 
+static void testPolygonFacing(void)
+{
+    const struct Gm206Surface s = {0x400000, 256 * 32, 256, 64, 32, GM206_A8R8G8B8};
+    const struct Gm206Rect rect = {0, 0, 64, 32};
+    const uint32_t viewport[6] = {0};
+    const uint32_t binding[] = {0x20010582, 0};
+    const unsigned modes[] = {0, 0x404, 0x405, 0x408};
+    uint32_t packet[256];
+    struct Gm206GrState state = {
+        .program_binding = binding, .program_words = 2, .program_stride = 16, .channels = 15, .raster_face = true
+    };
+    for (unsigned primitive = 0; primitive <= 6; ++primitive) {
+        state.primitive = primitive;
+        for (unsigned winding = 0x900; winding <= 0x901; ++winding) {
+            state.front_face = winding;
+            for (unsigned i = 0; i < sizeof(modes) / sizeof(*modes); ++i) {
+                state.cull_face = modes[i];
+                size_t n = encodeGm206TiledTriangles(&s, rect, &state, viewport, 0x100000, 0x101000, 6, 0x1000, 1, packet, 256);
+                assert(n && findWord(packet, n, 0, 0x1918, modes[i] != 0));
+                assert(findWord(packet, n, 0, 0x191c, winding));
+                assert(!modes[i] || findWord(packet, n, 0, 0x1920, modes[i]));
+            }
+        }
+    }
+    state.cull_face = 0x407;
+    assert(!encodeGm206TiledTriangles(&s, rect, &state, viewport, 0x100000, 0x101000, 6, 0x1000, 1, packet, 256));
+    state.raster_face = false;
+    size_t n = encodeGm206TiledTriangles(&s, rect, &state, viewport, 0x100000, 0x101000, 6, 0x1000, 1, packet, 256);
+    assert(n && findWord(packet, n, 0, 0x1918, 0));
+
+    for (unsigned legacy = 0x900; legacy <= 0x901; ++legacy) {
+        uint32_t words[512];
+        struct Gm206DrawBatch batch = {.words = words, .capacity = 512, .fence = 0x1000,
+            .sequence = 2, .legacy_front_face = legacy};
+        state.raster_face = true;
+        state.front_face = legacy ^ 1;
+        state.cull_face = 0x405;
+        assert(appendGm206Draw(&batch, &s, rect, &state, viewport, 0x100000, 0x101000, 6));
+        size_t first = batch.used;
+        // Invalid following members cannot advance or alter the pending restore.
+        state.raster_face = false;
+        assert(!appendGm206Draw(&batch, &s, rect, &state, viewport, 0x100000, 0x101003, 6));
+        assert(batch.used == first && batch.raster_active);
+        assert(appendGm206Draw(&batch, &s, rect, &state, viewport, 0x100000, 0x101000, 6));
+        assert(words[first] == 0x20020646 && !words[first+1] && words[first+2] == legacy);
+        assert(!batch.raster_active && batch.legacy_front_face == legacy);
+
+        for (unsigned async = 0; async <= 1; ++async) {
+            batch.used = 0;
+            batch.sealed = false;
+            state.raster_face = true;
+            assert(appendGm206Draw(&batch, &s, rect, &state, viewport, 0x100000, 0x101000, 6));
+            size_t end = batch.used;
+            batch.capacity = end + (async ? 5 : 7) + 2;
+            assert(!(async ? finishQueuedGm206DrawBatch(&batch) : finishGm206DrawBatch(&batch)));
+            assert(batch.used == end && batch.raster_active && !batch.sealed);
+            batch.capacity = 512;
+            assert(async ? finishQueuedGm206DrawBatch(&batch) : finishGm206DrawBatch(&batch));
+            assert(words[end] == 0x20020646 && !words[end+1] && words[end+2] == legacy);
+            assert(batch.sealed && !batch.raster_active);
+        }
+    }
+}
+
 static void testPackedStencil(void)
 {
     const struct Gm206Surface s = {0x20000, 256 * 32, 256, 64, 32, GM206_A8R8G8B8};
@@ -143,6 +207,36 @@ static void testPackedStencil(void)
     state.channels = 3;
     n = encodeGm206TiledClear(&s, rect, &state, color, 0x1000, 2, words, 256);
     assert(findWord(words, n, 0, 0x19d0, 15));
+
+    // A queued clear emits the same surface, scissor, component, depth and
+    // stencil methods, followed directly by the ordered completion report.
+    uint32_t queued[256];
+    struct Gm206DrawBatch batch = {.words = queued, .capacity = 256, .fence = 0x1000, .sequence = 2};
+    for (unsigned channels = 0; channels < 16; ++channels) {
+        for (unsigned planes = 0; planes < 4; ++planes) {
+            state.channels = channels;
+            state.clear_depth = planes & 1;
+            state.clear_stencil = planes & 2;
+            batch.used = 0;
+            batch.sealed = false;
+            memset(queued, 0xa5, sizeof(queued));
+            n = encodeGm206TiledClear(&s, rect, &state, color, batch.fence, batch.sequence, words, 256);
+            assert(n > 7 && appendGm206Clear(&batch, &s, rect, &state, color));
+            assert(batch.used == n - 7 && !memcmp(queued, words, batch.used * sizeof(*words)));
+            assert(finishQueuedGm206DrawBatch(&batch) == n - 2);
+            assert(!memcmp(queued + n - 7, words + n - 5, 5 * sizeof(*words)));
+            assert(queued[n - 2] == 0xa5a5a5a5);
+            assert(!appendGm206Clear(&batch, &s, rect, &state, color));
+
+            batch.sealed = false;
+            batch.used = 0;
+            batch.capacity = n - 8;
+            memset(queued, 0xa5, sizeof(queued));
+            assert(!appendGm206Clear(&batch, &s, rect, &state, color));
+            assert(!batch.used && queued[0] == 0xa5a5a5a5);
+            batch.capacity = 256;
+        }
+    }
 
     state.clear_depth = state.clear_stencil = false;
     state.stencil_test = true;
@@ -274,6 +368,7 @@ int main(void)
     assert(!encodeGm206GrClear(&s, r, color, s.address + 4096, 1, packet, 64));
     testTriangles();
     testPackedStencil();
+    testPolygonFacing();
     testTiled();
     puts("GM206 B197 clear, triangle fetch, shader placement and completion packets passed.");
 }

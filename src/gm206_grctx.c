@@ -378,7 +378,12 @@ static bool programContext(struct Gm206GrContext* ctx, const struct Gm206Gr* gr,
             writeReg(io, 0x40448c, value);
             previous = value;
         }
-        writeReg(io, 0x404488, 0x80000000 | le32(methods->bytes + i));
+        uint32_t method = le32(methods->bytes + i);
+        // Keep the winding actually installed in the golden B197 context.
+        if (method == ((0x191cu / 4) << 16 | 0xb197)) {
+            ctx->legacy_front_face = value == 0x900 || value == 0x901 ? value : 0;
+        }
+        writeReg(io, 0x404488, 0x80000000 | method);
     }
     writeReg(io, 0x418e94, 0xc4230000);
     writeReg(io, 0x418e4c, 0x70000000);

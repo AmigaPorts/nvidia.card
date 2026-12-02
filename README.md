@@ -28,6 +28,10 @@ shaders and uniforms. The GLES libraries use independent texture bindings for
 each shader stage (1.4), 24-bit depth and two-sided 8-bit stencil (1.5),
 and GPU uploads and trilinear filtering of RGBA8 mipmaps (1.6). The SDK
 includes the shader reflection reader and its headers.
+
+Version 1.11 supports GPU-resident vertex streams, queued indexed draws and
+masked clears with completion fences, and front- and back-face culling.
+
 For GTX 960 3D, copy `acr/` and `gr/` from the `linux-firmware`
 package's `nvidia/gm206/` directory into `DEVS:Firmware/nvidia/gm206/`.
 

@@ -35,7 +35,8 @@ struct Gm206GrState {
     uint8_t depth_bits, channels;
     bool depth_write, clear_depth, blend, polygon_offset;
     struct Gm206StencilFace stencil[2];
-    uint16_t front_face;
+    uint16_t front_face, cull_face;
+    bool raster_face;
     uint8_t stencil_value;
     bool stencil_test, clear_stencil;
     const struct Gm206IndexBuffer* indices;
@@ -68,9 +69,12 @@ struct Gm206DrawBatch {
     size_t capacity, used;
     uint64_t fence;
     uint32_t sequence;
-    bool sealed;
+    bool sealed, raster_active;
+    uint16_t legacy_front_face;
 };
 
+bool appendGm206Clear(struct Gm206DrawBatch* batch, const struct Gm206Surface* surface,
+    struct Gm206Rect rect, const struct Gm206GrState* state, const uint32_t color[4]);
 bool appendGm206Draw(struct Gm206DrawBatch* batch, const struct Gm206Surface* surface,
     struct Gm206Rect rect, const struct Gm206GrState* state, const uint32_t viewport[6],
     uint64_t programs, uint64_t vertices, unsigned count);

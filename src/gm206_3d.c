@@ -228,7 +228,7 @@ static unsigned bindTarget(const struct Gm206Surface* s, const struct Gm206GrSta
     return length;
 }
 
-size_t encodeGm206TiledClear(const struct Gm206Surface* s, struct Gm206Rect rect, const struct Gm206GrState* state,
+static size_t encodeClear(const struct Gm206Surface* s, struct Gm206Rect rect, const struct Gm206GrState* state,
     const uint32_t color[4], uint64_t fence, uint32_t sequence, uint32_t* words, size_t capacity)
 {
     if (!color || !words || !validTarget(s, rect, fence, sequence) || !validState(s, state)) {
@@ -252,9 +252,7 @@ size_t encodeGm206TiledClear(const struct Gm206Surface* s, struct Gm206Rect rect
         method(0x10f8, 1), 0x10u | stencil,
         method(0x0d80, 4), color[0], color[1], color[2], color[3],
         method(0x0d90, 1), state ? state->depth_value : 0,
-        method(0x19d0, 1), state ? (state->channels << 2) | (stencil << 1) | state->clear_depth : 0x3c,
-        method(0x0110, 1), 0,
-        method(0x1b00, 4), (uint32_t)(fence >> 32), (uint32_t)fence, sequence, 0x1000f010
+        method(0x19d0, 1), state ? (state->channels << 2) | (stencil << 1) | state->clear_depth : 0x3c
     };
     return renderPacket(words, capacity, setup, setup_count, packet, sizeof(packet) / sizeof(*packet));
 }
@@ -386,10 +384,22 @@ static size_t encodeTiledDraw(const struct Gm206Surface* s, struct Gm206Rect rec
         bytes > limit - vertex_data) {
         return 0;
     }
+    if (state && state->raster_face &&
+        ((state->front_face != 0x900 && state->front_face != 0x901) ||
+         (state->cull_face && state->cull_face != 0x404 && state->cull_face != 0x405 && state->cull_face != 0x408))) {
+        return 0;
+    }
     uint64_t end = vertex_data + bytes - 1;
-    uint32_t setup[64];
+    uint32_t setup[67];
     unsigned setup_count = bindTarget(s, state, setup);
     setup_count += bindStencil(state, setup + setup_count);
+    if (state && state->raster_face) {
+        setup[setup_count++] = method(0x191c, state->cull_face ? 2 : 1);
+        setup[setup_count++] = state->front_face;
+        if (state->cull_face) {
+            setup[setup_count++] = state->cull_face;
+        }
+    }
     unsigned mask = state ? state->channels : 15;
     uint32_t blend[4] = {0};
     if (state && state->blend) {
@@ -415,7 +425,7 @@ static size_t encodeTiledDraw(const struct Gm206Surface* s, struct Gm206Rect rec
         0x4000 | (state && state->blend ? state->src_rgb : 1), 0x4000 | (state && state->blend ? state->dst_rgb : 0),
         state && state->blend ? state->equation_alpha : 0x8006u, 0x4000 | (state && state->blend ? state->src_alpha : 1),
         method(0x1358, 3), 0x4000 | (state && state->blend ? state->dst_alpha : 0), 1, state && state->blend,
-        method(0x1918, 1), 0, method(0x1a00, 1), (mask & 1) | ((mask & 2) << 3) | ((mask & 4) << 6) | ((mask & 8) << 9), method(0x0fac, 1), 1,
+        method(0x1918, 1), state && state->raster_face && state->cull_face, method(0x1a00, 1), (mask & 1) | ((mask & 2) << 3) | ((mask & 4) << 6) | ((mask & 8) << 9), method(0x0fac, 1), 1,
         method(0x11e0, 4), 0x88888888, 0x88888888, 0x88888888, 0x88888888,
     };
     const uint32_t clip_input[] = {
@@ -497,6 +507,33 @@ static void encodeDrawRelease(uint32_t* words, uint64_t fence, uint32_t sequence
     encodeEndReport(words + 2, fence, sequence);
 }
 
+size_t encodeGm206TiledClear(const struct Gm206Surface* s, struct Gm206Rect rect, const struct Gm206GrState* state,
+    const uint32_t color[4], uint64_t fence, uint32_t sequence, uint32_t* words, size_t capacity)
+{
+    if (capacity < GM206_DRAW_RELEASE_WORDS) {
+        return 0;
+    }
+    size_t n = encodeClear(s, rect, state, color, fence, sequence, words, capacity - GM206_DRAW_RELEASE_WORDS);
+    if (!n) {
+        return 0;
+    }
+    encodeDrawRelease(words + n, fence, sequence);
+    return n + GM206_DRAW_RELEASE_WORDS;
+}
+
+bool appendGm206Clear(struct Gm206DrawBatch* batch, const struct Gm206Surface* surface,
+    struct Gm206Rect rect, const struct Gm206GrState* state, const uint32_t color[4])
+{
+    if (!batch || !batch->words || batch->sealed || batch->used > batch->capacity ||
+        batch->capacity > GM206_GR_PUSH_WORDS) {
+        return false;
+    }
+    size_t n = encodeClear(surface, rect, state, color, batch->fence, batch->sequence,
+        batch->words + batch->used, batch->capacity - batch->used);
+    batch->used += n;
+    return n != 0;
+}
+
 size_t encodeGm206TiledTriangles(const struct Gm206Surface* s, struct Gm206Rect rect, const struct Gm206GrState* state, const uint32_t viewport[6],
     uint64_t programs, uint64_t vertex_data, unsigned vertices, uint64_t fence, uint32_t sequence,
     uint32_t* words, size_t capacity)
@@ -513,6 +550,15 @@ size_t encodeGm206TiledTriangles(const struct Gm206Surface* s, struct Gm206Rect 
     return n + GM206_DRAW_RELEASE_WORDS;
 }
 
+// Legacy shaders can read FRONT_FACE even with culling and stencil disabled.
+// Restore the channel's preceding legacy state when returning to such a draw.
+static void restorePolygonFacing(uint32_t* words, uint16_t front)
+{
+    words[0] = method(0x1918, 2);
+    words[1] = 0;
+    words[2] = front;
+}
+
 bool appendGm206Draw(struct Gm206DrawBatch* batch, const struct Gm206Surface* surface,
     struct Gm206Rect rect, const struct Gm206GrState* state, const uint32_t viewport[6],
     uint64_t programs, uint64_t vertices, unsigned count)
@@ -522,10 +568,28 @@ bool appendGm206Draw(struct Gm206DrawBatch* batch, const struct Gm206Surface* su
         return false;
     }
 
+    bool explicit_face = state && state->raster_face;
+    size_t restore = batch->raster_active && !explicit_face ? 3 : 0;
+    size_t space = batch->capacity - batch->used - GM206_DRAW_RELEASE_WORDS;
+    if (space < restore || (explicit_face && batch->legacy_front_face != 0x900 && batch->legacy_front_face != 0x901)) {
+        return false;
+    }
+
+    uint32_t* words = batch->words + batch->used;
     size_t n = encodeTiledDraw(surface, rect, state, viewport, programs, vertices, count, batch->fence,
-        batch->sequence, batch->words + batch->used, batch->capacity - batch->used - GM206_DRAW_RELEASE_WORDS);
-    batch->used += n;
-    return n != 0;
+        batch->sequence, words + restore, space - restore);
+    if (!n) {
+        return false;
+    }
+    if (restore) {
+        restorePolygonFacing(words, batch->legacy_front_face);
+    }
+    if (!explicit_face && state && state->stencil_test) {
+        batch->legacy_front_face = state->front_face;
+    }
+    batch->raster_active = explicit_face;
+    batch->used += restore + n;
+    return true;
 }
 
 static size_t finishBatch(struct Gm206DrawBatch* batch, bool asynchronous)
@@ -534,6 +598,15 @@ static size_t finishBatch(struct Gm206DrawBatch* batch, bool asynchronous)
     if (!batch || !batch->used || !batch->words || batch->sealed || batch->capacity > GM206_GR_PUSH_WORDS ||
         batch->used > batch->capacity || batch->capacity - batch->used < n) {
         return 0;
+    }
+
+    if (batch->raster_active) {
+        if (batch->capacity - batch->used - n < 3) {
+            return 0;
+        }
+        restorePolygonFacing(batch->words + batch->used, batch->legacy_front_face);
+        batch->used += 3;
+        batch->raster_active = false;
     }
 
     if (asynchronous) {

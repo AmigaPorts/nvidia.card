@@ -71,7 +71,7 @@ int main(int argc, char** argv)
         .row_offset = 1, .tiles = {0,1,1,0,0,1,1,0}, .context_bytes = 0x2b500};
     const uint8_t ctx_data[12] = {4,2,0x40};
     const uint8_t bundle[8] = {0,0xe1,0,0,7};
-    const uint8_t method[8] = {0x97,0xb1,0,1,1};
+    const uint8_t method[16] = {0x97,0xb1,0,1,1,0,0,0, 0x97,0xb1,0x47,6,1,9,0,0};
     struct Gm206Blob files[GM206_GR_FILE_COUNT] = {
         [GM206_GR_CTX] = {ctx_data, sizeof(ctx_data)},
         [GM206_GR_BUNDLE] = {bundle, sizeof(bundle)},
@@ -97,6 +97,7 @@ int main(int argc, char** argv)
     assert(!buildGm206GrContext(&ctx, &gr, &io, &mem, (struct Gm206VramRange){BASE, bytes - 1}, (struct Gm206VramRange){0}, files));
     assert(!writes);
     assert(buildGm206GrContext(&ctx, &gr, &io, &mem, range, (struct Gm206VramRange){0}, files));
+    assert(ctx.legacy_front_face == (argc == 2 ? 0x900 : 0x901));
     uint32_t queue_pde = ctx.tables + (ctx.entries_va >> 26) * 8;
     uint32_t queue_table = (memory[queue_pde / 4 + 1] & ~1u) << 8;
     unsigned first_queue_page = (ctx.entries_va >> 12) & 16383;

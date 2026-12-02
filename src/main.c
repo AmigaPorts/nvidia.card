@@ -559,10 +559,23 @@ static LONG waitFence(const struct NvidiaBatchFence* fence asm("a0"), struct Nvi
     return getGm206Fence(&base->gm206_boards, fence, TRUE);
 }
 
+static LONG queueClear(const struct G84RenderCommand* clear asm("a0"), const struct NvidiaStencilState* stencil asm("a1"),
+    struct NvidiaBatchFence* fence asm("a2"), struct NvidiaBase* base asm("a6"))
+{
+    return queueGm206Clear(&base->gm206_boards, clear, stencil, fence);
+}
+
+static LONG queueRasterBatch(const struct NvidiaStreamBatchDraw* draws asm("a0"), ULONG count asm("d0"),
+    const struct NvidiaRasterState* const* raster asm("a2"), struct NvidiaBatchFence* fence asm("a1"),
+    struct NvidiaBase* base asm("a6"))
+{
+    return drawGm206RasterBatch(&base->gm206_boards, draws, count, raster, fence);
+}
+
 static const APTR functions[] = {
     openLib, closeLib, expungeLib, reserved, findCard, initCard, drawTriangles, drawingBoard, render,
     programTarget, createProgram, deleteProgram, drawProgram, drawSampledProgram, drawStencilProgram, renderStencil,
     createMipImage, uploadMipLevel, deleteMipImage, drawProgramBatch, createVertexStream, deleteVertexStream,
-    drawStreamBatch, queueStreamBatch, pollFence, waitFence, (APTR)-1
+    drawStreamBatch, queueStreamBatch, pollFence, waitFence, queueClear, queueRasterBatch, (APTR)-1
 };
 static const ULONG init_table[] = {sizeof(struct NvidiaBase), (ULONG)functions, 0, (ULONG)initLib};
