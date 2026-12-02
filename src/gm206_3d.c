@@ -340,7 +340,7 @@ size_t encodeGm206TiledTriangles(const struct Gm206Surface* s, struct Gm206Rect 
     unsigned stride = programmable ? state->program_stride : textures ? 36 : 20;
     uint64_t bytes = (uint64_t)vertices * stride;
     if (!words || !viewport || !vertices || (!programmable && vertices % 3) ||
-        (programmable && (state->primitive > 6 || stride > 256 || stride % 16)) || !validTarget(s, rect, fence, sequence) || !validState(s, state) ||
+        (programmable && (state->primitive > 6 || stride > 256 || stride % 4)) || !validTarget(s, rect, fence, sequence) || !validState(s, state) ||
         (programs & 255) || programs > limit - 512 || (vertex_data & 3) || vertex_data >= limit ||
         bytes > limit - vertex_data) {
         return 0;

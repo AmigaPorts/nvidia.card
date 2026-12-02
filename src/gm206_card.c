@@ -49,6 +49,7 @@ struct NvidiaProgramHandle {
     APTR storage;
     uint32_t base, uniform[2], uniform_bytes[2], registers[2];
     UBYTE sampler_count[2];
+    UBYTE attribute_words[16], attribute_offset[17];
     struct Gm206ProgramLayout layout;
 };
 
@@ -1563,6 +1564,15 @@ struct NvidiaProgramHandle* createGm206Program(struct List* boards, const struct
             }
         }
     }
+    // SPHv3 type 1 stores a four-component input mask per generic attribute.
+    // Fetch through the highest consumed component, including holes before it.
+    for (unsigned i = 0; i < 16; ++i) {
+        unsigned mask = (vs.image[24 + i / 2] >> ((i % 2) * 4)) & 15;
+        unsigned width = mask ? 32u - __builtin_clz(mask) : 0;
+        program->attribute_words[i] = width;
+        program->attribute_offset[i + 1] = program->attribute_offset[i] + width;
+    }
+
     program->layout = layout;
     program->uniform[0] = program->base + vertex_cb;
     program->uniform[1] = program->base + fragment_cb;
@@ -1605,16 +1615,20 @@ void deleteGm206Program(struct List* boards, struct NvidiaProgramHandle* program
     }
 }
 
-static unsigned encodeAttributes(uint32_t* words, unsigned slots, uint64_t address, uint32_t bytes)
+static unsigned encodeAttributes(uint32_t* words, unsigned slots, uint64_t address,
+    uint32_t bytes, unsigned stride, const struct NvidiaProgramHandle* packed)
 {
+    // B197 stream zero float formats, indexed by component count (zero disables the slot).
+    static const uint32_t formats[] = {0x38200040, 0x3a400000, 0x38800000, 0x38400000, 0x38200000};
     unsigned n = 0;
     words[n++] = 0x20100000u | (0x1160 >> 2);
     for (unsigned i = 0; i < 16; ++i) {
-        // B197 float4 attribute sourced from stream zero, or inactive.
-        words[n++] = i < slots ? 0x38200000u | (i * 16u << 7) : 0x38200040u;
+        unsigned width = i < slots ? (packed ? packed->attribute_words[i] : 4) : 0;
+        unsigned offset = packed ? packed->attribute_offset[i] * 4u : i * 16u;
+        words[n++] = formats[width] | (width ? offset << 7 : 0);
     }
     words[n++] = 0x20030000u | (0x1c00 >> 2);
-    words[n++] = slots ? 0x1000u | (16 * slots) : 0;
+    words[n++] = stride ? 0x1000u | stride : 0;
     words[n++] = address >> 32;
     words[n++] = address;
     uint64_t end = bytes ? address + bytes - 1 : address;
@@ -1848,6 +1862,32 @@ static BOOL bindSamplers(struct Gm206Card* card, const struct NvidiaProgramHandl
     return TRUE;
 }
 
+static void copyPackedVertices(ULONG* output, const struct NvidiaProgramDraw* draw,
+    const struct NvidiaProgramHandle* program)
+{
+    const FLOAT* input = draw->attributes;
+    for (unsigned vertex = 0; vertex < draw->vertices; ++vertex) {
+        for (unsigned slot = 0; slot < draw->slots; ++slot) {
+            unsigned width = program->attribute_words[slot];
+            switch (width) {
+                case 4:
+                    output[3] = __builtin_bswap32(floatBits(input[3]));
+                    /* fall through */
+                case 3:
+                    output[2] = __builtin_bswap32(floatBits(input[2]));
+                    /* fall through */
+                case 2:
+                    output[1] = __builtin_bswap32(floatBits(input[1]));
+                    /* fall through */
+                case 1:
+                    output[0] = __builtin_bswap32(floatBits(input[0]));
+            }
+            input += 4;
+            output += width;
+        }
+    }
+}
+
 static BOOL submitProgram(struct Gm206Card* card, const struct NvidiaProgramDraw* draw,
     const struct Gm206Surface* tiled, struct Gm206Rect rect, struct Gm206GrState* gr,
     const struct NvidiaProgramSamplers* samplers)
@@ -1888,6 +1928,11 @@ static BOOL submitProgram(struct Gm206Card* card, const struct NvidiaProgramDraw
     if (stride && (!draw->attributes || draw->vertices > card->board->MemorySize / stride)) {
         return FALSE;
     }
+    unsigned packed_stride = 4u * program->attribute_offset[draw->slots];
+    bool packed = card->vertex_data && packed_stride < stride && draw->vertices * packed_stride <= card->vertex_bytes;
+    if (packed) {
+        stride = packed_stride;
+    }
     uint32_t bytes = draw->vertices * stride;
     uint64_t stream = card->gr_context.scratch_va + VERTEX_DATA;
     uint32_t physical = card->gr_context.scratch + VERTEX_DATA;
@@ -1918,7 +1963,7 @@ static BOOL submitProgram(struct Gm206Card* card, const struct NvidiaProgramDraw
         n += texture_words;
     }
     gr->program_binding = binding;
-    gr->program_words = n + encodeAttributes(binding + n, draw->slots, stream, bytes);
+    gr->program_words = n + encodeAttributes(binding + n, draw->slots, stream, bytes, stride, packed ? program : NULL);
     gr->program_stride = stride;
     gr->primitive = draw->primitive;
 
@@ -1933,7 +1978,9 @@ static BOOL submitProgram(struct Gm206Card* card, const struct NvidiaProgramDraw
     BOOL ok = FALSE;
     if (words) {
         BOOL dma = card->vertex_data && !larger && bytes;
-        if (dma) {
+        if (dma && packed) {
+            copyPackedVertices(card->vertex_data, draw, program);
+        } else if (dma) {
             const FLOAT* input = draw->attributes;
             const FLOAT* end = input + bytes / sizeof(*input);
             ULONG* output = card->vertex_data;
