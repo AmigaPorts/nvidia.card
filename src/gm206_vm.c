@@ -135,8 +135,8 @@ static uint32_t systemPte(const struct Gm206Memory* memory, const struct Gm206Vm
     return (uint32_t)table + ((uint32_t)(va >> 12) * 8 & (table_bytes - 1));
 }
 
-bool mapGm206SystemMemory(const struct Gm206Memory* memory, const struct Gm206Vm* vm,
-    uint64_t va, uint64_t bus, uint32_t bytes)
+static bool mapSystemPages(const struct Gm206Memory* memory, const struct Gm206Vm* vm,
+    uint64_t va, uint64_t bus, uint32_t bytes, bool empty)
 {
     const uint64_t limit = UINT64_C(1) << 40;
     if (!memory || !memory->bar1.read32 || !memory->write32 || !vm ||
@@ -151,7 +151,11 @@ bool mapGm206SystemMemory(const struct Gm206Memory* memory, const struct Gm206Vm
 
     for (uint32_t offset = 0; offset < bytes; offset += 4096) {
         uint32_t pte = systemPte(memory, vm, va + offset);
-        if (!pte || (memory->bar1.read32(memory->bar1.context, pte) & 15) != 1 ||
+        if (!pte) {
+            return false;
+        }
+        uint32_t previous = memory->bar1.read32(memory->bar1.context, pte);
+        if ((empty ? previous != 0 : (previous & 15) != 1) ||
             memory->bar1.read32(memory->bar1.context, pte + 4)) {
             return false;
         }
@@ -197,4 +201,16 @@ bool flushGm206Vm(const struct Gm206HdmiIo* io, const struct Gm206Vm* vm)
     io->write32(io->registers.context, 0x100cb8, vm->directory >> 8);
     io->write32(io->registers.context, 0x100cbc, 0x80000001);
     return waitRegister(io, 0x100c80, 0x8000, true);
+}
+
+bool mapGm206SystemMemory(const struct Gm206Memory* memory, const struct Gm206Vm* vm,
+    uint64_t va, uint64_t bus, uint32_t bytes)
+{
+    return mapSystemPages(memory, vm, va, bus, bytes, false);
+}
+
+bool mapGm206EmptySystemMemory(const struct Gm206Memory* memory, const struct Gm206Vm* vm,
+    uint64_t va, uint64_t bus, uint32_t bytes)
+{
+    return mapSystemPages(memory, vm, va, bus, bytes, true);
 }

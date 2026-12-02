@@ -47,3 +47,15 @@ const struct NvidiaMipImage* createGm206MipImage(struct List* boards, struct Boa
 BOOL uploadGm206MipLevel(struct List* boards, const struct NvidiaMipImage* image, UWORD level,
     const void* rgba, ULONG pitch);
 void deleteGm206MipImage(struct List* boards, const struct NvidiaMipImage* image);
+
+struct NvidiaVertexStream;
+struct NvidiaStreamBatchDraw;
+struct NvidiaVertexStream* createGm206VertexStream(struct List* boards, const struct RenderInfo* surface,
+    const FLOAT* attributes, ULONG rows);
+void deleteGm206VertexStream(struct List* boards, const struct NvidiaVertexStream* stream);
+LONG drawGm206StreamBatch(struct List* boards, const struct NvidiaStreamBatchDraw* draws, ULONG count);
+
+struct NvidiaBatchFence;
+LONG queueGm206StreamBatch(struct List* boards, const struct NvidiaStreamBatchDraw* draws, ULONG count,
+    struct NvidiaBatchFence* fence);
+LONG getGm206Fence(struct List* boards, const struct NvidiaBatchFence* fence, BOOL wait);

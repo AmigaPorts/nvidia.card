@@ -38,6 +38,7 @@ static BOOL testBatch(struct Library* card, struct BoardInfo* board, unsigned si
     UWORD* depth = (UWORD*)(base + 5 * Page);
     struct RenderInfo ri = {.Memory = linear, .BytesPerRow = Width * 2, .RGBFormat = RGBFB_R5G6B5PC};
     struct NvidiaProgramHandle* programs[2] = {NULL, NULL};
+    struct NvidiaVertexStream* stream = NULL;
     BOOL ok = FALSE;
 
     for (unsigned i = 0; i < 2; ++i) {
@@ -87,7 +88,16 @@ static BOOL testBatch(struct Library* card, struct BoardInfo* board, unsigned si
         batch[i] = (struct NvidiaProgramBatchDraw){.draw = &draws[i], .samplers = &samplers[i]};
     }
 
-    for (unsigned run = 0; run < 4; ++run) {
+    unsigned runs = 4;
+    if (nvidiaHasVertexStreamInterface(card)) {
+        stream = nvidiaCreateVertexStream(card, &ri, &quad[0][0], 4);
+        if (!stream) {
+            goto finished;
+        }
+        runs = nvidiaHasAsyncInterface(card) ? 6 : 5;
+    }
+
+    for (unsigned run = 0; run < runs; ++run) {
         for (unsigned i = 0; i < 7 * Page; ++i) {
             base[i] = 0xa5;
         }
@@ -110,7 +120,28 @@ static BOOL testBatch(struct Library* card, struct BoardInfo* board, unsigned si
             if (run == 2) {
                 tex[2].rgba = state.color;
             }
-            result = nvidiaDrawProgramBatch(card, batch, 3);
+            if (run < 4) {
+                result = nvidiaDrawProgramBatch(card, batch, 3);
+            } else {
+                struct NvidiaVertexInput position = {.stream = stream};
+                struct NvidiaStreamBatchDraw commands[3];
+                for (unsigned i = 0; i < 3; ++i) {
+                    commands[i] = (struct NvidiaStreamBatchDraw){.command = batch[i]};
+                }
+                draws[1].attributes = NULL;
+                commands[1].inputs = &position;
+
+                if (run == 4) {
+                    result = nvidiaDrawStreamBatch(card, commands, 3);
+                } else {
+                    struct NvidiaBatchFence fence;
+                    if (nvidiaQueueStreamBatch(card, commands, 3, &fence) != NVIDIA_QUEUE_ACCEPTED ||
+                        nvidiaWaitBatchFence(card, &fence) != NVIDIA_FENCE_COMPLETE ||
+                        nvidiaPollBatchFence(card, &fence) != NVIDIA_FENCE_COMPLETE) {
+                        goto finished;
+                    }
+                }
+            }
             tex[2].rgba = images + 1024;
         }
 
@@ -127,7 +158,7 @@ static BOOL testBatch(struct Library* card, struct BoardInfo* board, unsigned si
             if (!run) {
                 reference[i] = linear[i];
                 reference_depth[i] = depth[i];
-            } else if (run == 3) {
+            } else if (!rejected) {
                 errors += linear[i] != reference[i] || depth[i] != reference_depth[i];
             }
         }
@@ -145,6 +176,7 @@ static BOOL testBatch(struct Library* card, struct BoardInfo* board, unsigned si
     ok = TRUE;
 
 finished:
+    nvidiaDeleteVertexStream(card, stream);
     for (unsigned i = 0; i < 2; ++i) {
         nvidiaDeleteProgram(card, programs[i]);
     }

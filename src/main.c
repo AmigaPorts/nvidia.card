@@ -526,9 +526,43 @@ static LONG drawProgramBatch(const struct NvidiaProgramBatchDraw* draws asm("a0"
     return drawGm206ProgramBatch(&base->gm206_boards, draws, count);
 }
 
+static struct NvidiaVertexStream* createVertexStream(const struct RenderInfo* surface asm("a0"),
+    const FLOAT* attributes asm("a1"), ULONG rows asm("d0"), struct NvidiaBase* base asm("a6"))
+{
+    return createGm206VertexStream(&base->gm206_boards, surface, attributes, rows);
+}
+
+static void deleteVertexStream(const struct NvidiaVertexStream* stream asm("a0"), struct NvidiaBase* base asm("a6"))
+{
+    deleteGm206VertexStream(&base->gm206_boards, stream);
+}
+
+static LONG drawStreamBatch(const struct NvidiaStreamBatchDraw* draws asm("a0"), ULONG count asm("d0"),
+    struct NvidiaBase* base asm("a6"))
+{
+    return drawGm206StreamBatch(&base->gm206_boards, draws, count);
+}
+
+static LONG queueStreamBatch(const struct NvidiaStreamBatchDraw* draws asm("a0"), ULONG count asm("d0"),
+    struct NvidiaBatchFence* fence asm("a1"), struct NvidiaBase* base asm("a6"))
+{
+    return queueGm206StreamBatch(&base->gm206_boards, draws, count, fence);
+}
+
+static LONG pollFence(const struct NvidiaBatchFence* fence asm("a0"), struct NvidiaBase* base asm("a6"))
+{
+    return getGm206Fence(&base->gm206_boards, fence, FALSE);
+}
+
+static LONG waitFence(const struct NvidiaBatchFence* fence asm("a0"), struct NvidiaBase* base asm("a6"))
+{
+    return getGm206Fence(&base->gm206_boards, fence, TRUE);
+}
+
 static const APTR functions[] = {
     openLib, closeLib, expungeLib, reserved, findCard, initCard, drawTriangles, drawingBoard, render,
     programTarget, createProgram, deleteProgram, drawProgram, drawSampledProgram, drawStencilProgram, renderStencil,
-    createMipImage, uploadMipLevel, deleteMipImage, drawProgramBatch, (APTR)-1
+    createMipImage, uploadMipLevel, deleteMipImage, drawProgramBatch, createVertexStream, deleteVertexStream,
+    drawStreamBatch, queueStreamBatch, pollFence, waitFence, (APTR)-1
 };
 static const ULONG init_table[] = {sizeof(struct NvidiaBase), (ULONG)functions, 0, (ULONG)initLib};

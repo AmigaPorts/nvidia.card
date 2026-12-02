@@ -52,3 +52,6 @@ bool mapGm206SystemMemory(const struct Gm206Memory* memory, const struct Gm206Vm
 
 // Drain BAR writes, then invalidate this PDB before activating the engine.
 bool flushGm206Vm(const struct Gm206HdmiIo* io, const struct Gm206Vm* vm);
+
+bool mapGm206EmptySystemMemory(const struct Gm206Memory* memory, const struct Gm206Vm* vm,
+    uint64_t va, uint64_t bus, uint32_t bytes);

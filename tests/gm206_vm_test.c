@@ -92,6 +92,17 @@ int main(void)
         assert(!mapGm206SystemMemory(&mem, &vm, va, 0x12345000, 4096));
         assert(writes == 2);
 
+        // A per-packet DMA mapping must fill only empty PTEs and reject a
+        // partially occupied range before publishing any translations.
+        uint64_t hole = va + 4096;
+        writes = 0;
+        assert(!mapGm206EmptySystemMemory(&mem, &vm, hole, 0xabc000, 8192));
+        assert(!writes && !words[pte / 4 + 2]);
+        assert(mapGm206EmptySystemMemory(&mem, &vm, hole, 0xabc000, 4096));
+        assert(words[pte / 4 + 2] == 0xabc5 && words[pte / 4 + 3] == 5);
+        assert(!mapGm206EmptySystemMemory(&mem, &vm, hole, 0xdef000, 4096));
+        assert(writes == 2);
+
         struct Gm206VmMapping depth = {va, physical, 4096, false, GM206_Z24S8};
         assert(buildGm206Vm(&mem, directory, capacity, shift, &depth, 1, &vm));
         assert(words[pte / 4] == (physical >> 8 | 1));

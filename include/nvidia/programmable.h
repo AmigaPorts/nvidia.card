@@ -200,4 +200,101 @@ static inline LONG nvidiaDrawProgramBatch(struct Library* card, const struct Nvi
             ULONG, count, d0, , card) : NVIDIA_BATCH_REJECTED;
 }
 
+/* Immutable native-endian float4 rows, retained by this board until deleted.
+ * A resident input starts at first and has data == NULL and stride == 0.
+ * A CPU input has stream == NULL, first == 0, and a native float4 at data
+ * for each row, spaced stride bytes apart. Zero stride supplies one value
+ * for the whole draw. CPU inputs and all handles remain valid until return. */
+struct NvidiaVertexStream;
+struct NvidiaVertexInput {
+    const struct NvidiaVertexStream* stream;
+    const FLOAT* data;
+    ULONG first;
+    ULONG stride;
+};
+
+struct NvidiaStreamBatchDraw {
+    struct NvidiaProgramBatchDraw command;
+    /* One input per reflected slot, with command.draw->attributes == NULL.
+     * NULL selects the existing interleaved draw representation. */
+    const struct NvidiaVertexInput* inputs;
+};
+
+static inline BOOL nvidiaHasVertexStreamInterface(const struct Library* card)
+{
+    return card && (card->lib_Version > 1 || (card->lib_Version == 1 && card->lib_Revision >= 8)) &&
+        card->lib_NegSize >= 138;
+}
+
+static inline struct NvidiaVertexStream* nvidiaCreateVertexStream(struct Library* card,
+    const struct RenderInfo* surface, const FLOAT* attributes, ULONG rows)
+{
+    return nvidiaHasVertexStreamInterface(card) ?
+        LP3(0x7e, struct NvidiaVertexStream*, CreateVertexStream, const struct RenderInfo*, surface, a0,
+            const FLOAT*, attributes, a1, ULONG, rows, d0, , card) : (struct NvidiaVertexStream*)0;
+}
+
+static inline void nvidiaDeleteVertexStream(struct Library* card, const struct NvidiaVertexStream* stream)
+{
+    if (stream && nvidiaHasVertexStreamInterface(card)) {
+        LP1NR(0x84, DeleteVertexStream, const struct NvidiaVertexStream*, stream, a0, , card);
+    }
+}
+
+/* Same batching, ordering and return values as nvidiaDrawProgramBatch(). */
+static inline LONG nvidiaDrawStreamBatch(struct Library* card, const struct NvidiaStreamBatchDraw* draws, ULONG count)
+{
+    return nvidiaHasVertexStreamInterface(card) ?
+        LP2(0x8a, LONG, DrawStreamBatch, const struct NvidiaStreamBatchDraw*, draws, a0,
+            ULONG, count, d0, , card) : NVIDIA_BATCH_REJECTED;
+}
+
+/* The board and library must remain open while a fence is in use. Fences
+ * cover every earlier submitted draw on the board, including other clients. */
+struct NvidiaBatchFence {
+    struct BoardInfo* board;
+    ULONG high, low;
+};
+
+enum {
+    NVIDIA_QUEUE_FAILED = -1,
+    NVIDIA_QUEUE_REJECTED = 0,
+    NVIDIA_QUEUE_ACCEPTED = 1,
+    NVIDIA_QUEUE_BUSY = 2,
+    NVIDIA_FENCE_FAILED = -1,
+    NVIDIA_FENCE_PENDING = 0,
+    NVIDIA_FENCE_COMPLETE = 1
+};
+
+static inline BOOL nvidiaHasAsyncInterface(const struct Library* card)
+{
+    return card && (card->lib_Version > 1 || (card->lib_Version == 1 && card->lib_Revision >= 9)) &&
+        card->lib_NegSize >= 156;
+}
+
+/* Source CPU arrays, uniforms, indices, and draw descriptions are copied
+ * before acceptance. The linear P96 surface is used only to validate and
+ * identify the board. Keep tiled color/depth storage and sampled resources
+ * alive and unmodified until the fence retires. REJECTED and BUSY submit
+ * nothing. BUSY returns the oldest outstanding fence. Never replay FAILED. */
+static inline LONG nvidiaQueueStreamBatch(struct Library* card, const struct NvidiaStreamBatchDraw* draws,
+    ULONG count, struct NvidiaBatchFence* fence)
+{
+    return nvidiaHasAsyncInterface(card) ?
+        LP3(0x90, LONG, QueueStreamBatch, const struct NvidiaStreamBatchDraw*, draws, a0,
+            ULONG, count, d0, struct NvidiaBatchFence*, fence, a1, , card) : NVIDIA_QUEUE_REJECTED;
+}
+
+static inline LONG nvidiaPollBatchFence(struct Library* card, const struct NvidiaBatchFence* fence)
+{
+    return nvidiaHasAsyncInterface(card) ?
+        LP1(0x96, LONG, PollBatchFence, const struct NvidiaBatchFence*, fence, a0, , card) : NVIDIA_FENCE_FAILED;
+}
+
+static inline LONG nvidiaWaitBatchFence(struct Library* card, const struct NvidiaBatchFence* fence)
+{
+    return nvidiaHasAsyncInterface(card) ?
+        LP1(0x9c, LONG, WaitBatchFence, const struct NvidiaBatchFence*, fence, a0, , card) : NVIDIA_FENCE_FAILED;
+}
+
 #endif

@@ -75,3 +75,5 @@ bool appendGm206Draw(struct Gm206DrawBatch* batch, const struct Gm206Surface* su
     struct Gm206Rect rect, const struct Gm206GrState* state, const uint32_t viewport[6],
     uint64_t programs, uint64_t vertices, unsigned count);
 size_t finishGm206DrawBatch(struct Gm206DrawBatch* batch);
+
+size_t finishQueuedGm206DrawBatch(struct Gm206DrawBatch* batch);

@@ -1,7 +1,7 @@
 MEMORY
 {
     /* Module size ceiling; the HUNK loader allocates the actual linked size. */
-    rom (rx) : org = 0x00000000, l = 128K
+    rom (rx) : org = 0x00000000, l = 256K
     ram (rw) : org = 0xdeaddead, l = 0M
 }
 

@@ -62,9 +62,37 @@ struct Gm206MipImage {
     unsigned uploaded;
 };
 
+struct NvidiaVertexStream {
+    struct NvidiaVertexStream* next;
+    APTR storage;
+    uint32_t address;
+    ULONG rows;
+};
+
+enum { ASYNC_SLOTS = 4 };
+
+struct AsyncSlot {
+    struct Gm206PacketSlot packet;
+    ULONG used;
+};
+
+struct AsyncRing {
+    struct AsyncSlot slots[ASYNC_SLOTS];
+    UBYTE* allocation;
+    UBYTE* data;
+    uint64_t va, issued, completed;
+    unsigned head, count;
+    BOOL failed, disabled;
+};
+
 struct ProgramBatch {
+    UBYTE* data;
+    ULONG bytes;
+    uint64_t va;
     struct Gm206DrawBatch push;
     const struct NvidiaProgramBatchDraw* member;
+    const struct NvidiaVertexInput* inputs;
+    UWORD bound_streams;
     ULONG used;
 };
 
@@ -88,8 +116,12 @@ struct Gm206Card {
     struct Gm206AcrSize acr_size;
     struct Gm206Blob gr_files[GM206_GR_FILE_COUNT];
     struct SignalSemaphore engine_lock;
+    struct AsyncRing async;
     struct NvidiaProgramHandle* programs;
     struct Gm206MipImage* mip_images;
+    struct NvidiaVertexStream* vertex_streams[64];
+    // Shader binding, 16 attributes, and up to 16 independent stream bindings.
+    uint32_t stream_words[96 + 17 + 16 * 7];
     struct NvidiaSampler2D sampler_views[32];
     uint32_t valid_samplers;
     uint32_t userd;
@@ -287,7 +319,7 @@ static BOOL verifyGraphics(struct Gm206Card* card)
     return readVram(card, first - 4) == guard && readVram(card, first + BYTES) == guard;
 }
 
-static UBYTE* allocateVertexStream(struct Gm206Card* card, ULONG capacity, ULONG* bus_address)
+static UBYTE* allocateVertexStream(struct Gm206Card* card, ULONG capacity, ULONG* bus_address, UBYTE** backing)
 {
     struct Library* PCIEBase = card->pci.library;
     struct ExecBase* SysBase = card->exec;
@@ -323,25 +355,170 @@ static UBYTE* allocateVertexStream(struct Gm206Card* card, ULONG capacity, ULONG
         return NULL;
     }
 
-    card->vertex_allocation = allocation;
-    card->vertex_bytes = capacity;
+    *backing = allocation;
     *bus_address = bus;
     return data;
+}
+
+static ULONG asyncPacketOffset(const struct Gm206Card* card, unsigned slot)
+{
+    return (ULONG)(card->gr_context.entries_va - card->gr_context.scratch_va) -
+        (ASYNC_SLOTS - slot) * GM206_GR_PUSH_WORDS * sizeof(uint32_t);
+}
+
+static BOOL prepareAsync(struct Gm206Card* card)
+{
+    struct AsyncRing* ring = &card->async;
+    if (ring->data || ring->disabled) {
+        return ring->data != NULL;
+    }
+
+    ring->disabled = TRUE;
+    if (card->gr_context.entries_va - card->gr_context.scratch_va <
+        VERIFY_SURFACE + 4096 + ASYNC_SLOTS * GM206_GR_PUSH_WORDS * sizeof(uint32_t)) {
+        return FALSE;
+    }
+
+    ULONG bus;
+    ULONG bytes = ASYNC_SLOTS * VERTEX_BYTES;
+    UBYTE* data = allocateVertexStream(card, bytes, &bus, &ring->allocation);
+    if (!data) {
+        return FALSE;
+    }
+
+    ring->va = card->gr_context.entries_va + (2 + GM206_GR_PUSH_PAGES) * 4096;
+    if (!mapGm206EmptySystemMemory(&card->memory, &card->gr_context.vm, ring->va, bus, bytes) ||
+        !flushGm206Vm(&card->output.display, &card->gr_context.vm)) {
+        // A failed invalidate cannot rule out a live PTE. Keep this allocation
+        // through complete channel teardown, as for the original DMA stream.
+        return FALSE;
+    }
+
+    ring->data = data;
+    ring->disabled = FALSE;
+    return TRUE;
+}
+
+static uint32_t asyncFenceOffset(unsigned slot)
+{
+    // B197 reports require 16-byte alignment.
+    return (slot + 1) * 16;
+}
+
+static void releaseAsyncHead(struct Gm206Card* card)
+{
+    struct ExecBase* SysBase = card->exec;
+    struct AsyncRing* ring = &card->async;
+    struct AsyncSlot* slot = &ring->slots[ring->head];
+    if (slot->used) {
+        CachePostDMA(ring->data + ring->head * VERTEX_BYTES, &slot->used, DMA_ReadFromRAM);
+    }
+    ring->head = (ring->head + 1) % ASYNC_SLOTS;
+    --ring->count;
+}
+
+static void reapAsync(struct Gm206Card* card)
+{
+    struct AsyncRing* ring = &card->async;
+    while (ring->count) {
+        struct AsyncSlot* slot = &ring->slots[ring->head];
+        uint32_t fence = card->gr_queue.fence + asyncFenceOffset(ring->head);
+        if (!completedGm206Packet(&card->gr_queue, &slot->packet, fence)) {
+            break;
+        }
+        ++ring->completed;
+        releaseAsyncHead(card);
+    }
+}
+
+static LONG waitAsync(struct Gm206Card* card, uint64_t ticket)
+{
+    struct AsyncRing* ring = &card->async;
+    if (ticket > ring->issued) {
+        return NVIDIA_FENCE_FAILED;
+    }
+
+    ULONG elapsed = 0;
+    while (ticket > ring->completed && !ring->failed) {
+        reapAsync(card);
+        if (ticket <= ring->completed) {
+            break;
+        }
+        if (elapsed >= 2000000 && abortGm206GrQueue(&card->gr_queue)) {
+            card->gr_ready = FALSE;
+            ring->failed = TRUE;
+            while (ring->count) {
+                releaseAsyncHead(card);
+            }
+            break;
+        }
+        card->output.display.delay(card->output.display.timer, 20);
+        if (elapsed < 2000000) {
+            elapsed += 20;
+        }
+    }
+    return ticket <= ring->completed ? NVIDIA_FENCE_COMPLETE : NVIDIA_FENCE_FAILED;
+}
+
+static void lockSynchronous(struct Gm206Card* card)
+{
+    struct ExecBase* SysBase = card->exec;
+    ObtainSemaphore(&card->engine_lock);
+    if (card->async.count) {
+        waitAsync(card, card->async.issued);
+    }
+}
+
+static void setFence(struct NvidiaBatchFence* fence, struct Gm206Card* card, uint64_t ticket)
+{
+    fence->board = card->board;
+    fence->high = ticket >> 32;
+    fence->low = (ULONG)ticket;
+}
+
+LONG getGm206Fence(struct List* boards, const struct NvidiaBatchFence* fence, BOOL wait)
+{
+    struct Gm206Card* card = fence ? findGm206Board(boards, fence->board) : NULL;
+    if (!card) {
+        return NVIDIA_FENCE_FAILED;
+    }
+
+    struct ExecBase* SysBase = card->exec;
+    if (wait) {
+        ObtainSemaphore(&card->engine_lock);
+    } else if (!AttemptSemaphore(&card->engine_lock)) {
+        return NVIDIA_FENCE_PENDING;
+    }
+
+    uint64_t ticket = ((uint64_t)fence->high << 32) | fence->low;
+    LONG result;
+    if (wait) {
+        result = waitAsync(card, ticket);
+    } else {
+        reapAsync(card);
+        result = ticket <= card->async.completed ? NVIDIA_FENCE_COMPLETE :
+            ticket > card->async.issued || card->async.failed ? NVIDIA_FENCE_FAILED : NVIDIA_FENCE_PENDING;
+    }
+    ReleaseSemaphore(&card->engine_lock);
+    return result;
 }
 
 static BOOL prepareVertexStream(struct Gm206Card* card)
 {
     struct Library* PCIEBase = card->pci.library;
     ULONG bus;
-    UBYTE* data = allocateVertexStream(card, VERTEX_BYTES, &bus);
+    ULONG capacity = VERTEX_BYTES;
+    UBYTE* data = allocateVertexStream(card, capacity, &bus, &card->vertex_allocation);
     if (!data) {
-        data = allocateVertexStream(card, FIXED_VERTEX_BYTES, &bus);
+        capacity = FIXED_VERTEX_BYTES;
+        data = allocateVertexStream(card, capacity, &bus, &card->vertex_allocation);
     }
     if (!data) {
         // Retain the existing VRAM upload path if PCI DMA RAM is unavailable.
         return TRUE;
     }
 
+    card->vertex_bytes = capacity;
     UWORD command = pci_read_config_word(4, card->pci.board);
     if (command == 0xffff) {
         return FALSE;
@@ -361,6 +538,8 @@ static BOOL prepareVertexStream(struct Gm206Card* card)
     }
 
     card->vertex_data = (ULONG*)data;
+    // Install optional asynchronous pages while the GR address space is inactive.
+    prepareAsync(card);
     return TRUE;
 }
 
@@ -654,6 +833,9 @@ static BOOL releaseCard(struct Gm206Card* card)
 {
     struct Library* PCIEBase = card->pci.library;
     struct ExecBase* SysBase = card->exec;
+    if (card->async.count) {
+        waitAsync(card, card->async.issued);
+    }
     if (card->gr_context.bound || !closeGm206Queue(&card->gr_queue)) {
         return FALSE;
     }
@@ -688,6 +870,11 @@ static BOOL releaseCard(struct Gm206Card* card)
         card->vertex_allocation = NULL;
         card->vertex_data = NULL;
         card->vertex_bytes = 0;
+    }
+    if (card->async.allocation) {
+        ReleaseDMAMemoryForBoard(card->pci.board, card->async.allocation, ASYNC_SLOTS * VERTEX_BYTES + 4095);
+        card->async.allocation = NULL;
+        card->async.data = NULL;
     }
     if (card->output.binding.links && !unbindGm206Hdmi(&card->output.display, &card->output.binding)) {
         return FALSE;
@@ -1202,7 +1389,7 @@ BOOL drawGm206Triangles(struct List* boards, const struct G84DrawTarget* target,
     }
 
     struct ExecBase* SysBase = card->exec;
-    ObtainSemaphore(&card->engine_lock);
+    lockSynchronous(card);
     BOOL ok = card->gr_ready && (!rect.width || !rect.height ||
         drawLinear(card, target, &surface, rect, vertices, count));
     ReleaseSemaphore(&card->engine_lock);
@@ -1379,7 +1566,7 @@ BOOL renderGm206(struct List* boards, const struct G84RenderCommand* command, co
     }
 
     struct ExecBase* SysBase = card->exec;
-    ObtainSemaphore(&card->engine_lock);
+    lockSynchronous(card);
     BOOL ok = card->gr_ready && card->ce_ready && renderCommand(card, command, NULL, NULL, stencil, NULL);
     ReleaseSemaphore(&card->engine_lock);
     return ok;
@@ -1394,7 +1581,7 @@ static void fillRect(struct BoardInfo* board asm("a0"), struct RenderInfo* ri as
     BOOL filled = FALSE;
     if (mask == 255 && x >= 0 && width > 0 && drawingSurface(card, ri, format, y, height, &dst)) {
         struct ExecBase* SysBase = card->exec;
-        ObtainSemaphore(&card->engine_lock);
+        lockSynchronous(card);
         if (card->fill_ready) {
             enum Gm206Submit result = fillGm206Ce(&card->ce, &dst, (struct Gm206Rect){x, y, width, height}, pen);
             filled = finishDrawing(card, result);
@@ -1451,7 +1638,7 @@ static BOOL copyPixels(struct Gm206Card* card, struct RenderInfo* source, struct
     }
 
     struct ExecBase* SysBase = card->exec;
-    ObtainSemaphore(&card->engine_lock);
+    lockSynchronous(card);
     enum Gm206Submit result = GM206_NOT_SUBMITTED;
     if (card->ce_ready) {
         struct Gm206Rect rect = {.x = sx, .y = sy, .width = width, .height = height};
@@ -1626,7 +1813,7 @@ struct NvidiaProgramHandle* createGm206Program(struct List* boards, const struct
     program->registers[0] = vs.registers;
     program->registers[1] = fs.registers;
 
-    ObtainSemaphore(&card->engine_lock);
+    lockSynchronous(card);
     uploadStage(card, &image.vertex, program->base + layout.vertex);
     uploadStage(card, &image.fragment, program->base + layout.fragment);
     readVram(card, program->base + layout.fragment);
@@ -1642,7 +1829,7 @@ void deleteGm206Program(struct List* boards, struct NvidiaProgramHandle* program
         struct Gm206Card* card = (APTR)node;
         struct ExecBase* SysBase = card->exec;
 
-        ObtainSemaphore(&card->engine_lock);
+        lockSynchronous(card);
         struct NvidiaProgramHandle** entry = &card->programs;
         while (*entry && *entry != program) {
             entry = &(*entry)->next;
@@ -1660,17 +1847,86 @@ void deleteGm206Program(struct List* boards, struct NvidiaProgramHandle* program
     }
 }
 
+static struct NvidiaVertexStream** vertexStreamSlot(struct Gm206Card* card, const struct NvidiaVertexStream* stream)
+{
+    struct NvidiaVertexStream** slot = &card->vertex_streams[((ULONG)stream >> 4) & 63];
+    while (*slot && *slot != stream) {
+        slot = &(*slot)->next;
+    }
+    return slot;
+}
+
+struct NvidiaVertexStream* createGm206VertexStream(struct List* boards, const struct RenderInfo* surface,
+    const FLOAT* attributes, ULONG rows)
+{
+    struct Gm206Card* card = renderingCard(boards, surface);
+    if (!card || !card->gr_ready || !attributes || !rows || rows > UINT32_MAX / 16 ||
+        (ULONG)attributes > UINT32_MAX - (rows * 16 - 1)) {
+        return NULL;
+    }
+
+    struct ExecBase* SysBase = card->exec;
+    struct NvidiaVertexStream* stream = AllocVec(sizeof(*stream), MEMF_PUBLIC);
+    if (!stream) {
+        return NULL;
+    }
+    stream->storage = allocateProgramMemory(card, rows * 16, &stream->address);
+    if (!stream->storage) {
+        FreeVec(stream);
+        return NULL;
+    }
+    stream->rows = rows;
+
+    // The BAR and the vertex fetch engine both use little-endian words.
+    // Copy raw IEEE bits, including signed zero and NaN payloads.
+    volatile ULONG* dst = (volatile ULONG*)(card->bar1 + stream->address);
+    for (ULONG i = 0; i < rows * 4; ++i) {
+        ULONG bits;
+        __builtin_memcpy(&bits, attributes + i, sizeof(bits));
+        dst[i] = __builtin_bswap32(bits);
+    }
+    readVram(card, stream->address + rows * 16 - 4);
+
+    lockSynchronous(card);
+    struct NvidiaVertexStream** bucket = &card->vertex_streams[((ULONG)stream >> 4) & 63];
+    stream->next = *bucket;
+    *bucket = stream;
+    ReleaseSemaphore(&card->engine_lock);
+    return stream;
+}
+
+void deleteGm206VertexStream(struct List* boards, const struct NvidiaVertexStream* handle)
+{
+    for (struct Node* node = boards->lh_Head; handle && node->ln_Succ; node = node->ln_Succ) {
+        struct Gm206Card* card = (APTR)node;
+        struct ExecBase* SysBase = card->exec;
+        lockSynchronous(card);
+        struct NvidiaVertexStream** slot = vertexStreamSlot(card, handle);
+        struct NvidiaVertexStream* stream = *slot;
+        if (stream) {
+            *slot = stream->next;
+        }
+        ReleaseSemaphore(&card->engine_lock);
+        if (stream) {
+            card->board->FreeCardMem(card->board, stream->storage);
+            FreeVec(stream);
+            return;
+        }
+    }
+}
+
+// B197 float formats, indexed by component count (zero disables the slot).
+static const uint32_t vertex_formats[] = {0x38200040, 0x3a400000, 0x38800000, 0x38400000, 0x38200000};
+
 static unsigned encodeAttributes(uint32_t* words, unsigned slots, uint64_t address,
     uint32_t bytes, unsigned stride, const struct NvidiaProgramHandle* packed)
 {
-    // B197 stream zero float formats, indexed by component count (zero disables the slot).
-    static const uint32_t formats[] = {0x38200040, 0x3a400000, 0x38800000, 0x38400000, 0x38200000};
     unsigned n = 0;
     words[n++] = 0x20100000u | (0x1160 >> 2);
     for (unsigned i = 0; i < 16; ++i) {
         unsigned width = i < slots ? (packed ? packed->attribute_words[i] : 4) : 0;
         unsigned offset = packed ? packed->attribute_offset[i] * 4u : i * 16u;
-        words[n++] = formats[width] | (width ? offset << 7 : 0);
+        words[n++] = vertex_formats[width] | (width ? offset << 7 : 0);
     }
     words[n++] = 0x20030000u | (0x1c00 >> 2);
     words[n++] = stride ? 0x1000u | stride : 0;
@@ -1717,7 +1973,7 @@ const struct NvidiaMipImage* createGm206MipImage(struct List* boards, struct Boa
     image->view.pitch = layout.levels[0].pitch;
     image->layout = layout;
 
-    ObtainSemaphore(&card->engine_lock);
+    lockSynchronous(card);
     image->next = card->mip_images;
     card->mip_images = image;
     ReleaseSemaphore(&card->engine_lock);
@@ -1770,7 +2026,7 @@ BOOL uploadGm206MipLevel(struct List* boards, const struct NvidiaMipImage* view,
     for (struct Node* node = boards->lh_Head; view && node->ln_Succ; node = node->ln_Succ) {
         struct Gm206Card* card = (APTR)node;
         struct ExecBase* SysBase = card->exec;
-        ObtainSemaphore(&card->engine_lock);
+        lockSynchronous(card);
         for (struct Gm206MipImage* image = card->mip_images; image; image = image->next) {
             if (&image->view == view) {
                 BOOL ok = uploadMipLevel(card, image, level, rgba, pitch);
@@ -1788,7 +2044,7 @@ void deleteGm206MipImage(struct List* boards, const struct NvidiaMipImage* view)
     for (struct Node* node = boards->lh_Head; view && node->ln_Succ; node = node->ln_Succ) {
         struct Gm206Card* card = (APTR)node;
         struct ExecBase* SysBase = card->exec;
-        ObtainSemaphore(&card->engine_lock);
+        lockSynchronous(card);
         struct Gm206MipImage** slot = &card->mip_images;
         while (*slot && &(*slot)->view != view) {
             slot = &(*slot)->next;
@@ -2068,7 +2324,7 @@ BOOL drawGm206Program(struct List* boards, const struct NvidiaProgramDraw* draw,
     }
     struct G84RenderCommand command = {.state = draw->state, .operation = NVIDIA_RENDER_DRAW};
     struct ExecBase* SysBase = card->exec;
-    ObtainSemaphore(&card->engine_lock);
+    lockSynchronous(card);
     BOOL ok = card->gr_ready && card->ce_ready && renderCommand(card, &command, draw, samplers, stencil, NULL);
     if (!ok) {
         card->valid_samplers = 0;
@@ -2079,22 +2335,22 @@ BOOL drawGm206Program(struct List* boards, const struct NvidiaProgramDraw* draw,
 
 /* The graphics VM maps the entire stream to owned PCI DMA memory. Each member
  * gets immutable, disjoint slices until the one queue completion. */
-static BOOL batchSlice(struct Gm206Card* card, struct ProgramBatch* batch, ULONG align, ULONG size,
+static BOOL batchSlice(struct ProgramBatch* batch, ULONG align, ULONG size,
     ULONG** cpu, uint64_t* gpu)
 {
     ULONG offset = (batch->used + align - 1) & ~(align - 1);
 
-    if (offset > card->vertex_bytes || size > card->vertex_bytes - offset) {
+    if (offset > batch->bytes || size > batch->bytes - offset) {
         return FALSE;
     }
 
-    *cpu = (ULONG*)((UBYTE*)card->vertex_data + offset);
-    *gpu = card->gr_context.scratch_va + VERTEX_DATA + offset;
+    *cpu = (ULONG*)(batch->data + offset);
+    *gpu = batch->va + offset;
     batch->used = offset + size;
     return TRUE;
 }
 
-static BOOL batchUniform(struct Gm206Card* card, struct ProgramBatch* batch, const ULONG* data,
+static BOOL batchUniform(struct ProgramBatch* batch, const ULONG* data,
     ULONG bytes, unsigned stage, unsigned slot, struct Gm206UniformBinding* u)
 {
     ULONG* words;
@@ -2102,7 +2358,7 @@ static BOOL batchUniform(struct Gm206Card* card, struct ProgramBatch* batch, con
     ULONG extent = (bytes + 255) & ~255UL;
 
     if (!data || !bytes || bytes > 65536 || (bytes & 3) ||
-        !batchSlice(card, batch, 256, extent, &words, &address)) {
+        !batchSlice(batch, 256, extent, &words, &address)) {
         return FALSE;
     }
 
@@ -2174,8 +2430,8 @@ static BOOL batchSamplers(struct Gm206Card* card, struct ProgramBatch* batch, co
     ULONG *images, *filters;
     uint64_t image_va, filter_va;
 
-    if (!batchSlice(card, batch, 512, 1024, &images, &image_va) ||
-        !batchSlice(card, batch, 512, 1024, &filters, &filter_va)) {
+    if (!batchSlice(batch, 512, 1024, &images, &image_va) ||
+        !batchSlice(batch, 512, 1024, &filters, &filter_va)) {
         return FALSE;
     }
 
@@ -2196,7 +2452,7 @@ static BOOL batchSamplers(struct Gm206Card* card, struct ProgramBatch* batch, co
             }
         }
         if (sizes[s]) {
-            if (!batchUniform(card, batch, handles, 4 * sizes[s],
+            if (!batchUniform(batch, handles, 4 * sizes[s],
                 s ? GM206_FRAGMENT_STAGE : GM206_VERTEX_STAGE, 1, &uniforms[*count])) {
                 return FALSE;
             }
@@ -2206,6 +2462,68 @@ static BOOL batchSamplers(struct Gm206Card* card, struct ProgramBatch* batch, co
 
     *words = encodeGm206SamplerPools(image_va, filter_va, binding, 96);
     return *words != 0;
+}
+
+/* Each active slot has its own B197 fetch stream. A transient slot is
+ * packed once into batch-owned DMA scratch. Zero stride fetches one row
+ * for every vertex, including indexed draws with a nonzero vertex ID. */
+static unsigned bindVertexStreams(struct Gm206Card* card, struct ProgramBatch* batch,
+    const struct NvidiaProgramDraw* draw, const struct NvidiaProgramHandle* program, uint32_t* words)
+{
+    words[0] = 0x20100000u | (0x1160 >> 2);
+    unsigned n = 17;
+    for (unsigned i = 0; i < 16; ++i) {
+        unsigned width = i < draw->slots ? program->attribute_words[i] : 0;
+        words[i + 1] = vertex_formats[width];
+        if (!width) {
+            continue;
+        }
+
+        const struct NvidiaVertexInput* input = &batch->inputs[i];
+        uint64_t address;
+        ULONG stride;
+        if (input->stream) {
+            const struct NvidiaVertexStream* stream = *vertexStreamSlot(card, input->stream);
+            if (!stream || input->data || input->stride || input->first > stream->rows ||
+                draw->vertices > stream->rows - input->first) {
+                return 0;
+            }
+            address = stream->address + 16 * input->first;
+            stride = 16;
+        } else {
+            if (!input->data || input->first || (input->stride & 3)) {
+                return 0;
+            }
+            ULONG rows = input->stride ? draw->vertices : 1;
+            uint64_t last = (uint64_t)(rows - 1) * input->stride + (ULONG)input->data + 4 * width - 1;
+            ULONG* dst;
+            if (last > UINT32_MAX || rows > batch->bytes / (4 * width) ||
+                !batchSlice(batch, 4, rows * 4 * width, &dst, &address)) {
+                return 0;
+            }
+            const UBYTE* src = (const UBYTE*)input->data;
+            for (ULONG row = 0; row < rows; ++row) {
+                for (unsigned k = 0; k < width; ++k) {
+                    ULONG bits;
+                    __builtin_memcpy(&bits, src + row * input->stride + k * 4, sizeof(bits));
+                    *dst++ = __builtin_bswap32(bits);
+                }
+            }
+            stride = input->stride ? width * 4 : 0;
+        }
+
+        uint64_t limit = address + (uint64_t)(draw->vertices - 1) * stride + width * 4 - 1;
+        words[i + 1] |= i;
+        words[n++] = 0x20030000u | ((0x1c00 + 16 * i) >> 2);
+        words[n++] = 0x1000u | stride;
+        words[n++] = address >> 32;
+        words[n++] = address;
+        words[n++] = 0x20020000u | ((0x1f00 + 8 * i) >> 2);
+        words[n++] = limit >> 32;
+        words[n++] = limit;
+        batch->bound_streams |= 1u << i;
+    }
+    return n;
 }
 
 static BOOL appendProgram(struct Gm206Card* card, struct ProgramBatch* batch,
@@ -2221,13 +2539,15 @@ static BOOL appendProgram(struct Gm206Card* card, struct ProgramBatch* batch,
     if (!program || draw->slots > 16 || draw->primitive > 6 ||
         draw->vertex_uniform_bytes != program->uniform_bytes[0] ||
         draw->fragment_uniform_bytes != program->uniform_bytes[1] ||
-        (draw->slots && (!draw->attributes || draw->vertices > UINT32_MAX / (16u * draw->slots)))) {
+        (batch->inputs ? draw->attributes != NULL :
+            (draw->slots && (!draw->attributes || draw->vertices > UINT32_MAX / (16u * draw->slots))))) {
         return FALSE;
     }
 
     struct Gm206UniformBinding uniforms[4];
     unsigned count = 0, texture_words = 0;
-    uint32_t binding[96];
+    uint32_t interleaved_binding[96];
+    uint32_t* binding = batch->inputs ? card->stream_words : interleaved_binding;
     if (!batchSamplers(card, batch, program, uniforms, &count, binding, &texture_words)) {
         return FALSE;
     }
@@ -2235,7 +2555,7 @@ static BOOL appendProgram(struct Gm206Card* card, struct ProgramBatch* batch,
     const ULONG* values[2] = {draw->vertex_uniforms, draw->fragment_uniforms};
     for (unsigned s = 0; s < 2; ++s) {
         if (program->uniform_bytes[s]) {
-            if (!batchUniform(card, batch, values[s], program->uniform_bytes[s],
+            if (!batchUniform(batch, values[s], program->uniform_bytes[s],
                 s ? GM206_FRAGMENT_STAGE : GM206_VERTEX_STAGE, 0, &uniforms[count])) {
                 return FALSE;
             }
@@ -2251,21 +2571,31 @@ static BOOL appendProgram(struct Gm206Card* card, struct ProgramBatch* batch,
     n += texture_words;
 
     ULONG* cpu;
-    uint64_t stream;
-    unsigned stride = 4u * program->attribute_offset[draw->slots];
-    ULONG bytes = draw->vertices * stride;
+    uint64_t stream = 0;
+    unsigned stride = 0;
 
-    if (!batchSlice(card, batch, 4, bytes, &cpu, &stream)) {
-        return FALSE;
-    }
-    if (bytes) {
-        copyPackedVertices(cpu, draw, program);
+    if (batch->inputs) {
+        unsigned words = bindVertexStreams(card, batch, draw, program, binding + n);
+        if (!words) {
+            return FALSE;
+        }
+        n += words;
+    } else {
+        stride = 4u * program->attribute_offset[draw->slots];
+        ULONG bytes = draw->vertices * stride;
+        if (!batchSlice(batch, 4, bytes, &cpu, &stream)) {
+            return FALSE;
+        }
+        if (bytes) {
+            copyPackedVertices(cpu, draw, program);
+        }
+        n += encodeAttributes(binding + n, draw->slots, stream, bytes, stride, program);
     }
 
     struct Gm206IndexBuffer indices = {0};
     if (member->indices) {
-        if (member->index_count > card->vertex_bytes / 2 ||
-            !batchSlice(card, batch, 4, member->index_count * 2, &cpu, &indices.address)) {
+        if (member->index_count > batch->bytes / 2 ||
+            !batchSlice(batch, 4, member->index_count * 2, &cpu, &indices.address)) {
             return FALSE;
         }
 
@@ -2289,7 +2619,7 @@ static BOOL appendProgram(struct Gm206Card* card, struct ProgramBatch* batch,
     }
 
     gr->program_binding = binding;
-    gr->program_words = n + encodeAttributes(binding + n, draw->slots, stream, bytes, stride, program);
+    gr->program_words = n;
     gr->program_stride = stride;
     gr->primitive = draw->primitive;
     uint32_t viewport[6];
@@ -2312,8 +2642,12 @@ static BOOL sameTarget(const struct G84RenderState* a, const struct G84RenderSta
         a->depth_bits == b->depth_bits;
 }
 
-LONG drawGm206ProgramBatch(struct List* boards, const struct NvidiaProgramBatchDraw* draws, ULONG count)
+static LONG drawBatch(struct List* boards, const struct NvidiaProgramBatchDraw* draws,
+    const struct NvidiaStreamBatchDraw* streamed, ULONG count, struct NvidiaBatchFence* fence)
 {
+    if (streamed) {
+        draws = &streamed[0].command;
+    }
     if (!count || count > NVIDIA_PROGRAM_BATCH_MAX || !draws || !draws[0].draw || !draws[0].draw->state) {
         return NVIDIA_BATCH_REJECTED;
     }
@@ -2324,59 +2658,129 @@ LONG drawGm206ProgramBatch(struct List* boards, const struct NvidiaProgramBatchD
     }
 
     struct ExecBase* SysBase = card->exec;
-    ObtainSemaphore(&card->engine_lock);
+    if (fence) {
+        ObtainSemaphore(&card->engine_lock);
+    } else {
+        lockSynchronous(card);
+    }
     LONG result = NVIDIA_BATCH_REJECTED;
     if (!card->gr_ready || !card->ce_ready || !card->vertex_data) {
         goto finished;
     }
 
-    struct ProgramBatch batch = {.push = {.words = card->batch_words, .capacity = GM206_GR_PUSH_WORDS,
-        .fence = card->gr_queue.fence_va, .sequence = nextGm206Sequence(&card->gr_queue)}};
+    struct AsyncRing* ring = &card->async;
+    unsigned slot = 0;
+    if (fence) {
+        if (ring->failed || ring->issued == UINT64_MAX || !ring->data) {
+            goto finished;
+        }
+        reapAsync(card);
+        if (ring->count == ASYNC_SLOTS) {
+            setFence(fence, card, ring->completed + 1);
+            result = NVIDIA_QUEUE_BUSY;
+            goto finished;
+        }
+        slot = (ring->head + ring->count) % ASYNC_SLOTS;
+    }
+
+    struct ProgramBatch batch = {
+        .data = fence ? ring->data + slot * VERTEX_BYTES : (UBYTE*)card->vertex_data,
+        .va = fence ? ring->va + slot * VERTEX_BYTES : card->gr_context.scratch_va + VERTEX_DATA,
+        .bytes = fence ? VERTEX_BYTES : card->vertex_bytes, .push = {.words = card->batch_words, .capacity = GM206_GR_PUSH_WORDS,
+        .fence = card->gr_queue.fence_va + (fence ? asyncFenceOffset(slot) : 0),
+        .sequence = nextGm206Sequence(&card->gr_queue)}};
     for (ULONG i = 0; i < count; ++i) {
-        const struct NvidiaProgramDraw* draw = draws[i].draw;
+        const struct NvidiaProgramBatchDraw* member = streamed ? &streamed[i].command : &draws[i];
+        const struct NvidiaProgramDraw* draw = member->draw;
         if (!draw || !draw->state || !draw->program || !sameTarget(target, draw->state) ||
-            (!!draws[i].indices != !!draws[i].index_count) || (draws[i].index_count && !draw->vertices)) {
+            (!!member->indices != !!member->index_count) || (member->index_count && !draw->vertices)) {
             goto finished;
         }
 
         if (draw->vertices) {
             const struct G84RenderCommand command = {.state = draw->state, .operation = NVIDIA_RENDER_DRAW};
-            batch.member = &draws[i];
-            if (!renderCommand(card, &command, draw, draws[i].samplers, draws[i].stencil, &batch)) {
+            batch.member = member;
+            batch.inputs = streamed ? streamed[i].inputs : NULL;
+            if (!renderCommand(card, &command, draw, member->samplers, member->stencil, &batch)) {
                 goto finished;
             }
         }
     }
 
     if (!batch.push.used) {
+        if (fence) {
+            setFence(fence, card, ring->issued);
+        }
         result = NVIDIA_BATCH_COMPLETE;
         goto finished;
     }
-    size_t words = finishGm206DrawBatch(&batch.push);
+    // A completed batch can release every referenced stream. Leave no
+    // enabled stream pointing into an allocation that P96 can recycle.
+    for (unsigned i = 0; batch.bound_streams; ++i) {
+        if (batch.bound_streams & (1u << i)) {
+            if (batch.push.capacity - batch.push.used < 2) {
+                goto finished;
+            }
+            batch.push.words[batch.push.used++] = 0x20010000u | ((0x1c00 + 16 * i) >> 2);
+            batch.push.words[batch.push.used++] = 0;
+            batch.bound_streams &= ~(1u << i);
+        }
+    }
+    size_t words = fence ? finishQueuedGm206DrawBatch(&batch.push) : finishGm206DrawBatch(&batch.push);
     if (!words) {
         goto finished;
     }
 
     ULONG prepared = batch.used;
     if (prepared) {
-        CachePreDMA(card->vertex_data, &prepared, DMA_ReadFromRAM);
+        CachePreDMA(batch.data, &prepared, DMA_ReadFromRAM);
     }
 
     if (prepared == batch.used) {
         // Drain client BAR writes to programs and texture storage before the doorbell.
         readVram(card, card->gr_queue.fence);
-        enum Gm206Submit status = submitGm206Queue(&card->gr_queue, card->batch_words, words, batch.push.sequence);
-        if (completeGraphics(card, status)) {
-            result = NVIDIA_BATCH_COMPLETE;
-        } else if (status != GM206_NOT_SUBMITTED) {
-            result = NVIDIA_BATCH_FAILED;
+        if (fence) {
+            ULONG offset = asyncPacketOffset(card, slot);
+            struct AsyncSlot* next = &ring->slots[slot];
+            if (enqueueGm206Packet(&card->gr_queue, &next->packet, card->gr_context.scratch + offset,
+                    card->gr_context.scratch_va + offset, card->gr_queue.fence + asyncFenceOffset(slot),
+                    card->batch_words, words, batch.push.sequence)) {
+                ++ring->count;
+                next->used = prepared;
+                setFence(fence, card, ++ring->issued);
+                result = NVIDIA_QUEUE_ACCEPTED;
+                goto finished;
+            }
+        } else {
+            enum Gm206Submit status = submitGm206Queue(&card->gr_queue, card->batch_words, words, batch.push.sequence);
+            if (completeGraphics(card, status)) {
+                result = NVIDIA_BATCH_COMPLETE;
+            } else if (status != GM206_NOT_SUBMITTED) {
+                result = NVIDIA_BATCH_FAILED;
+            }
         }
     }
 
     if (batch.used) {
-        CachePostDMA(card->vertex_data, &prepared, DMA_ReadFromRAM);
+        CachePostDMA(batch.data, &prepared, DMA_ReadFromRAM);
     }
 finished:
     ReleaseSemaphore(&card->engine_lock);
     return result;
+}
+
+LONG drawGm206ProgramBatch(struct List* boards, const struct NvidiaProgramBatchDraw* draws, ULONG count)
+{
+    return drawBatch(boards, draws, NULL, count, NULL);
+}
+
+LONG drawGm206StreamBatch(struct List* boards, const struct NvidiaStreamBatchDraw* draws, ULONG count)
+{
+    return drawBatch(boards, NULL, draws, count, NULL);
+}
+
+LONG queueGm206StreamBatch(struct List* boards, const struct NvidiaStreamBatchDraw* draws, ULONG count,
+    struct NvidiaBatchFence* fence)
+{
+    return fence ? drawBatch(boards, NULL, draws, count, fence) : NVIDIA_QUEUE_REJECTED;
 }

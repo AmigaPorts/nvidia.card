@@ -481,15 +481,20 @@ static size_t encodeTiledDraw(const struct Gm206Surface* s, struct Gm206Rect rec
 
 enum { GM206_DRAW_RELEASE_WORDS = 7 };
 
+static void encodeEndReport(uint32_t* words, uint64_t fence, uint32_t sequence)
+{
+    words[0] = method(0x1b00, 4);
+    words[1] = (uint32_t)(fence >> 32);
+    words[2] = (uint32_t)fence;
+    words[3] = sequence;
+    words[4] = 0x1000f010;
+}
+
 static void encodeDrawRelease(uint32_t* words, uint64_t fence, uint32_t sequence)
 {
     words[0] = method(0x0110, 1);
     words[1] = 0;
-    words[2] = method(0x1b00, 4);
-    words[3] = (uint32_t)(fence >> 32);
-    words[4] = (uint32_t)fence;
-    words[5] = sequence;
-    words[6] = 0x1000f010;
+    encodeEndReport(words + 2, fence, sequence);
 }
 
 size_t encodeGm206TiledTriangles(const struct Gm206Surface* s, struct Gm206Rect rect, const struct Gm206GrState* state, const uint32_t viewport[6],
@@ -523,15 +528,21 @@ bool appendGm206Draw(struct Gm206DrawBatch* batch, const struct Gm206Surface* su
     return n != 0;
 }
 
-size_t finishGm206DrawBatch(struct Gm206DrawBatch* batch)
+static size_t finishBatch(struct Gm206DrawBatch* batch, bool asynchronous)
 {
+    unsigned n = asynchronous ? 5 : GM206_DRAW_RELEASE_WORDS;
     if (!batch || !batch->used || !batch->words || batch->sealed || batch->capacity > GM206_GR_PUSH_WORDS ||
-        batch->used > batch->capacity || batch->capacity - batch->used < GM206_DRAW_RELEASE_WORDS) {
+        batch->used > batch->capacity || batch->capacity - batch->used < n) {
         return 0;
     }
 
-    encodeDrawRelease(batch->words + batch->used, batch->fence, batch->sequence);
-    batch->used += GM206_DRAW_RELEASE_WORDS;
+    if (asynchronous) {
+        // B197 RELEASE after all pipeline operations, with memory flush enabled.
+        encodeEndReport(batch->words + batch->used, batch->fence, batch->sequence);
+    } else {
+        encodeDrawRelease(batch->words + batch->used, batch->fence, batch->sequence);
+    }
+    batch->used += n;
     batch->sealed = true;
     return batch->used;
 }
@@ -577,4 +588,14 @@ size_t encodeGm206ColorTransfer(const struct Gm206Surface* linear, const struct 
         bytes, linear->height, method(0x300, 1) | sub, 0x20e | (store ? 0x100 : 0x80)
     };
     return renderPacket(words, capacity, packet, sizeof(packet) / sizeof(*packet), NULL, 0);
+}
+
+size_t finishGm206DrawBatch(struct Gm206DrawBatch* batch)
+{
+    return finishBatch(batch, false);
+}
+
+size_t finishQueuedGm206DrawBatch(struct Gm206DrawBatch* batch)
+{
+    return finishBatch(batch, true);
 }

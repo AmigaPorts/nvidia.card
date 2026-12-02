@@ -59,3 +59,13 @@ bool abortGm206CopyQueue(struct Gm206Queue* queue, unsigned engine);
 // GR has exclusive use of its runlist and can have a copy engine sharing it.
 bool abortGm206GrQueue(struct Gm206Queue* queue);
 bool closeGm206Fifo(struct Gm206Fifo* fifo);
+
+struct Gm206PacketSlot {
+    uint32_t shadow[GM206_GR_PUSH_WORDS];
+    unsigned uploaded, end_put;
+    uint32_t sequence;
+};
+
+bool enqueueGm206Packet(struct Gm206Queue* q, struct Gm206PacketSlot* slot, uint32_t physical,
+    uint64_t virtual_address, uint32_t fence, const uint32_t* words, unsigned count, uint32_t sequence);
+bool completedGm206Packet(struct Gm206Queue* q, const struct Gm206PacketSlot* slot, uint32_t fence);
