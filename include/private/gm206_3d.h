@@ -8,6 +8,11 @@
 
 bool openGm206GrQueue(struct Gm206Queue* queue, struct Gm206Fifo* fifo, const struct Gm206GrContext* ctx);
 
+struct Gm206StencilFace {
+    uint16_t func, fail, zfail, zpass;
+    uint8_t ref, read_mask, write_mask;
+};
+
 struct Gm206GrState {
     const struct Gm206TextureBindings* textures;
     const uint32_t* program_binding;
@@ -19,6 +24,10 @@ struct Gm206GrState {
     uint16_t depth_func, alpha_func;
     uint8_t depth_bits, channels;
     bool depth_write, clear_depth, blend, polygon_offset;
+    struct Gm206StencilFace stencil[2];
+    uint16_t front_face;
+    uint8_t stencil_value;
+    bool stencil_test, clear_stencil;
 };
 
 size_t encodeGm206TiledClear(const struct Gm206Surface* surface, struct Gm206Rect rect,

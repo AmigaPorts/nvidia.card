@@ -99,7 +99,7 @@ static uint32_t tableBytes(unsigned shift, struct Gm206VramRange pixels)
     if (pixels.size) {
         uint64_t first = pixels.start >> (shift + 10);
         uint64_t last = (pixels.start + pixels.size - 1) >> (shift + 10);
-        tables += 4 * (last - first + 1);
+        tables += 5 * (last - first + 1);
     }
     return (8u << (30 - shift)) + tables * (8u << (shift - 2));
 }
@@ -428,7 +428,8 @@ bool buildGm206GrContext(struct Gm206GrContext* ctx, const struct Gm206Gr* gr, c
         {entries_va, start + 3 * PAGE, 3 * PAGE, false, GM206_PITCH},
         {GM206_COLOR_VA + pixels.start, pixels.start, pixels.size, false, GM206_BLOCK},
         {GM206_Z16_VA + pixels.start, pixels.start, pixels.size, false, GM206_Z16},
-        {GM206_ZF32_VA + pixels.start, pixels.start, pixels.size, false, GM206_ZF32}
+        {GM206_ZF32_VA + pixels.start, pixels.start, pixels.size, false, GM206_ZF32},
+        {GM206_Z24S8_VA + pixels.start, pixels.start, pixels.size, false, GM206_Z24S8}
     };
     struct Gm206Vm vm;
     unsigned first = pixels.size ? 0 : 1;

@@ -89,4 +89,40 @@ static inline BOOL nvidiaDrawSampledProgram(struct Library* card, const struct N
             const struct NvidiaProgramSamplers*, samplers, a1, , card);
 }
 
+/* Packed Z24S8 uses four bytes per texel and G84RenderState.depth_bits = 24.
+ * Front-face winding and stencil operations use GL enums; masks are eight bits.
+ * clear selects the stencil plane independently of the color and depth planes. */
+struct NvidiaStencilFace {
+    UWORD function, stencil_fail, depth_fail, pass;
+    UBYTE reference, read_mask, write_mask;
+};
+
+struct NvidiaStencilState {
+    struct NvidiaStencilFace front, back;
+    UWORD front_face;
+    UBYTE enabled, clear, clear_value;
+};
+
+static inline BOOL nvidiaHasStencilInterface(const struct Library* card)
+{
+    return card && (card->lib_Version > 1 || (card->lib_Version == 1 && card->lib_Revision >= 5)) &&
+        card->lib_NegSize >= 96;
+}
+
+static inline BOOL nvidiaDrawStencilProgram(struct Library* card, const struct NvidiaProgramDraw* draw,
+    const struct NvidiaProgramSamplers* samplers, const struct NvidiaStencilState* stencil)
+{
+    return nvidiaHasStencilInterface(card) &&
+        LP3(0x5a, BOOL, DrawStencilProgram, const struct NvidiaProgramDraw*, draw, a0,
+            const struct NvidiaProgramSamplers*, samplers, a1, const struct NvidiaStencilState*, stencil, a2, , card);
+}
+
+static inline BOOL nvidiaRenderStencil(struct Library* card, const struct G84RenderCommand* command,
+    const struct NvidiaStencilState* stencil)
+{
+    return nvidiaHasStencilInterface(card) &&
+        LP2(0x60, BOOL, RenderStencil, const struct G84RenderCommand*, command, a0,
+            const struct NvidiaStencilState*, stencil, a1, , card);
+}
+
 #endif

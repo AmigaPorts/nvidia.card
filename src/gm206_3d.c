@@ -122,6 +122,19 @@ static bool validEquation(unsigned op)
     return op >= 0x8006 && op <= 0x800b && op != 0x8009;
 }
 
+static bool validStencilOp(unsigned op)
+{
+    // ZERO, INVERT, KEEP through DECR, and the two wrapping operations.
+    return op == 0 || op == 0x150a || (op >= 0x1e00 && op <= 0x1e03) ||
+        op == 0x8507 || op == 0x8508;
+}
+
+static bool validStencilFace(const struct Gm206StencilFace* face)
+{
+    return face->func >= 0x200 && face->func <= 0x207 && validStencilOp(face->fail) &&
+        validStencilOp(face->zfail) && validStencilOp(face->zpass);
+}
+
 static bool validState(const struct Gm206Surface* s, const struct Gm206GrState* state)
 {
     if (!state) {
@@ -139,12 +152,20 @@ static bool validState(const struct Gm206Surface* s, const struct Gm206GrState* 
             !validFactor(state->src_alpha) || !validFactor(state->dst_alpha)))) {
         return false;
     }
+    if ((state->stencil_test || state->clear_stencil) && (!state->depth || state->depth_bits != 24)) {
+        return false;
+    }
+    if (state->stencil_test && ((state->front_face != 0x900 && state->front_face != 0x901) ||
+        !validStencilFace(&state->stencil[0]) || !validStencilFace(&state->stencil[1]))) {
+        return false;
+    }
     if (!state->depth) {
         return !state->clear_depth && !state->depth_func;
     }
     uint64_t bytes = (uint64_t)state->depth_pitch * rows;
-    return (state->depth_bits == 16 || state->depth_bits == 32) && !(state->depth & 4095) &&
-        !(state->depth_pitch & 63) && state->depth_pitch >= s->width * (state->depth_bits / 8u) &&
+    return (state->depth_bits == 16 || state->depth_bits == 24 || state->depth_bits == 32) &&
+        !(state->depth & 4095) && !(state->depth_pitch & 63) &&
+        state->depth_pitch >= s->width * (state->depth_bits == 16 ? 2u : 4u) &&
         state->depth < limit && bytes <= limit - state->depth &&
         (s->address + s->bytes <= state->depth || state->depth + bytes <= s->address);
 }
@@ -191,12 +212,17 @@ static unsigned bindTarget(const struct Gm206Surface* s, const struct Gm206GrSta
     if (depth) {
         const uint32_t target[] = {
             method(0x0fe0, 5), (uint32_t)(state->depth >> 32), (uint32_t)state->depth,
-            state->depth_bits == 16 ? 0x13u : 0x0au, 0, state->depth_pitch * rows / 4,
-            method(0x1228, 3), state->depth_pitch / (state->depth_bits / 8), s->height, 1,
+            state->depth_bits == 16 ? 0x13u : state->depth_bits == 24 ? 0x14u : 0x0au,
+            0, state->depth_pitch * rows / 4,
+            method(0x1228, 3), state->depth_pitch / (state->depth_bits == 16 ? 2u : 4u), s->height, 1,
             method(0x19cc, 1), 0
         };
         for (unsigned i = 0; i < sizeof(target) / sizeof(*target); ++i) {
             words[length++] = target[i];
+        }
+        if (state->depth_bits == 24) {
+            words[length++] = method(0x111c, 1);
+            words[length++] = 0; // Packed stencil uses the uncompressed depth allocation.
         }
     }
     return length;
@@ -210,13 +236,23 @@ size_t encodeGm206TiledClear(const struct Gm206Surface* s, struct Gm206Rect rect
     }
     uint32_t setup[64];
     unsigned setup_count = bindTarget(s, state, setup);
+    bool stencil = state && state->clear_stencil;
+    if (stencil) {
+        // GLES clears with the front write mask, independent of the last draw.
+        setup[setup_count++] = method(0x139c, 1);
+        setup[setup_count++] = state->stencil[0].write_mask;
+        setup[setup_count++] = method(0x0f58, 1);
+        setup[setup_count++] = state->stencil[0].write_mask;
+        setup[setup_count++] = method(0x0da0, 1);
+        setup[setup_count++] = state->stencil_value;
+    }
     const uint32_t packet[] = {
         method(0x0d6c, 2), ((uint32_t)(rect.x + rect.width) << 16) | rect.x,
         ((uint32_t)(rect.y + rect.height) << 16) | rect.y,
-        method(0x10f8, 1), 0x10,
+        method(0x10f8, 1), 0x10u | stencil,
         method(0x0d80, 4), color[0], color[1], color[2], color[3],
         method(0x0d90, 1), state ? state->depth_value : 0,
-        method(0x19d0, 1), state ? (state->channels << 2) | state->clear_depth : 0x3c,
+        method(0x19d0, 1), state ? (state->channels << 2) | (stencil << 1) | state->clear_depth : 0x3c,
         method(0x0110, 1), 0,
         method(0x1b00, 4), (uint32_t)(fence >> 32), (uint32_t)fence, sequence, 0x1000f010
     };
@@ -271,6 +307,29 @@ bool uploadGm206ClipPrograms(const struct Gm206Memory* mem, uint32_t offset)
     return true;
 }
 
+static unsigned bindStencil(const struct Gm206GrState* state, uint32_t* words)
+{
+    if (!state || !state->stencil_test) {
+        words[0] = method(0x1380, 1);
+        words[1] = 0;
+        return 2;
+    }
+
+    const struct Gm206StencilFace* front = &state->stencil[0];
+    const struct Gm206StencilFace* back = &state->stencil[1];
+    const uint32_t packet[] = {
+        method(0x191c, 1), state->front_face,
+        method(0x1380, 8), 1, front->fail, front->zfail, front->zpass,
+        front->func, front->ref, front->read_mask, front->write_mask,
+        method(0x1594, 5), 1, back->fail, back->zfail, back->zpass, back->func,
+        method(0x0f54, 3), back->ref, back->write_mask, back->read_mask,
+    };
+    for (unsigned i = 0; i < sizeof(packet) / sizeof(*packet); ++i) {
+        words[i] = packet[i];
+    }
+    return sizeof(packet) / sizeof(*packet);
+}
+
 size_t encodeGm206TiledTriangles(const struct Gm206Surface* s, struct Gm206Rect rect, const struct Gm206GrState* state, const uint32_t viewport[6],
     uint64_t programs, uint64_t vertex_data, unsigned vertices, uint64_t fence, uint32_t sequence,
     uint32_t* words, size_t capacity)
@@ -289,6 +348,7 @@ size_t encodeGm206TiledTriangles(const struct Gm206Surface* s, struct Gm206Rect 
     uint64_t end = vertex_data + bytes - 1;
     uint32_t setup[64];
     unsigned setup_count = bindTarget(s, state, setup);
+    setup_count += bindStencil(state, setup + setup_count);
     unsigned mask = state ? state->channels : 15;
     uint32_t blend[4] = {0};
     if (state && state->blend) {

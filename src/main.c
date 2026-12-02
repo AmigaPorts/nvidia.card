@@ -460,7 +460,7 @@ static BOOL render(const struct G84RenderCommand* command asm("a0"), struct Nvid
         return FALSE;
     }
     struct G84Card* card = renderingCard(base, command->state->target.surface);
-    return card ? renderG84(card, command) : renderGm206(&base->gm206_boards, command);
+    return card ? renderG84(card, command) : renderGm206(&base->gm206_boards, command, NULL);
 }
 
 static ULONG programTarget(const struct RenderInfo* surface asm("a0"), struct NvidiaBase* base asm("a6"))
@@ -481,17 +481,30 @@ static void deleteProgram(struct NvidiaProgramHandle* program asm("a0"), struct 
 
 static BOOL drawProgram(const struct NvidiaProgramDraw* draw asm("a0"), struct NvidiaBase* base asm("a6"))
 {
-    return drawGm206Program(&base->gm206_boards, draw, NULL);
+    return drawGm206Program(&base->gm206_boards, draw, NULL, NULL);
 }
 
 static BOOL drawSampledProgram(const struct NvidiaProgramDraw* draw asm("a0"),
     const struct NvidiaProgramSamplers* samplers asm("a1"), struct NvidiaBase* base asm("a6"))
 {
-    return samplers && drawGm206Program(&base->gm206_boards, draw, samplers);
+    return samplers && drawGm206Program(&base->gm206_boards, draw, samplers, NULL);
+}
+
+static BOOL drawStencilProgram(const struct NvidiaProgramDraw* draw asm("a0"),
+    const struct NvidiaProgramSamplers* samplers asm("a1"), const struct NvidiaStencilState* stencil asm("a2"),
+    struct NvidiaBase* base asm("a6"))
+{
+    return stencil && drawGm206Program(&base->gm206_boards, draw, samplers, stencil);
+}
+
+static BOOL renderStencil(const struct G84RenderCommand* command asm("a0"),
+    const struct NvidiaStencilState* stencil asm("a1"), struct NvidiaBase* base asm("a6"))
+{
+    return command && command->state && stencil && renderGm206(&base->gm206_boards, command, stencil);
 }
 
 static const APTR functions[] = {
     openLib, closeLib, expungeLib, reserved, findCard, initCard, drawTriangles, drawingBoard, render,
-    programTarget, createProgram, deleteProgram, drawProgram, drawSampledProgram, (APTR)-1
+    programTarget, createProgram, deleteProgram, drawProgram, drawSampledProgram, drawStencilProgram, renderStencil, (APTR)-1
 };
 static const ULONG init_table[] = {sizeof(struct NvidiaBase), (ULONG)functions, 0, (ULONG)initLib};

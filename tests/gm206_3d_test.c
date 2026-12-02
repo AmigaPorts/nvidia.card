@@ -120,6 +120,56 @@ static bool findWord(const uint32_t* packet, size_t count, unsigned sub, unsigne
     return false;
 }
 
+static void testPackedStencil(void)
+{
+    const struct Gm206Surface s = {0x20000, 256 * 32, 256, 64, 32, GM206_A8R8G8B8};
+    const struct Gm206Rect rect = {2, 1, 41, 28};
+    const uint32_t color[4] = {0};
+    const uint32_t viewport[6] = {0};
+    uint32_t words[256];
+    struct Gm206GrState state = {
+        .depth = 0x30000, .depth_pitch = 256, .depth_bits = 24, .stencil_value = 0xa5,
+        .stencil = {{0x204, 0x1e02, 0x8508, 0x1e01, 7, 0xa7, 0x0f},
+                    {0x202, 0x150a, 0, 0x8507, 2, 0x15, 0xf0}},
+        .front_face = 0x900, .clear_stencil = true,
+    };
+
+    size_t n = encodeGm206TiledClear(&s, rect, &state, color, 0x1000, 1, words, 256);
+    assert(n && findWord(words, n, 0, 0xfe8, 0x14) && findWord(words, n, 0, 0x1228, 64));
+    assert(findWord(words, n, 0, 0x111c, 0) && findWord(words, n, 0, 0x0da0, 0xa5));
+    assert(findWord(words, n, 0, 0x139c, 0x0f) && findWord(words, n, 0, 0x0f58, 0x0f));
+    assert(findWord(words, n, 0, 0x10f8, 0x11) && findWord(words, n, 0, 0x19d0, 2));
+    state.clear_depth = true;
+    state.channels = 3;
+    n = encodeGm206TiledClear(&s, rect, &state, color, 0x1000, 2, words, 256);
+    assert(findWord(words, n, 0, 0x19d0, 15));
+
+    state.clear_depth = state.clear_stencil = false;
+    state.stencil_test = true;
+    n = encodeGm206TiledTriangles(&s, rect, &state, viewport, 0x100000, 0x101000, 3, 0x1000, 3, words, 256);
+    assert(n && findWord(words, n, 0, 0x191c, 0x900) && findWord(words, n, 0, 0x1380, 1));
+    assert(findWord(words, n, 0, 0x1384, 0x1e02) && findWord(words, n, 0, 0x1388, 0x8508));
+    assert(findWord(words, n, 0, 0x138c, 0x1e01) && findWord(words, n, 0, 0x1390, 0x204));
+    assert(findWord(words, n, 0, 0x1394, 7) && findWord(words, n, 0, 0x1398, 0xa7));
+    assert(findWord(words, n, 0, 0x1594, 1) && findWord(words, n, 0, 0x1598, 0x150a));
+    assert(findWord(words, n, 0, 0x159c, 0) && findWord(words, n, 0, 0x15a0, 0x8507));
+    assert(findWord(words, n, 0, 0x15a4, 0x202) && findWord(words, n, 0, 0x0f54, 2));
+    assert(findWord(words, n, 0, 0x0f58, 0xf0) && findWord(words, n, 0, 0x0f5c, 0x15));
+    assert(!encodeGm206TiledTriangles(&s, rect, &state, viewport, 0x100000, 0x101000, 3, 0x1000, 3, words, n - 1));
+
+    state.stencil[1].fail = 0xdead;
+    assert(!encodeGm206TiledTriangles(&s, rect, &state, viewport, 0x100000, 0x101000, 3, 0x1000, 3, words, 256));
+    state.stencil_test = false;
+    n = encodeGm206TiledTriangles(&s, rect, &state, viewport, 0x100000, 0x101000, 3, 0x1000, 4, words, 256);
+    assert(findWord(words, n, 0, 0x1380, 0));
+    state.depth_pitch = 192;
+    assert(!encodeGm206TiledClear(&s, rect, &state, color, 0x1000, 5, words, 256));
+    state.depth_pitch = 256;
+    state.depth_bits = 32;
+    state.clear_stencil = true;
+    assert(!encodeGm206TiledClear(&s, rect, &state, color, 0x1000, 5, words, 256));
+}
+
 static void testTiled(void)
 {
     const struct Gm206Surface linear = {0x10000, 256 * 39, 256, 101, 39, GM206_R5G6B5};
@@ -210,6 +260,7 @@ int main(void)
     r.x = 28;
     assert(!encodeGm206GrClear(&s, r, color, s.address + 4096, 1, packet, 64));
     testTriangles();
+    testPackedStencil();
     testTiled();
     puts("GM206 B197 clear, triangle fetch, shader placement and completion packets passed.");
 }

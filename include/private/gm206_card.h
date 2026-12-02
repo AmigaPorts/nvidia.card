@@ -13,6 +13,7 @@ struct RenderInfo;
 struct G84DrawTarget;
 struct G84ClipVertex;
 struct G84RenderCommand;
+struct NvidiaStencilState;
 
 struct Gm206Card* findGm206Board(struct List* boards, struct BoardInfo* board);
 BOOL findGm206Card(struct List* boards, struct BoardInfo* board, struct ExecBase* SysBase);
@@ -24,7 +25,8 @@ BOOL releaseGm206Cards(struct List* boards, struct ExecBase* SysBase);
 struct BoardInfo* gm206DrawingBoard(struct List* boards, const struct RenderInfo* surface);
 BOOL drawGm206Triangles(struct List* boards, const struct G84DrawTarget* target,
     const struct G84ClipVertex* vertices, UWORD count);
-BOOL renderGm206(struct List* boards, const struct G84RenderCommand* command);
+BOOL renderGm206(struct List* boards, const struct G84RenderCommand* command,
+    const struct NvidiaStencilState* stencil);
 
 struct NvidiaProgramDraw;
 struct NvidiaProgramHandle;
@@ -35,4 +37,4 @@ struct NvidiaProgramHandle* createGm206Program(struct List* boards, const struct
     const void* data, ULONG bytes);
 void deleteGm206Program(struct List* boards, struct NvidiaProgramHandle* program);
 BOOL drawGm206Program(struct List* boards, const struct NvidiaProgramDraw* draw,
-    const struct NvidiaProgramSamplers* samplers);
+    const struct NvidiaProgramSamplers* samplers, const struct NvidiaStencilState* stencil);

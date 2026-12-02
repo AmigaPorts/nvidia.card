@@ -1170,7 +1170,8 @@ static BOOL submitProgram(struct Gm206Card* card, const struct NvidiaProgramDraw
     const struct NvidiaProgramSamplers* samplers);
 
 static BOOL renderCommand(struct Gm206Card* card, const struct G84RenderCommand* command,
-    const struct NvidiaProgramDraw* programmable, const struct NvidiaProgramSamplers* samplers)
+    const struct NvidiaProgramDraw* programmable, const struct NvidiaProgramSamplers* samplers,
+    const struct NvidiaStencilState* stencil)
 {
     const struct G84RenderState* state = command->state;
     const struct G84DrawTarget* target = &state->target;
@@ -1213,17 +1214,54 @@ static BOOL renderCommand(struct Gm206Card* card, const struct G84RenderCommand*
         .offset_units = floatBits(state->offset_units), .channels = state->color_mask
     };
 
+    if (stencil) {
+        gr.stencil_test = stencil->enabled;
+        gr.clear_stencil = stencil->clear;
+        gr.stencil_value = stencil->clear_value;
+        gr.front_face = stencil->front_face;
+        // B197 uses an upper-left window origin. A conventional GLES viewport
+        // has negative Y scale here; that reflection already accounts for it.
+        bool mirrored = (floatBits(target->scale[0]) ^ floatBits(target->scale[1])) >> 31;
+        if (!mirrored) {
+            if (gr.front_face == 0x0900 || gr.front_face == 0x0901) {
+                gr.front_face ^= 1;
+            }
+        }
+
+        const struct NvidiaStencilFace* faces[] = {&stencil->front, &stencil->back};
+        for (unsigned i = 0; i < 2; ++i) {
+            const struct NvidiaStencilFace* face = faces[i];
+            gr.stencil[i] = (struct Gm206StencilFace){
+                .func = face->function, .fail = face->stencil_fail, .zfail = face->depth_fail, .zpass = face->pass,
+                .ref = face->reference, .read_mask = face->read_mask, .write_mask = face->write_mask
+            };
+        }
+    }
+
     if (state->depth_bits) {
         uint64_t bytes;
-        if ((state->depth_bits != 16 && state->depth_bits != 32) ||
-            !renderPlane(card, state->depth, tiled.width, tiled.height, state->depth_bits / 8,
+        uint64_t alias;
+        switch (state->depth_bits) {
+            case 16:
+                alias = GM206_Z16_VA;
+                break;
+            case 24:
+                alias = GM206_Z24S8_VA;
+                break;
+            case 32:
+                alias = GM206_ZF32_VA;
+                break;
+            default:
+                return FALSE;
+        }
+        if (!renderPlane(card, state->depth, tiled.width, tiled.height, state->depth_bits == 16 ? 2 : 4,
                 &gr.depth_pitch, &gr.depth, &bytes) ||
             (gr.depth < color_offset + tiled.bytes && color_offset < gr.depth + bytes) ||
             (gr.depth < linear.address + linear.bytes && linear.address < gr.depth + bytes)) {
             return FALSE;
         }
         gr.depth_bits = state->depth_bits;
-        gr.depth += gr.depth_bits == 16 ? GM206_Z16_VA : GM206_ZF32_VA;
+        gr.depth += alias;
     }
     if (command->operation == NVIDIA_RENDER_CLEAR) {
         gr.clear_depth = state->depth_bits && command->clear_depth;
@@ -1281,7 +1319,7 @@ static BOOL renderCommand(struct Gm206Card* card, const struct G84RenderCommand*
     return submitTriangles(card, target, &tiled, rect, &gr, command->vertices, command->coordinates, command->count);
 }
 
-BOOL renderGm206(struct List* boards, const struct G84RenderCommand* command)
+BOOL renderGm206(struct List* boards, const struct G84RenderCommand* command, const struct NvidiaStencilState* stencil)
 {
     struct Gm206Card* card = renderingCard(boards, command->state->target.surface);
     if (!card) {
@@ -1290,7 +1328,7 @@ BOOL renderGm206(struct List* boards, const struct G84RenderCommand* command)
 
     struct ExecBase* SysBase = card->exec;
     ObtainSemaphore(&card->engine_lock);
-    BOOL ok = card->gr_ready && card->ce_ready && renderCommand(card, command, NULL, NULL);
+    BOOL ok = card->gr_ready && card->ce_ready && renderCommand(card, command, NULL, NULL, stencil);
     ReleaseSemaphore(&card->engine_lock);
     return ok;
 }
@@ -1732,7 +1770,7 @@ static BOOL submitProgram(struct Gm206Card* card, const struct NvidiaProgramDraw
 }
 
 BOOL drawGm206Program(struct List* boards, const struct NvidiaProgramDraw* draw,
-    const struct NvidiaProgramSamplers* samplers)
+    const struct NvidiaProgramSamplers* samplers, const struct NvidiaStencilState* stencil)
 {
     if (!draw || !draw->state || !draw->program) {
         return FALSE;
@@ -1744,7 +1782,7 @@ BOOL drawGm206Program(struct List* boards, const struct NvidiaProgramDraw* draw,
     struct G84RenderCommand command = {.state = draw->state, .operation = NVIDIA_RENDER_DRAW};
     struct ExecBase* SysBase = card->exec;
     ObtainSemaphore(&card->engine_lock);
-    BOOL ok = card->gr_ready && card->ce_ready && renderCommand(card, &command, draw, samplers);
+    BOOL ok = card->gr_ready && card->ce_ready && renderCommand(card, &command, draw, samplers, stencil);
     ReleaseSemaphore(&card->engine_lock);
     return ok;
 }

@@ -108,7 +108,7 @@ int main(int argc, char** argv)
     ctx = (struct Gm206GrContext){0};
     struct Gm206VramRange pixels = {4096, BASE - 4096};
     struct Gm206VramRange combined = {BASE, sizeGm206GrContext(&gr, 16, pixels)};
-    assert(combined.size == bytes + 4 * 0x20000);
+    assert(combined.size == bytes + 5 * 0x20000);
     image_offset += combined.size - bytes;
     assert(buildGm206GrContext(&ctx, &gr, &io, &mem, combined, pixels, files));
     uint32_t first_table = (memory[(ctx.tables + 4) / 4] & ~1u) << 8;
@@ -118,11 +118,11 @@ int main(int argc, char** argv)
     }
     assert(memory[(first_table + BASE / 4096 * 8) / 4] == 0);
 
-    // All four views cover exactly the same P96 pages. Their storage
+    // All five views cover exactly the same P96 pages. Their storage
     // kind changes the layout interpreted by the GPU memory controller.
-    const uint64_t aliases[] = {GM206_COLOR_VA, GM206_Z16_VA, GM206_ZF32_VA};
-    const uint32_t kinds[] = {0xfe, 0x01, 0x7b};
-    for (unsigned i = 0; i < 3; ++i) {
+    const uint64_t aliases[] = {GM206_COLOR_VA, GM206_Z16_VA, GM206_ZF32_VA, GM206_Z24S8_VA};
+    const uint32_t kinds[] = {0xfe, 0x01, 0x7b, 0x46};
+    for (unsigned i = 0; i < sizeof(aliases) / sizeof(*aliases); ++i) {
         uint32_t pde = ctx.tables + (aliases[i] >> 26) * 8;
         uint32_t table = (memory[pde / 4 + 1] & ~1u) << 8;
         assert(table && memory[table / 4] == 0);

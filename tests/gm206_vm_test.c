@@ -92,6 +92,11 @@ int main(void)
         assert(!mapGm206SystemMemory(&mem, &vm, va, 0x12345000, 4096));
         assert(writes == 2);
 
+        struct Gm206VmMapping depth = {va, physical, 4096, false, GM206_Z24S8};
+        assert(buildGm206Vm(&mem, directory, capacity, shift, &depth, 1, &vm));
+        assert(words[pte / 4] == (physical >> 8 | 1));
+        assert(words[pte / 4 + 1] == 0x460); // Maxwell uncompressed Z24S8.
+
         // Cross a PDE boundary, with bus addresses beyond 32 bits. The VM
         // helper must retain them; public PCI callers separately validate
         // whatever address width their own DMA API can represent.
