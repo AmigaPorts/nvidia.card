@@ -1933,12 +1933,16 @@ static BOOL submitProgram(struct Gm206Card* card, const struct NvidiaProgramDraw
     BOOL ok = FALSE;
     if (words) {
         BOOL dma = card->vertex_data && !larger && bytes;
-        for (unsigned i = 0; i < bytes / 4; ++i) {
-            uint32_t word = floatBits(draw->attributes[i]);
-            if (dma) {
-                card->vertex_data[i] = __builtin_bswap32(word);
-            } else {
-                writeVram(card, physical + 4*i, word);
+        if (dma) {
+            const FLOAT* input = draw->attributes;
+            const FLOAT* end = input + bytes / sizeof(*input);
+            ULONG* output = card->vertex_data;
+            while (input != end) {
+                *output++ = __builtin_bswap32(floatBits(*input++));
+            }
+        } else {
+            for (unsigned i = 0; i < bytes / 4; ++i) {
+                writeVram(card, physical + 4*i, floatBits(draw->attributes[i]));
             }
         }
         struct ExecBase* SysBase = card->exec;
