@@ -36,9 +36,13 @@ enum {
     TEXTURE_HANDLES = 0x1400,
     PROGRAM_IMAGES = 0x1000, PROGRAM_SAMPLERS = 0x1400,
     VERTEX_HANDLES = 0x1800, FRAGMENT_HANDLES = 0x1900, VERTEX_DATA = 0x2000,
-    VERTEX_BYTES = (NVIDIA_TRIANGLE_BATCH_MAX * 36 + 4095) & ~4095,
-    VERTEX_ALLOCATION = VERTEX_BYTES + 4095
+    VERIFY_SURFACE = 0x30000,
+    // Leave the page containing the verification surface's leading guard in VRAM.
+    VERTEX_BYTES = (VERIFY_SURFACE - sizeof(uint32_t) - VERTEX_DATA) & ~4095u,
+    FIXED_VERTEX_BYTES = (NVIDIA_TRIANGLE_BATCH_MAX * 36 + 4095) & ~4095u
 };
+
+_Static_assert(FIXED_VERTEX_BYTES <= VERTEX_BYTES, "Fixed-function vertices must fit in the stream");
 
 struct NvidiaProgramHandle {
     struct NvidiaProgramHandle* next;
@@ -95,6 +99,7 @@ struct Gm206Card {
     unsigned bar1_size;
     UBYTE* vertex_allocation;
     ULONG* vertex_data;
+    ULONG vertex_bytes;
     BOOL enabled_master;
     __typeof__(((struct BoardInfo*)0)->AllocCardMem) allocate;
     __typeof__(((struct BoardInfo*)0)->AllocCardMemAbs) allocate_abs;
@@ -244,7 +249,7 @@ static enum Gm206Submit copyOverlap(struct Gm206Card* card, const struct Gm206Su
 
 static BOOL verifyGraphics(struct Gm206Card* card)
 {
-    enum { OFFSET = 0x30000, WIDTH = 64, HEIGHT = 8, PITCH = WIDTH * 4, BYTES = PITCH * HEIGHT };
+    enum { OFFSET = VERIFY_SURFACE, WIDTH = 64, HEIGHT = 8, PITCH = WIDTH * 4, BYTES = PITCH * HEIGHT };
     struct Gm206GrContext* ctx = &card->gr_context;
     uint32_t first = ctx->scratch + OFFSET;
     const uint32_t guard = 0x4ab60d92;
@@ -272,43 +277,61 @@ static BOOL verifyGraphics(struct Gm206Card* card)
     return readVram(card, first - 4) == guard && readVram(card, first + BYTES) == guard;
 }
 
-static BOOL prepareVertexStream(struct Gm206Card* card)
+static UBYTE* allocateVertexStream(struct Gm206Card* card, ULONG capacity, ULONG* bus_address)
 {
     struct Library* PCIEBase = card->pci.library;
     struct ExecBase* SysBase = card->exec;
-    UBYTE* allocation = AllocateDMAMemoryForBoard(card->pci.board, VERTEX_ALLOCATION, 0);
+    ULONG allocation_bytes = capacity + 4095;
+    UBYTE* allocation = AllocateDMAMemoryForBoard(card->pci.board, allocation_bytes, 0);
     if (!allocation) {
-        // Retain the existing VRAM upload path if PCI DMA RAM is unavailable.
-        return TRUE;
+        return NULL;
     }
 
     ULONG bus = (ULONG)pci_logic_to_physic_addr(allocation, card->pci.board);
     ULONG adjustment = (0UL - bus) & 4095;
     UBYTE* data = allocation + adjustment;
-    BOOL valid = bus && VERTEX_ALLOCATION - 1 <= ~bus && !((ULONG)data & 3);
+    BOOL valid = bus && allocation_bytes - 1 <= ~bus && !((ULONG)data & 3);
     bus += adjustment;
 
     // The classic API exposes 32-bit bus addresses. Check both directions
     // throughout the allocation; never reinterpret an untranslated pointer
     // or a truncated high bus address as a DMA destination.
-    for (ULONG offset = 0; valid && offset < VERTEX_BYTES; offset += 4096) {
+    for (ULONG offset = 0; valid && offset < capacity; offset += 4096) {
         valid = (ULONG)pci_logic_to_physic_addr(data + offset, card->pci.board) == bus + offset &&
             pci_physic_to_logic_addr((APTR)(bus + offset), card->pci.board) == data + offset &&
             (ULONG)pci_logic_to_physic_addr(data + offset + 4095, card->pci.board) == bus + offset + 4095;
     }
 
-    ULONG bytes = VERTEX_BYTES;
+    ULONG bytes = capacity;
     if (valid) {
         CachePreDMA(data, &bytes, DMA_ReadFromRAM);
         CachePostDMA(data, &bytes, DMA_ReadFromRAM);
-        valid = bytes == VERTEX_BYTES;
+        valid = bytes == capacity;
     }
     if (!valid) {
-        ReleaseDMAMemoryForBoard(card->pci.board, allocation, VERTEX_ALLOCATION);
-        return TRUE;
+        ReleaseDMAMemoryForBoard(card->pci.board, allocation, allocation_bytes);
+        return NULL;
     }
 
     card->vertex_allocation = allocation;
+    card->vertex_bytes = capacity;
+    *bus_address = bus;
+    return data;
+}
+
+static BOOL prepareVertexStream(struct Gm206Card* card)
+{
+    struct Library* PCIEBase = card->pci.library;
+    ULONG bus;
+    UBYTE* data = allocateVertexStream(card, VERTEX_BYTES, &bus);
+    if (!data) {
+        data = allocateVertexStream(card, FIXED_VERTEX_BYTES, &bus);
+    }
+    if (!data) {
+        // Retain the existing VRAM upload path if PCI DMA RAM is unavailable.
+        return TRUE;
+    }
+
     UWORD command = pci_read_config_word(4, card->pci.board);
     if (command == 0xffff) {
         return FALSE;
@@ -320,7 +343,7 @@ static BOOL prepareVertexStream(struct Gm206Card* card)
     }
 
     struct Gm206GrContext* ctx = &card->gr_context;
-    if (!mapGm206SystemMemory(&card->memory, &ctx->vm, ctx->scratch_va + VERTEX_DATA, bus, VERTEX_BYTES) ||
+    if (!mapGm206SystemMemory(&card->memory, &ctx->vm, ctx->scratch_va + VERTEX_DATA, bus, card->vertex_bytes) ||
         !flushGm206Vm(&card->output.display, &ctx->vm)) {
         // Keep the DMA allocation pinned on a failed invalidate. Release only
         // after the channel and engines have been quiesced by releaseCard.
@@ -333,7 +356,7 @@ static BOOL prepareVertexStream(struct Gm206Card* card)
 
 static BOOL verifyOverlap(struct Gm206Card* card)
 {
-    enum { OFFSET = 0x30000, WIDTH = 64, HEIGHT = 8, PITCH = WIDTH * 4, BYTES = PITCH * HEIGHT };
+    enum { OFFSET = VERIFY_SURFACE, WIDTH = 64, HEIGHT = 8, PITCH = WIDTH * 4, BYTES = PITCH * HEIGHT };
     struct Gm206GrContext* ctx = &card->gr_context;
     struct Gm206Surface surface = {ctx->scratch_va + OFFSET, BYTES, PITCH, WIDTH, HEIGHT, GM206_A8R8G8B8};
     struct Gm206Rect rect = {1, 2, 5, 4};
@@ -651,9 +674,10 @@ static BOOL releaseCard(struct Gm206Card* card)
             }
             card->enabled_master = FALSE;
         }
-        ReleaseDMAMemoryForBoard(card->pci.board, card->vertex_allocation, VERTEX_ALLOCATION);
+        ReleaseDMAMemoryForBoard(card->pci.board, card->vertex_allocation, card->vertex_bytes + 4095);
         card->vertex_allocation = NULL;
         card->vertex_data = NULL;
+        card->vertex_bytes = 0;
     }
     if (card->output.binding.links && !unbindGm206Hdmi(&card->output.display, &card->output.binding)) {
         return FALSE;
@@ -1849,7 +1873,7 @@ static BOOL submitProgram(struct Gm206Card* card, const struct NvidiaProgramDraw
     uint64_t stream = card->gr_context.scratch_va + VERTEX_DATA;
     uint32_t physical = card->gr_context.scratch + VERTEX_DATA;
     APTR larger = NULL;
-    if (bytes > VERTEX_BYTES) {
+    if (bytes > (card->vertex_data ? card->vertex_bytes : VERTEX_BYTES)) {
         larger = allocateProgramMemory(card, bytes, &physical);
         if (!larger) {
             return FALSE;
