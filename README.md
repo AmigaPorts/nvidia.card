@@ -23,9 +23,10 @@ P96Modes DEVS:Picasso96Settings RAM:Picasso96Settings.new ALL BOARD="GTX 960"
 
 For textured 3D, install `minigl.library` in `LIBS:`. The GTX 960 fetches
 vertices by DMA and accelerates overlapping framebuffer copies for scrolling.
-Version 1.3 adds a GTX 960 interface for loading compiled vertex and fragment
-shaders, setting their uniforms and drawing with them. The SDK includes the
-shader reflection reader and its headers.
+The GTX 960 programmable interface supports compiled vertex and fragment
+shaders and uniforms. Version 1.4 adds independent texture bindings for each
+shader stage, used by `ogles2.library` and `ogles3.library`. The SDK includes
+the shader reflection reader and its headers.
 For GTX 960 3D, copy `acr/` and `gr/` from the `linux-firmware`
 package's `nvidia/gm206/` directory into `DEVS:Firmware/nvidia/gm206/`.
 
