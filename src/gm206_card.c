@@ -1393,6 +1393,41 @@ static void fillRect(struct BoardInfo* board asm("a0"), struct RenderInfo* ri as
     }
 }
 
+static enum Gm206Submit copyOverlappingViews(struct Gm206Card* card,
+    const struct Gm206Surface* src, const struct Gm206Surface* dst,
+    struct Gm206Rect rect, unsigned dx, unsigned dy)
+{
+    // Both RenderInfos describe views into the P96 pixel aperture. 902D can
+    // order overlapping reads and writes when they share one surface origin.
+    unsigned src_offset = src->address & 255;
+    unsigned dst_offset = dst->address & 255;
+    uint64_t origin = src->address - src_offset;
+    unsigned shift = src->format == GM206_R5G6B5 ? 1 : 2;
+
+    if (origin != dst->address - dst_offset || origin < card->channel.pixels ||
+        src->pitch != dst->pitch || ((src_offset | dst_offset) & ((1u << shift) - 1))) {
+        return GM206_NOT_SUBMITTED;
+    }
+
+    unsigned sx = rect.x + (src_offset >> shift);
+    dx += dst_offset >> shift;
+    if (sx + rect.width > src->width || dx + rect.width > dst->width ||
+        sx >= dx + rect.width || dx >= sx + rect.width ||
+        rect.y >= dy + rect.height || dy >= (unsigned)rect.y + rect.height) {
+        return GM206_NOT_SUBMITTED;
+    }
+
+    struct Gm206Surface view = *src;
+    view.address = origin;
+    view.bytes += src_offset;
+    if (dst->height > view.height) {
+        view.height = dst->height;
+    }
+
+    rect.x = sx;
+    return copyOverlap(card, &view, &view, rect, dx, dy, false);
+}
+
 static BOOL copyPixels(struct Gm206Card* card, struct RenderInfo* source, struct RenderInfo* destination,
     WORD sx, WORD sy, WORD dx, WORD dy, WORD width, WORD height, RGBFTYPE format)
 {
@@ -1409,11 +1444,8 @@ static BOOL copyPixels(struct Gm206Card* card, struct RenderInfo* source, struct
         struct Gm206Rect rect = {.x = sx, .y = sy, .width = width, .height = height};
         // For small copies the shorter CE submission costs less than switching to 902D.
         ULONG transfer_bytes = (ULONG)width * height * (format == RGBFB_R5G6B5PC ? 2 : 4);
-        if (card->gr_ready && card->overlap_ready && transfer_bytes >= 64 * 1024 &&
-            src.address == dst.address && src.pitch == dst.pitch &&
-            sx < dx + width && dx < sx + width && sy < dy + height && dy < sy + height) {
-            // Moving overlapping pixels uses the 2D engine's ordered traversal.
-            result = copyOverlap(card, &src, &dst, rect, dx, dy, false);
+        if (card->gr_ready && card->overlap_ready && transfer_bytes >= 64 * 1024) {
+            result = copyOverlappingViews(card, &src, &dst, rect, dx, dy);
         }
         if (result == GM206_NOT_SUBMITTED) {
             result = copyGm206Ce(&card->ce, &src, &dst, rect, dx, dy);
