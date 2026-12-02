@@ -256,17 +256,22 @@ bool drainGm206Queue(struct Gm206Queue* q)
     }
     struct Gm206Fifo* f = q->fifo;
     uint32_t control = f->userd + q->slot * 0x200;
-    // Short blits often finish within a handful of PCI reads. Give the
-    // semaphore a chance to arrive before waiting a full timer interval.
-    const unsigned fast_polls = 16;
-    for (unsigned i = 0; i < fast_polls + 20000; ++i) {
+    // Poll short jobs directly. Graphics draws often finish during the first
+    // timer interval, so increase that interval as the wait gets longer.
+    const unsigned fast_polls = 16, max_delay = 100;
+    unsigned interval = q->gr_engines ? 4 : max_delay;
+    unsigned remaining = 20000 * max_delay;
+    for (unsigned i = 0; remaining; ++i) {
         if (load(f, q->fence) == q->sequence && load(f, control + 0x88) == q->put) {
             q->pending = false;
             q->stalled = false;
             return true;
         }
         if (i >= fast_polls) {
-            f->io.delay(f->io.timer, 100);
+            unsigned delay = interval < remaining ? interval : remaining;
+            f->io.delay(f->io.timer, delay);
+            remaining -= delay;
+            interval = interval < max_delay / 2 ? 2 * interval : max_delay;
         }
     }
     q->stalled = true;
