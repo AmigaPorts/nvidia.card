@@ -83,6 +83,8 @@ struct Gm206Card {
     struct SignalSemaphore engine_lock;
     struct NvidiaProgramHandle* programs;
     struct Gm206MipImage* mip_images;
+    struct NvidiaSampler2D sampler_views[32];
+    uint32_t valid_samplers;
     uint32_t userd;
     BOOL ce_ready, fill_ready, gr_ready, overlap_ready, gr_config_valid;
     struct Gm206Output output;
@@ -1340,6 +1342,8 @@ static BOOL renderCommand(struct Gm206Card* card, const struct G84RenderCommand*
                 return FALSE;
             }
         }
+        // Fixed-function textures share scratch memory with the shader pools.
+        card->valid_samplers = 0;
         for (unsigned i = 0; i < textures.units; ++i) {
             for (unsigned j = 0; j < 8; ++j) {
                 writeVram(card, ctx->scratch + IMAGE_DESCRIPTORS + 32 * i + 4 * j, descriptors[i].image[j]);
@@ -1733,6 +1737,7 @@ void deleteGm206MipImage(struct List* boards, const struct NvidiaMipImage* view)
         struct Gm206MipImage* image = *slot;
         if (image) {
             *slot = image->next;
+            card->valid_samplers = 0;
         }
         ReleaseSemaphore(&card->engine_lock);
         if (image) {
@@ -1793,6 +1798,13 @@ static BOOL describeSampler(struct Gm206Card* card, const struct NvidiaSampler2D
     return TRUE;
 }
 
+static BOOL sameSampler(const struct NvidiaSampler2D* a, const struct NvidiaSampler2D* b)
+{
+    return a->rgba == b->rgba && a->pitch == b->pitch && a->width == b->width && a->height == b->height &&
+        a->wrap_s == b->wrap_s && a->wrap_t == b->wrap_t &&
+        a->min_filter == b->min_filter && a->mag_filter == b->mag_filter;
+}
+
 static BOOL bindSamplers(struct Gm206Card* card, const struct NvidiaProgramHandle* program,
     const struct NvidiaProgramSamplers* samplers, struct Gm206UniformBinding* uniforms, unsigned* count)
 {
@@ -1810,16 +1822,23 @@ static BOOL bindSamplers(struct Gm206Card* card, const struct NvidiaProgramHandl
         }
         unsigned handles = stage ? FRAGMENT_HANDLES : VERTEX_HANDLES;
         for (unsigned i = 0; i < size; ++i) {
+            unsigned index = 16 * stage + i;
+            uint32_t bit = UINT32_C(1) << index;
+            const struct NvidiaSampler2D* view = &views[stage][i];
+            if ((card->valid_samplers & bit) && sameSampler(view, &card->sampler_views[index])) {
+                continue;
+            }
             struct Gm206TextureDescriptor descriptor;
-            if (!describeSampler(card, &views[stage][i], &descriptor)) {
+            if (!describeSampler(card, view, &descriptor)) {
                 return FALSE;
             }
-            unsigned index = 16 * stage + i;
             for (unsigned j = 0; j < 8; ++j) {
                 writeVram(card, ctx->scratch + PROGRAM_IMAGES + 32 * index + 4 * j, descriptor.image[j]);
                 writeVram(card, ctx->scratch + PROGRAM_SAMPLERS + 32 * index + 4 * j, descriptor.sampler[j]);
             }
             writeVram(card, ctx->scratch + handles + 4 * i, index);
+            card->sampler_views[index] = *view;
+            card->valid_samplers |= bit;
         }
         if (size) {
             uniforms[(*count)++] = (struct Gm206UniformBinding){ctx->scratch_va + handles, 256, 1,
@@ -1955,6 +1974,9 @@ BOOL drawGm206Program(struct List* boards, const struct NvidiaProgramDraw* draw,
     struct ExecBase* SysBase = card->exec;
     ObtainSemaphore(&card->engine_lock);
     BOOL ok = card->gr_ready && card->ce_ready && renderCommand(card, &command, draw, samplers, stencil);
+    if (!ok) {
+        card->valid_samplers = 0;
+    }
     ReleaseSemaphore(&card->engine_lock);
     return ok;
 }
