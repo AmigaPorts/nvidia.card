@@ -35,6 +35,52 @@ bool describeGm206Texture(const struct Gm206Texture* t, struct Gm206TextureDescr
     return true;
 }
 
+bool layoutGm206MipChain(unsigned width, unsigned height, unsigned levels, struct Gm206MipLayout* layout)
+{
+    if (!layout || !width || !height || width > 16384 || height > 16384 ||
+        !levels || levels > 15 || !((width | height) >> (levels - 1))) {
+        return false;
+    }
+
+    layout->count = levels;
+    layout->bytes = 0;
+    for (unsigned i = 0; i < levels; ++i) {
+        // A 2D tile contains a single 64-byte by 8-row GOB at every level.
+        unsigned pitch = (width * 4 + 63) & ~63u;
+        unsigned rows = (height + 7) & ~7u;
+        layout->levels[i] = (struct Gm206MipLevel){layout->bytes, pitch, width, height};
+        layout->bytes += pitch * rows;
+
+        if (width > 1) {
+            width >>= 1;
+        }
+        if (height > 1) {
+            height >>= 1;
+        }
+    }
+    return true;
+}
+
+bool describeGm206MipChain(const struct Gm206Texture* t, unsigned levels, bool blend_levels,
+    struct Gm206TextureDescriptor* descriptor)
+{
+    struct Gm206MipLayout layout;
+    if (!t || !layoutGm206MipChain(t->width, t->height, levels, &layout) ||
+        (t->address & 511) || t->bytes < layout.bytes || t->pitch != layout.levels[0].pitch ||
+        !describeGm206Texture(t, descriptor)) {
+        return false;
+    }
+
+    unsigned last = layout.count - 1;
+    descriptor->image[2] = (3u << 21) | (uint32_t)(t->address >> 32);
+    descriptor->image[3] = (last << 28) | (1u << 16);
+    descriptor->image[4] = (7u << 29) | (1u << 23) | (t->width - 1u);
+    descriptor->image[7] = last << 4;
+    descriptor->sampler[1] = (descriptor->sampler[1] & ~(3u << 6)) | ((blend_levels ? 3u : 2u) << 6);
+    descriptor->sampler[2] = last << 20; // 8 fractional bits, field starts at bit 12.
+    return true;
+}
+
 // Assembled from src/shaders/gm206_texture.vp, gm206_texture.fp and gm206_multitexture.fp.
 static const uint32_t textureVertex[] = {
     0x02000461, 0x00000000, 0x00000000, 0x00000000, 0x000ff000, 0x00000000,

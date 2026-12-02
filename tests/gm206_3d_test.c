@@ -218,6 +218,19 @@ static void testTiled(void)
     assert(!encodeGm206TiledClear(&tiled, rect, &state, color, 0x1000, 8, packet, 256));
     tiled.bytes--;
     assert(!encodeGm206ColorTransfer(&linear, &tiled, true, 0x1000, 7, packet, 256));
+
+    // The last mip levels can start between GPU page boundaries, on any GOB.
+    struct Gm206Surface small = {0x40000, 256, 64, 4, 4, GM206_A8R8G8B8};
+    struct Gm206Surface mip = {UINT64_C(0x200080200), 512, 64, 4, 4, GM206_A8R8G8B8};
+    n = encodeGm206ColorTransfer(&small, &mip, false, 0x1000, 7, packet, 256);
+    assert(n && findWord(packet, n, 4, 0x408, 2) && findWord(packet, n, 4, 0x40c, 0x80200));
+    assert(findWord(packet, n, 4, 0x714, 8) && findWord(packet, n, 4, 0x418, 16));
+    assert(findWord(packet, n, 4, 0x41c, 4));
+    --mip.bytes;
+    assert(!encodeGm206ColorTransfer(&small, &mip, false, 0x1000, 7, packet, 256));
+    ++mip.bytes;
+    mip.address += 32;
+    assert(!encodeGm206ColorTransfer(&small, &mip, false, 0x1000, 7, packet, 256));
 }
 
 int main(void)

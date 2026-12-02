@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MPL-2.0
 cmake_minimum_required(VERSION 3.14.0)
-project(nvidia.card LANGUAGES C VERSION 1.5)
+project(nvidia.card LANGUAGES C VERSION 1.6)
 
 set(CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
 

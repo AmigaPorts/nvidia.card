@@ -38,3 +38,10 @@ struct NvidiaProgramHandle* createGm206Program(struct List* boards, const struct
 void deleteGm206Program(struct List* boards, struct NvidiaProgramHandle* program);
 BOOL drawGm206Program(struct List* boards, const struct NvidiaProgramDraw* draw,
     const struct NvidiaProgramSamplers* samplers, const struct NvidiaStencilState* stencil);
+
+struct NvidiaMipImage;
+const struct NvidiaMipImage* createGm206MipImage(struct List* boards, struct BoardInfo* board,
+    UWORD width, UWORD height, UWORD levels);
+BOOL uploadGm206MipLevel(struct List* boards, const struct NvidiaMipImage* image, UWORD level,
+    const void* rgba, ULONG pitch);
+void deleteGm206MipImage(struct List* boards, const struct NvidiaMipImage* image);

@@ -17,6 +17,21 @@ struct Gm206TextureDescriptor {
 
 bool describeGm206Texture(const struct Gm206Texture* texture, struct Gm206TextureDescriptor* descriptor);
 
+struct Gm206MipLevel {
+    uint32_t offset, pitch;
+    uint16_t width, height;
+};
+
+struct Gm206MipLayout {
+    struct Gm206MipLevel levels[15];
+    uint32_t bytes;
+    unsigned count;
+};
+
+bool layoutGm206MipChain(unsigned width, unsigned height, unsigned levels, struct Gm206MipLayout* layout);
+bool describeGm206MipChain(const struct Gm206Texture* texture, unsigned levels, bool blend_levels,
+    struct Gm206TextureDescriptor* descriptor);
+
 // Two 512-byte descriptor pools and a 256-byte constant buffer belong to the
 // calling channel. Each active texture occupies 32 bytes in each pool.
 struct Gm206TextureBindings {

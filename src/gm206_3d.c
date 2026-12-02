@@ -435,7 +435,7 @@ size_t encodeGm206ColorTransfer(const struct Gm206Surface* linear, const struct 
     }
     struct Gm206Rect all = {0, 0, linear->width, linear->height};
     if (!validTarget(linear, all, fence, sequence) || !validTarget(tiled, all, fence, sequence) ||
-        (tiled->address & 4095) || tiled->pitch & 63 ||
+        (tiled->address & 511) || tiled->pitch & 63 ||
         (linear->address < tiled->address + tiled->bytes && tiled->address < linear->address + linear->bytes)) {
         return 0;
     }

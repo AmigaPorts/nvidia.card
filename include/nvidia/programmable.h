@@ -125,4 +125,43 @@ static inline BOOL nvidiaRenderStencil(struct Library* card, const struct G84Ren
             const struct NvidiaStencilState*, stencil, a1, , card);
 }
 
+/* A native RGBA8 mip chain. Use these fields in a mip-filtered sampler
+ * after uploading each level. The producing card owns the chain and the
+ * caller must keep the card open until the image is deleted. */
+struct NvidiaMipImage {
+    APTR rgba;
+    ULONG pitch;
+};
+
+static inline BOOL nvidiaHasMipInterface(const struct Library* card)
+{
+    return card && (card->lib_Version > 1 || (card->lib_Version == 1 && card->lib_Revision >= 6)) &&
+        card->lib_NegSize >= 114;
+}
+
+static inline const struct NvidiaMipImage* nvidiaCreateMipImage(struct Library* card, struct BoardInfo* board,
+    UWORD width, UWORD height, UWORD levels)
+{
+    return nvidiaHasMipInterface(card) ?
+        LP4(0x66, const struct NvidiaMipImage*, CreateMipImage, struct BoardInfo*, board, a0,
+            UWORD, width, d0, UWORD, height, d1, UWORD, levels, d2, , card) : (const struct NvidiaMipImage*)0;
+}
+
+/* Source is pitch-linear RGBA8 in the same board's memory. The copy
+ * engine has finished reading the level when the call returns. */
+static inline BOOL nvidiaUploadMipLevel(struct Library* card, const struct NvidiaMipImage* image, UWORD level,
+    const void* rgba, ULONG pitch)
+{
+    return nvidiaHasMipInterface(card) &&
+        LP4(0x6c, BOOL, UploadMipLevel, const struct NvidiaMipImage*, image, a0, UWORD, level, d0,
+            const void*, rgba, a1, ULONG, pitch, d1, , card);
+}
+
+static inline void nvidiaDeleteMipImage(struct Library* card, const struct NvidiaMipImage* image)
+{
+    if (image && nvidiaHasMipInterface(card)) {
+        LP1NR(0x72, DeleteMipImage, const struct NvidiaMipImage*, image, a0, , card);
+    }
+}
+
 #endif

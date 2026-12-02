@@ -101,9 +101,54 @@ static void testInput(unsigned units)
     assert(packet[0] == 0x55555555);
 }
 
+static void testMipmaps(void)
+{
+    struct Gm206MipLayout layout;
+    assert(!layoutGm206MipChain(0, 1, 1, &layout));
+    assert(!layoutGm206MipChain(1, 16385, 1, &layout));
+    assert(layoutGm206MipChain(16384, 16384, 15, &layout) && layout.count == 15);
+    assert(layoutGm206MipChain(3, 17, 5, &layout) && layout.count == 5 && layout.bytes == 3584);
+    assert(layout.levels[1].width == 1 && layout.levels[1].height == 8);
+
+    static const unsigned offsets[] = {0, 16384, 20480, 21504, 22016, 22528, 23040};
+    assert(layoutGm206MipChain(64, 64, 7, &layout) && layout.count == 7 && layout.bytes == 23552);
+    for (unsigned i = 0; i < layout.count; ++i) {
+        assert(layout.levels[i].offset == offsets[i]);
+        assert(layout.levels[i].width == (64u >> i) && layout.levels[i].height == (64u >> i));
+    }
+
+    struct Gm206Texture view = { UINT64_C(0x200000200), layout.bytes, 256, 64, 64, false, false, true, true };
+    struct Gm206TextureDescriptor descriptor;
+    assert(describeGm206MipChain(&view, 7, false, &descriptor));
+    assert(descriptor.image[1] == 512 && descriptor.image[2] == 0x00600002);
+    assert(descriptor.image[3] == 0x60010000 && descriptor.image[4] == 0xe080003f);
+    assert(descriptor.image[5] == 0x8000003f && descriptor.image[7] == 0x60);
+    assert(descriptor.sampler[1] == 0xa2 && descriptor.sampler[2] == 0x600000);
+    assert(describeGm206MipChain(&view, 7, true, &descriptor) && descriptor.sampler[1] == 0xe2);
+    // A view whose maximum level is below 1x1 needs storage only through that level.
+    assert(layoutGm206MipChain(64, 64, 3, &layout) && layout.count == 3 && layout.bytes == offsets[3]);
+    view.bytes = layout.bytes;
+    assert(describeGm206MipChain(&view, 3, true, &descriptor));
+    assert(descriptor.image[3] == 0x20010000 && descriptor.image[7] == 0x20 && descriptor.sampler[2] == 0x200000);
+    assert(!describeGm206MipChain(&view, 4, true, &descriptor));
+    assert(!layoutGm206MipChain(1, 17, 0, &layout));
+    assert(!layoutGm206MipChain(1, 17, 6, &layout));
+    assert(!layoutGm206MipChain(16384, 16384, 16, &layout));
+    assert(layoutGm206MipChain(17, 1, 5, &layout) && layout.levels[4].width == 1 && layout.levels[4].height == 1);
+
+    assert(layoutGm206MipChain(64, 64, 7, &layout));
+    view.bytes = layout.bytes;
+    --view.bytes;
+    assert(!describeGm206MipChain(&view, 7, true, &descriptor));
+    ++view.bytes;
+    view.address += 256;
+    assert(!describeGm206MipChain(&view, 7, false, &descriptor));
+}
+
 int main(void)
 {
     testDescriptors();
+    testMipmaps();
     testInput(1);
     testInput(2);
     puts("GM206 texture descriptors, shaders and vertex input passed");

@@ -48,6 +48,15 @@ struct NvidiaProgramHandle {
     struct Gm206ProgramLayout layout;
 };
 
+struct Gm206MipImage {
+    struct NvidiaMipImage view;
+    struct Gm206MipImage* next;
+    struct Gm206MipLayout layout;
+    APTR storage;
+    uint64_t address;
+    unsigned uploaded;
+};
+
 struct Gm206Card {
     struct Node node;
     struct ExecBase* exec;
@@ -69,6 +78,7 @@ struct Gm206Card {
     struct Gm206Blob gr_files[GM206_GR_FILE_COUNT];
     struct SignalSemaphore engine_lock;
     struct NvidiaProgramHandle* programs;
+    struct Gm206MipImage* mip_images;
     uint32_t userd;
     BOOL ce_ready, fill_ready, gr_ready, overlap_ready, gr_config_valid;
     struct Gm206Output output;
@@ -1586,14 +1596,138 @@ static unsigned encodeAttributes(uint32_t* words, unsigned slots, uint64_t addre
     return n;
 }
 
+const struct NvidiaMipImage* createGm206MipImage(struct List* boards, struct BoardInfo* board,
+    UWORD width, UWORD height, UWORD levels)
+{
+    struct Gm206Card* card = findGm206Board(boards, board);
+    struct Gm206MipLayout layout;
+    if (!card || !card->gr_ready || !card->ce_ready || !layoutGm206MipChain(width, height, levels, &layout) ||
+        layout.bytes + 511 > board->MemorySize || !board->AllocCardMem || !board->FreeCardMem) {
+        return NULL;
+    }
+
+    struct ExecBase* SysBase = card->exec;
+    struct Gm206MipImage* image = AllocVec(sizeof(*image), MEMF_PUBLIC | MEMF_CLEAR);
+    if (!image) {
+        return NULL;
+    }
+    image->storage = board->AllocCardMem(board, layout.bytes + 511, FALSE, FALSE, 0, NULL, RGBFB_NONE);
+    if (!image->storage) {
+        FreeVec(image);
+        return NULL;
+    }
+    ULONG offset = (ULONG)image->storage - (ULONG)board->MemoryBase;
+    if (offset > board->MemorySize - layout.bytes - 511) {
+        board->FreeCardMem(board, image->storage);
+        FreeVec(image);
+        return NULL;
+    }
+
+    uint64_t address = card->channel.pixels + offset;
+    unsigned padding = (512 - (address & 511)) & 511;
+    image->address = address + padding;
+    image->view.rgba = (UBYTE*)image->storage + padding;
+    image->view.pitch = layout.levels[0].pitch;
+    image->layout = layout;
+
+    ObtainSemaphore(&card->engine_lock);
+    image->next = card->mip_images;
+    card->mip_images = image;
+    ReleaseSemaphore(&card->engine_lock);
+    return &image->view;
+}
+
+static BOOL uploadMipLevel(struct Gm206Card* card, struct Gm206MipImage* image, unsigned level,
+    const void* rgba, ULONG pitch)
+{
+    if (!rgba || level >= image->layout.count || !card->ce_ready) {
+        return FALSE;
+    }
+
+    const struct Gm206MipLevel* mip = &image->layout.levels[level];
+    ULONG offset = (ULONG)rgba - (ULONG)card->board->MemoryBase;
+    uint64_t source_bytes = (uint64_t)pitch * mip->height;
+    if (offset >= card->board->MemorySize || source_bytes > card->board->MemorySize - offset) {
+        return FALSE;
+    }
+
+    struct Gm206Surface source = {card->channel.pixels + offset, source_bytes, pitch,
+        mip->width, mip->height, GM206_A8R8G8B8};
+    if (source.address < image->address + image->layout.bytes && image->address < source.address + source.bytes) {
+        return FALSE;
+    }
+
+    uint64_t bytes = ((mip->height + 7u) & ~7u) * mip->pitch;
+    struct Gm206Surface destination = {GM206_COLOR_VA + image->address + mip->offset, bytes, mip->pitch,
+        mip->width, mip->height, GM206_A8R8G8B8};
+    struct Gm206Queue* queue = &card->ce.queue;
+    uint32_t seq = nextGm206Sequence(queue);
+    uint32_t packet[32];
+    size_t count = encodeGm206ColorTransfer(&source, &destination, false, queue->fence_va, seq, packet, 32);
+    if (!count) {
+        return FALSE;
+    }
+
+    // Drain posted writes to the staging surface before the copy engine reads it.
+    readVram(card, (uint32_t)source.address & ~3UL);
+    if (!finishDrawing(card, submitGm206Queue(queue, packet, count, seq))) {
+        return FALSE;
+    }
+    image->uploaded |= 1u << level;
+    return TRUE;
+}
+
+BOOL uploadGm206MipLevel(struct List* boards, const struct NvidiaMipImage* view, UWORD level,
+    const void* rgba, ULONG pitch)
+{
+    for (struct Node* node = boards->lh_Head; view && node->ln_Succ; node = node->ln_Succ) {
+        struct Gm206Card* card = (APTR)node;
+        struct ExecBase* SysBase = card->exec;
+        ObtainSemaphore(&card->engine_lock);
+        for (struct Gm206MipImage* image = card->mip_images; image; image = image->next) {
+            if (&image->view == view) {
+                BOOL ok = uploadMipLevel(card, image, level, rgba, pitch);
+                ReleaseSemaphore(&card->engine_lock);
+                return ok;
+            }
+        }
+        ReleaseSemaphore(&card->engine_lock);
+    }
+    return FALSE;
+}
+
+void deleteGm206MipImage(struct List* boards, const struct NvidiaMipImage* view)
+{
+    for (struct Node* node = boards->lh_Head; view && node->ln_Succ; node = node->ln_Succ) {
+        struct Gm206Card* card = (APTR)node;
+        struct ExecBase* SysBase = card->exec;
+        ObtainSemaphore(&card->engine_lock);
+        struct Gm206MipImage** slot = &card->mip_images;
+        while (*slot && &(*slot)->view != view) {
+            slot = &(*slot)->next;
+        }
+        struct Gm206MipImage* image = *slot;
+        if (image) {
+            *slot = image->next;
+        }
+        ReleaseSemaphore(&card->engine_lock);
+        if (image) {
+            card->board->FreeCardMem(card->board, image->storage);
+            FreeVec(image);
+            return;
+        }
+    }
+}
+
 /* Linked TIC/TSC indices are local to the descriptor pool, while the
  * compiler addresses a separate CB1 handle table in each shader stage. */
 static BOOL describeSampler(struct Gm206Card* card, const struct NvidiaSampler2D* view,
     struct Gm206TextureDescriptor* descriptor)
 {
     uint32_t offset = (ULONG)view->rgba - (ULONG)card->board->MemoryBase;
+    bool mip_filter = view->min_filter >= 0x2700 && view->min_filter <= 0x2703;
     if (!view->rgba || offset >= card->board->MemorySize ||
-        (view->min_filter != 0x2600 && view->min_filter != 0x2601) ||
+        (!mip_filter && view->min_filter != 0x2600 && view->min_filter != 0x2601) ||
         (view->mag_filter != 0x2600 && view->mag_filter != 0x2601)) {
         return FALSE;
     }
@@ -1601,9 +1735,23 @@ static BOOL describeSampler(struct Gm206Card* card, const struct NvidiaSampler2D
     struct Gm206Texture texture = {
         .address = card->channel.pixels + offset, .bytes = card->board->MemorySize - offset,
         .width = view->width, .height = view->height, .pitch = view->pitch,
-        .min_linear = view->min_filter == 0x2601, .mag_linear = view->mag_filter == 0x2601
+        .min_linear = view->min_filter & 1, .mag_linear = view->mag_filter == 0x2601
     };
-    if (!describeGm206Texture(&texture, descriptor)) {
+    if (mip_filter) {
+        struct Gm206MipImage* image = card->mip_images;
+        while (image && image->view.rgba != view->rgba) {
+            image = image->next;
+        }
+        if (!image || image->layout.levels[0].width != view->width || image->layout.levels[0].height != view->height ||
+            image->view.pitch != view->pitch || image->uploaded != (1u << image->layout.count) - 1) {
+            return FALSE;
+        }
+        texture.address = GM206_COLOR_VA + image->address;
+        texture.bytes = image->layout.bytes;
+        if (!describeGm206MipChain(&texture, image->layout.count, view->min_filter >= 0x2702, descriptor)) {
+            return FALSE;
+        }
+    } else if (!describeGm206Texture(&texture, descriptor)) {
         return FALSE;
     }
 

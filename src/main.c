@@ -503,8 +503,26 @@ static BOOL renderStencil(const struct G84RenderCommand* command asm("a0"),
     return command && command->state && stencil && renderGm206(&base->gm206_boards, command, stencil);
 }
 
+static const struct NvidiaMipImage* createMipImage(struct BoardInfo* board asm("a0"), UWORD width asm("d0"),
+    UWORD height asm("d1"), UWORD levels asm("d2"), struct NvidiaBase* base asm("a6"))
+{
+    return createGm206MipImage(&base->gm206_boards, board, width, height, levels);
+}
+
+static BOOL uploadMipLevel(const struct NvidiaMipImage* image asm("a0"), UWORD level asm("d0"),
+    const void* rgba asm("a1"), ULONG pitch asm("d1"), struct NvidiaBase* base asm("a6"))
+{
+    return uploadGm206MipLevel(&base->gm206_boards, image, level, rgba, pitch);
+}
+
+static void deleteMipImage(const struct NvidiaMipImage* image asm("a0"), struct NvidiaBase* base asm("a6"))
+{
+    deleteGm206MipImage(&base->gm206_boards, image);
+}
+
 static const APTR functions[] = {
     openLib, closeLib, expungeLib, reserved, findCard, initCard, drawTriangles, drawingBoard, render,
-    programTarget, createProgram, deleteProgram, drawProgram, drawSampledProgram, drawStencilProgram, renderStencil, (APTR)-1
+    programTarget, createProgram, deleteProgram, drawProgram, drawSampledProgram, drawStencilProgram, renderStencil,
+    createMipImage, uploadMipLevel, deleteMipImage, (APTR)-1
 };
 static const ULONG init_table[] = {sizeof(struct NvidiaBase), (ULONG)functions, 0, (ULONG)initLib};
