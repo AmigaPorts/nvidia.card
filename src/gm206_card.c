@@ -2674,19 +2674,72 @@ static LONG selectAsyncSlot(struct Gm206Card* card, struct NvidiaBatchFence* fen
     return NVIDIA_QUEUE_ACCEPTED;
 }
 
+static ULONG stageAsyncCommands(UBYTE* data, ULONG capacity, ULONG used, const uint32_t* words,
+    unsigned count, ULONG* offset)
+{
+    if (!count || count > GM206_GR_PUSH_WORDS || used > capacity || used > UINT32_MAX - 63) {
+        return 0;
+    }
+
+    ULONG aligned = (used + 63) & ~63u;
+    if (aligned > capacity || count > (capacity - aligned) / sizeof(uint32_t)) {
+        return 0;
+    }
+
+    uint32_t* dest = (uint32_t*)(data + aligned);
+    for (unsigned i = 0; i < count; ++i) {
+        dest[i] = __builtin_bswap32(words[i]);
+    }
+
+    *offset = aligned;
+    return aligned + count * sizeof(*dest);
+}
+
 static LONG publishAsyncPacket(struct Gm206Card* card, unsigned slot, const struct Gm206DrawBatch* packet,
     ULONG dma_bytes, struct NvidiaBatchFence* fence)
 {
-    struct AsyncSlot* next = &card->async.slots[slot];
-    ULONG offset = asyncPacketOffset(card, slot);
-    if (!enqueueGm206Packet(&card->gr_queue, &next->packet, card->gr_context.scratch + offset,
-            card->gr_context.scratch_va + offset, card->gr_queue.fence + asyncFenceOffset(slot),
-            packet->words, packet->used, packet->sequence)) {
+    struct ExecBase* SysBase = card->exec;
+    struct AsyncRing* ring = &card->async;
+    struct AsyncSlot* next = &ring->slots[slot];
+    ULONG base = slot * VERTEX_BYTES;
+    UBYTE* data = ring->data + base;
+    ULONG offset = 0;
+    ULONG end = stageAsyncCommands(data, VERTEX_BYTES, dma_bytes, packet->words, packet->used, &offset);
+    ULONG prepared = end ? end : dma_bytes;
+    uint32_t signal = card->gr_queue.fence + asyncFenceOffset(slot);
+    BOOL queued = FALSE;
+
+    if (prepared) {
+        CachePreDMA(data, &prepared, DMA_ReadFromRAM);
+        if (end && prepared != end) {
+            CachePostDMA(data, &prepared, DMA_ReadFromRAM);
+            end = 0;
+            prepared = dma_bytes;
+            if (prepared) {
+                CachePreDMA(data, &prepared, DMA_ReadFromRAM);
+            }
+        }
+    }
+
+    if (end) {
+        queued = enqueueGm206MappedPacket(&card->gr_queue, &next->packet, ring->va + base + offset,
+            signal, packet->used, packet->sequence);
+    } else if (prepared == dma_bytes) {
+        ULONG vram = asyncPacketOffset(card, slot);
+        queued = enqueueGm206Packet(&card->gr_queue, &next->packet, card->gr_context.scratch + vram,
+            card->gr_context.scratch_va + vram, signal, packet->words, packet->used, packet->sequence);
+    }
+
+    if (!queued) {
+        if (end || dma_bytes) {
+            CachePostDMA(data, &prepared, DMA_ReadFromRAM);
+        }
         return NVIDIA_QUEUE_REJECTED;
     }
-    ++card->async.count;
-    next->used = dma_bytes;
-    setFence(fence, card, ++card->async.issued);
+
+    ++ring->count;
+    next->used = prepared;
+    setFence(fence, card, ++ring->issued);
     return NVIDIA_QUEUE_ACCEPTED;
 }
 
@@ -2844,7 +2897,7 @@ static LONG drawBatch(struct List* boards, const struct NvidiaProgramBatchDraw* 
     }
 
     ULONG prepared = batch.used;
-    if (prepared && !temporary) {
+    if (!fence && prepared && !temporary) {
         CachePreDMA(batch.data, &prepared, DMA_ReadFromRAM);
     }
 
@@ -2868,7 +2921,7 @@ static LONG drawBatch(struct List* boards, const struct NvidiaProgramBatchDraw* 
         }
     }
 
-    if (batch.used && !temporary) {
+    if (!fence && batch.used && !temporary) {
         CachePostDMA(batch.data, &prepared, DMA_ReadFromRAM);
     }
 finished:

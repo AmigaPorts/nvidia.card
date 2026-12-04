@@ -458,13 +458,14 @@ bool abortGm206GrQueue(struct Gm206Queue* q)
     return q && q->gr_engines && abortQueue(q, q->gr_engines, q->pmc_bit | q->pmc_restore, false);
 }
 
-bool enqueueGm206Packet(struct Gm206Queue* q, struct Gm206PacketSlot* slot, uint32_t physical,
+static bool enqueuePacket(struct Gm206Queue* q, struct Gm206PacketSlot* slot, uint32_t physical,
     uint64_t virtual_address, uint32_t fence, const uint32_t* words, unsigned count, uint32_t sequence)
 {
     const uint64_t limit = UINT64_C(1) << 40;
-    if (!q || !q->fifo || !slot || !q->gr_engines || !q->bound || q->pending || q->stalled || !words || !count ||
-        (physical & 3) || (virtual_address & 3) || virtual_address >= limit ||
-        physical > q->fifo->memory.bar1.size || count > (q->fifo->memory.bar1.size - physical) / 4 ||
+    if (!q || !q->fifo || !slot || !q->gr_engines || !q->bound || q->pending || q->stalled || !count ||
+        (virtual_address & 3) || virtual_address >= limit ||
+        (words && ((physical & 3) || physical > q->fifo->memory.bar1.size ||
+            count > (q->fifo->memory.bar1.size - physical) / 4)) ||
         (uint64_t)count * 4 > limit - virtual_address || fence <= q->fence || (fence & 15) ||
         fence - q->fence > 4096 - 16 ||
         count > GM206_GR_PUSH_WORDS || sequence != nextGm206Sequence(q)) {
@@ -479,10 +480,12 @@ bool enqueueGm206Packet(struct Gm206Queue* q, struct Gm206PacketSlot* slot, uint
         return false;
     }
 
-    for (unsigned i = 0; i < count; ++i) {
-        if (i >= slot->uploaded || slot->shadow[i] != words[i]) {
-            store(f, physical + 4 * i, words[i]);
-            slot->shadow[i] = words[i];
+    if (words) {
+        for (unsigned i = 0; i < count; ++i) {
+            if (i >= slot->uploaded || slot->shadow[i] != words[i]) {
+                store(f, physical + 4 * i, words[i]);
+                slot->shadow[i] = words[i];
+            }
         }
     }
 
@@ -493,7 +496,7 @@ bool enqueueGm206Packet(struct Gm206Queue* q, struct Gm206PacketSlot* slot, uint
         slot->uploaded = 0;
         return false;
     }
-    if (slot->uploaded < count) {
+    if (words && slot->uploaded < count) {
         slot->uploaded = count;
     }
     slot->end_put = next;
@@ -502,6 +505,19 @@ bool enqueueGm206Packet(struct Gm206Queue* q, struct Gm206PacketSlot* slot, uint
     q->put = next;
     store(f, control + 0x8c, next);
     return true;
+}
+
+
+bool enqueueGm206Packet(struct Gm206Queue* q, struct Gm206PacketSlot* slot, uint32_t physical,
+    uint64_t virtual_address, uint32_t fence, const uint32_t* words, unsigned count, uint32_t sequence)
+{
+    return words && enqueuePacket(q, slot, physical, virtual_address, fence, words, count, sequence);
+}
+
+bool enqueueGm206MappedPacket(struct Gm206Queue* q, struct Gm206PacketSlot* slot, uint64_t virtual_address,
+    uint32_t fence, unsigned count, uint32_t sequence)
+{
+    return enqueuePacket(q, slot, 0, virtual_address, fence, NULL, count, sequence);
 }
 
 bool completedGm206Packet(struct Gm206Queue* q, const struct Gm206PacketSlot* slot, uint32_t fence)
