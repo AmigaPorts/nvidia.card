@@ -1726,10 +1726,22 @@ static void fillRect(struct BoardInfo* board asm("a0"), struct RenderInfo* ri as
     BOOL filled = FALSE;
     if (mask == 255 && x >= 0 && width > 0 && drawingSurface(card, ri, format, y, height, &dst)) {
         struct ExecBase* SysBase = card->exec;
-        lockCopyEngine(card);
-        if (card->fill_ready) {
-            enum Gm206Submit result = deferGm206CeFill(&card->ce, &dst, (struct Gm206Rect){x, y, width, height}, pen);
-            filled = result != GM206_NOT_SUBMITTED;
+        const struct Gm206Rect rect = {x, y, width, height};
+
+        ObtainSemaphore(&card->engine_lock);
+        // Keep dependent P96 drawing on its existing queue until it drains.
+        // An independent fill can still use the copy engine.
+        if (card->async.p96_pending && card->gr_ready && card->invert_ready) {
+            uint32_t packet[GM206_2D_FILL_WORDS + 7];
+            if (encodeGm206Fill(&dst, rect, pen, packet, GM206_2D_FILL_WORDS)) {
+                filled = submitP96Graphics(card, packet, GM206_2D_FILL_WORDS, NULL) != GM206_NOT_SUBMITTED;
+            }
+        }
+        if (!filled && card->fill_ready) {
+            if (card->async.count) {
+                waitAsync(card, card->async.issued);
+            }
+            filled = deferGm206CeFill(&card->ce, &dst, rect, pen) != GM206_NOT_SUBMITTED;
         }
         ReleaseSemaphore(&card->engine_lock);
     }
