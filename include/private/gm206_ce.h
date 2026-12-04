@@ -28,6 +28,8 @@ struct Gm206Ce {
     struct Gm206VramRange pixels;
     uint32_t scratch;
     unsigned engine;
+    struct Gm206PacketSlot slots[GM206_CE_PACKET_SLOTS];
+    unsigned head, count;
     uint32_t commands[1024];
 };
 
@@ -43,4 +45,9 @@ enum Gm206Submit copyGm206Ce(struct Gm206Ce* ce, const struct Gm206Surface* src,
 bool verifyGm206CeFill(struct Gm206Ce* ce);
 enum Gm206Submit fillGm206Ce(struct Gm206Ce* ce, const struct Gm206Surface* dst,
     struct Gm206Rect rect, uint32_t pen);
+enum Gm206Submit deferGm206CeCopy(struct Gm206Ce* ce, const struct Gm206Surface* src,
+    const struct Gm206Surface* dst, struct Gm206Rect rect, unsigned x, unsigned y);
+enum Gm206Submit deferGm206CeFill(struct Gm206Ce* ce, const struct Gm206Surface* dst,
+    struct Gm206Rect rect, uint32_t pen);
+bool drainGm206Ce(struct Gm206Ce* ce);
 bool closeGm206Ce(struct Gm206Ce* ce);

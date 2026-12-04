@@ -466,10 +466,42 @@ static LONG waitAsync(struct Gm206Card* card, uint64_t ticket)
     return ticket <= ring->completed ? NVIDIA_FENCE_COMPLETE : NVIDIA_FENCE_FAILED;
 }
 
+static BOOL finishDrawing(struct Gm206Card* card, enum Gm206Submit result);
+
+static void waitCopyEngine(struct Gm206Card* card)
+{
+    if (card->ce.count || card->ce.queue.pending) {
+        finishDrawing(card, GM206_IN_FLIGHT);
+    }
+}
+
+static void waitBlitter(struct BoardInfo* board asm("a0"))
+{
+    struct Gm206Card* card = (APTR)board->CardData[0];
+    struct ExecBase* SysBase = card->exec;
+
+    if (!card->ce.count && !card->ce.queue.pending) {
+        return;
+    }
+    ObtainSemaphore(&card->engine_lock);
+    waitCopyEngine(card);
+    ReleaseSemaphore(&card->engine_lock);
+}
+
+static void lockCopyEngine(struct Gm206Card* card)
+{
+    struct ExecBase* SysBase = card->exec;
+    ObtainSemaphore(&card->engine_lock);
+    if (card->async.count) {
+        waitAsync(card, card->async.issued);
+    }
+}
+
 static void lockSynchronous(struct Gm206Card* card)
 {
     struct ExecBase* SysBase = card->exec;
     ObtainSemaphore(&card->engine_lock);
+    waitCopyEngine(card);
     if (card->async.count) {
         waitAsync(card, card->async.issued);
     }
@@ -1130,6 +1162,7 @@ static void setPanning(struct BoardInfo* board asm("a0"), UBYTE* memory asm("a1"
     UWORD height asm("d3"), WORD x asm("d1"), WORD y asm("d2"), RGBFTYPE format asm("d7"))
 {
     (void)height; // Not supplied by older rtg.library versions.
+    waitBlitter(board);
     struct Gm206Card* card = (APTR)board->CardData[0];
     struct ModeInfo* mode = board->ModeInfo;
     unsigned bytes = format == RGBFB_R5G6B5PC ? 2 : format == RGBFB_B8G8R8A8 ? 4 : 0;
@@ -1273,8 +1306,8 @@ static BOOL drawingSurface(struct Gm206Card* card, const struct RenderInfo* ri, 
 static BOOL finishDrawing(struct Gm206Card* card, enum Gm206Submit result)
 {
     if (result == GM206_IN_FLIGHT) {
-        // P96 can reuse the bitmap as soon as the callback returns.
-        while (!drainGm206Queue(&card->ce.queue)) {
+        // Retire the copy before the CPU or graphics engine uses its bitmap.
+        while (!drainGm206Ce(&card->ce)) {
             if (closeGm206Ce(&card->ce)) {
                 card->ce_ready = FALSE;
                 card->fill_ready = FALSE;
@@ -1685,14 +1718,15 @@ static void fillRect(struct BoardInfo* board asm("a0"), struct RenderInfo* ri as
     BOOL filled = FALSE;
     if (mask == 255 && x >= 0 && width > 0 && drawingSurface(card, ri, format, y, height, &dst)) {
         struct ExecBase* SysBase = card->exec;
-        lockSynchronous(card);
+        lockCopyEngine(card);
         if (card->fill_ready) {
-            enum Gm206Submit result = fillGm206Ce(&card->ce, &dst, (struct Gm206Rect){x, y, width, height}, pen);
-            filled = finishDrawing(card, result);
+            enum Gm206Submit result = deferGm206CeFill(&card->ce, &dst, (struct Gm206Rect){x, y, width, height}, pen);
+            filled = result != GM206_NOT_SUBMITTED;
         }
         ReleaseSemaphore(&card->engine_lock);
     }
     if (!filled) {
+        waitBlitter(board);
         board->FillRectDefault(board, ri, x, y, width, height, pen, mask, format);
     }
 }
@@ -1721,6 +1755,7 @@ static void invertRect(struct BoardInfo* board asm("a0"), struct RenderInfo* ri 
 
     // Inversion is not idempotent. Retry only when no GPU work was published.
     if (result == GM206_NOT_SUBMITTED) {
+        waitBlitter(board);
         board->InvertRectDefault(board, ri, x, y, width, height, mask, format);
     }
 }
@@ -1756,6 +1791,7 @@ static void blitTemplate(struct BoardInfo* board asm("a0"), struct RenderInfo* r
         }
     }
     if (!drawn) {
+        waitBlitter(board);
         board->BlitTemplateDefault(board, ri, tm, x, y, width, height, mask, format);
     }
 }
@@ -1792,6 +1828,7 @@ static enum Gm206Submit copyOverlappingViews(struct Gm206Card* card,
     }
 
     rect.x = sx;
+    waitCopyEngine(card);
     return copyOverlap(card, &view, &view, rect, dx, dy, false);
 }
 
@@ -1805,7 +1842,7 @@ static BOOL copyPixels(struct Gm206Card* card, struct RenderInfo* source, struct
     }
 
     struct ExecBase* SysBase = card->exec;
-    lockSynchronous(card);
+    lockCopyEngine(card);
     enum Gm206Submit result = GM206_NOT_SUBMITTED;
     if (card->ce_ready) {
         struct Gm206Rect rect = {.x = sx, .y = sy, .width = width, .height = height};
@@ -1815,8 +1852,7 @@ static BOOL copyPixels(struct Gm206Card* card, struct RenderInfo* source, struct
             result = copyOverlappingViews(card, &src, &dst, rect, dx, dy);
         }
         if (result == GM206_NOT_SUBMITTED) {
-            result = copyGm206Ce(&card->ce, &src, &dst, rect, dx, dy);
-            finishDrawing(card, result);
+            result = deferGm206CeCopy(&card->ce, &src, &dst, rect, dx, dy);
         }
     }
     ReleaseSemaphore(&card->engine_lock);
@@ -1828,6 +1864,7 @@ static void blitRect(struct BoardInfo* board asm("a0"), struct RenderInfo* ri as
     UBYTE mask asm("d6"), RGBFTYPE format asm("d7"))
 {
     if (mask != 255 || !copyPixels((APTR)board->CardData[0], ri, ri, sx, sy, dx, dy, width, height, format)) {
+        waitBlitter(board);
         board->BlitRectDefault(board, ri, sx, sy, dx, dy, width, height, mask, format);
     }
 }
@@ -1837,6 +1874,7 @@ static void blitComplete(struct BoardInfo* board asm("a0"), struct RenderInfo* s
     WORD width asm("d4"), WORD height asm("d5"), UBYTE op asm("d6"), RGBFTYPE format asm("d7"))
 {
     if (op != 12 || !copyPixels((APTR)board->CardData[0], src, dst, sx, sy, dx, dy, width, height, format)) {
+        waitBlitter(board);
         board->BlitRectNoMaskCompleteDefault(board, src, dst, sx, sy, dx, dy, width, height, op, format);
     }
 }
@@ -1864,6 +1902,7 @@ BOOL initGm206Card(struct Gm206Card* card)
     board->SetDisplay = setDisplay;
     board->SetSwitch = setSwitch;
     if (card->ce_ready) {
+        board->WaitBlitter = waitBlitter;
         board->BlitRect = blitRect;
         board->BlitRectNoMaskComplete = blitComplete;
     }
@@ -2966,6 +3005,7 @@ static LONG drawBatch(struct List* boards, const struct NvidiaProgramBatchDraw* 
     struct ExecBase* SysBase = card->exec;
     if (fence) {
         ObtainSemaphore(&card->engine_lock);
+        waitCopyEngine(card);
     } else {
         lockSynchronous(card);
     }
@@ -3118,6 +3158,7 @@ LONG queueGm206Clear(struct List* boards, const struct G84RenderCommand* clear,
 
     struct ExecBase* SysBase = card->exec;
     ObtainSemaphore(&card->engine_lock);
+    waitCopyEngine(card);
     unsigned slot;
     LONG result = NVIDIA_QUEUE_REJECTED;
     if (card->gr_ready && card->ce_ready) {
