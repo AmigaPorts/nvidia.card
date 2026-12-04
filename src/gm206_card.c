@@ -2375,28 +2375,50 @@ static BOOL bindSamplers(struct Gm206Card* card, const struct NvidiaProgramHandl
     return TRUE;
 }
 
+static inline __attribute__((always_inline)) void copyVertexColumn(ULONG* output, const FLOAT* input,
+    unsigned rows, unsigned input_stride, unsigned output_stride, unsigned width)
+{
+    for (unsigned row = 0; row < rows; ++row) {
+        const FLOAT* src = input + row * input_stride;
+        ULONG* dst = output + row * output_stride;
+
+        dst[0] = __builtin_bswap32(floatBits(src[0]));
+        if (width >= 2) {
+            dst[1] = __builtin_bswap32(floatBits(src[1]));
+        }
+        if (width >= 3) {
+            dst[2] = __builtin_bswap32(floatBits(src[2]));
+        }
+        if (width >= 4) {
+            dst[3] = __builtin_bswap32(floatBits(src[3]));
+        }
+    }
+}
+
 static void copyPackedVertices(ULONG* output, const struct NvidiaProgramDraw* draw,
     const struct NvidiaProgramHandle* program)
 {
-    const FLOAT* input = draw->attributes;
-    for (unsigned vertex = 0; vertex < draw->vertices; ++vertex) {
-        for (unsigned slot = 0; slot < draw->slots; ++slot) {
-            unsigned width = program->attribute_words[slot];
-            switch (width) {
-                case 4:
-                    output[3] = __builtin_bswap32(floatBits(input[3]));
-                    /* fall through */
-                case 3:
-                    output[2] = __builtin_bswap32(floatBits(input[2]));
-                    /* fall through */
-                case 2:
-                    output[1] = __builtin_bswap32(floatBits(input[1]));
-                    /* fall through */
-                case 1:
-                    output[0] = __builtin_bswap32(floatBits(input[0]));
-            }
-            input += 4;
-            output += width;
+    unsigned input_stride = 4 * draw->slots;
+    unsigned output_stride = program->attribute_offset[draw->slots];
+
+    // The shader layout is invariant across all vertices in the draw.
+    for (unsigned slot = 0; slot < draw->slots; ++slot) {
+        const FLOAT* src = draw->attributes + 4 * slot;
+        ULONG* dst = output + program->attribute_offset[slot];
+
+        switch (program->attribute_words[slot]) {
+            case 4:
+                copyVertexColumn(dst, src, draw->vertices, input_stride, output_stride, 4);
+                break;
+            case 3:
+                copyVertexColumn(dst, src, draw->vertices, input_stride, output_stride, 3);
+                break;
+            case 2:
+                copyVertexColumn(dst, src, draw->vertices, input_stride, output_stride, 2);
+                break;
+            case 1:
+                copyVertexColumn(dst, src, draw->vertices, input_stride, output_stride, 1);
+                break;
         }
     }
 }
