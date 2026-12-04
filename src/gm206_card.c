@@ -80,9 +80,9 @@ struct AsyncRing {
     struct AsyncSlot slots[ASYNC_SLOTS];
     UBYTE* allocation;
     UBYTE* data;
-    uint64_t va, issued, completed;
+    uint64_t va, issued, completed, p96_ticket;
     unsigned head, count;
-    BOOL failed, disabled;
+    BOOL failed, disabled, p96_pending;
 };
 
 struct ProgramBatch {
@@ -258,6 +258,7 @@ static void reserveEngines(struct Gm206Card* card, struct Gm206VramRange* displa
 }
 
 static BOOL completeGraphics(struct Gm206Card* card, enum Gm206Submit status);
+static enum Gm206Submit submitP96Graphics(struct Gm206Card* card, uint32_t* packet, unsigned count, BOOL* queued);
 
 static enum Gm206Submit submitGraphics2d(struct Gm206Card* card, uint32_t* packet, unsigned count)
 {
@@ -435,6 +436,9 @@ static void reapAsync(struct Gm206Card* card)
         ++ring->completed;
         releaseAsyncHead(card);
     }
+    if (ring->p96_pending && ring->p96_ticket <= ring->completed) {
+        ring->p96_pending = FALSE;
+    }
 }
 
 static LONG waitAsync(struct Gm206Card* card, uint64_t ticket)
@@ -453,6 +457,7 @@ static LONG waitAsync(struct Gm206Card* card, uint64_t ticket)
         if (elapsed >= 2000000 && abortGm206GrQueue(&card->gr_queue)) {
             card->gr_ready = FALSE;
             ring->failed = TRUE;
+            ring->p96_pending = FALSE;
             while (ring->count) {
                 releaseAsyncHead(card);
             }
@@ -480,11 +485,14 @@ static void waitBlitter(struct BoardInfo* board asm("a0"))
     struct Gm206Card* card = (APTR)board->CardData[0];
     struct ExecBase* SysBase = card->exec;
 
-    if (!card->ce.count && !card->ce.queue.pending) {
+    if (!card->ce.count && !card->ce.queue.pending && !card->async.p96_pending) {
         return;
     }
     ObtainSemaphore(&card->engine_lock);
     waitCopyEngine(card);
+    if (card->async.p96_pending) {
+        waitAsync(card, card->async.p96_ticket);
+    }
     ReleaseSemaphore(&card->engine_lock);
 }
 
@@ -1745,9 +1753,9 @@ static void invertRect(struct BoardInfo* board asm("a0"), struct RenderInfo* ri 
         const struct Gm206Rect rect = {x, y, width, height};
         if (encodeGm206Invert(&dst, rect, packet, GM206_2D_INVERT_WORDS)) {
             struct ExecBase* SysBase = card->exec;
-            lockSynchronous(card);
+            ObtainSemaphore(&card->engine_lock);
             if (card->gr_ready && card->invert_ready) {
-                result = submitGraphics2d(card, packet, GM206_2D_INVERT_WORDS);
+                result = submitP96Graphics(card, packet, GM206_2D_INVERT_WORDS, NULL);
             }
             ReleaseSemaphore(&card->engine_lock);
         }
@@ -1779,13 +1787,17 @@ static void blitTemplate(struct BoardInfo* board asm("a0"), struct RenderInfo* r
         // P96 may also pass sources in VRAM. Keep that case in its original path.
         if (source_offset >= board->MemorySize) {
             struct ExecBase* SysBase = card->exec;
-            lockSynchronous(card);
+            ObtainSemaphore(&card->engine_lock);
             if (card->gr_ready && card->mono_ready) {
                 const struct Gm206MonoTemplate mono = {tm->Memory, tm->BytesPerRow, tm->XOffset,
                     tm->FgPen, tm->BgPen, tm->DrawMode != 0};
                 struct Gm206Rect rect = {x, y, width, height};
                 size_t used = encodeGm206Mono(&dst, rect, &mono, card->batch_words, GM206_GR_PUSH_WORDS - 7);
-                drawn = used && submitGraphics2d(card, card->batch_words, used) == GM206_COMPLETED;
+                if (used) {
+                    BOOL queued = FALSE;
+                    enum Gm206Submit status = submitP96Graphics(card, card->batch_words, used, &queued);
+                    drawn = queued || status == GM206_COMPLETED;
+                }
             }
             ReleaseSemaphore(&card->engine_lock);
         }
@@ -1901,8 +1913,10 @@ BOOL initGm206Card(struct Gm206Card* card)
     board->SetPanning = setPanning;
     board->SetDisplay = setDisplay;
     board->SetSwitch = setSwitch;
-    if (card->ce_ready) {
+    if (card->ce_ready || card->invert_ready || card->mono_ready) {
         board->WaitBlitter = waitBlitter;
+    }
+    if (card->ce_ready) {
         board->BlitRect = blitRect;
         board->BlitRectNoMaskComplete = blitComplete;
     }
@@ -2959,6 +2973,44 @@ static LONG publishAsyncPacket(struct Gm206Card* card, unsigned slot, const stru
     next->used = prepared;
     setFence(fence, card, ++ring->issued);
     return NVIDIA_QUEUE_ACCEPTED;
+}
+
+// P96 calls WaitBlitter before accessing the destination from the CPU. GR
+// packets retire in order, while a preceding CE operation must finish before
+// 902D can touch its result.
+static enum Gm206Submit submitP96Graphics(struct Gm206Card* card, uint32_t* packet, unsigned count, BOOL* queued)
+{
+    waitCopyEngine(card);
+    struct AsyncRing* ring = &card->async;
+    struct NvidiaBatchFence fence;
+    unsigned slot;
+    LONG result = selectAsyncSlot(card, &fence, &slot);
+    if (result == NVIDIA_QUEUE_BUSY) {
+        waitAsync(card, ring->completed + 1);
+        result = selectAsyncSlot(card, &fence, &slot);
+    }
+
+    if (result == NVIDIA_QUEUE_ACCEPTED) {
+        struct Gm206Queue* queue = &card->gr_queue;
+        packet[count] = 0x20010000 | (GM206_2D_SUBCHANNEL << 13) | (0x110 >> 2);
+        packet[count + 1] = 0;
+        struct Gm206DrawBatch push = {.words = packet, .capacity = count + 7, .used = count + 2,
+            .fence = queue->fence_va + asyncFenceOffset(slot), .sequence = nextGm206Sequence(queue)};
+        if (finishQueuedGm206DrawBatch(&push) &&
+            publishAsyncPacket(card, slot, &push, 0, &fence) == NVIDIA_QUEUE_ACCEPTED) {
+            ring->p96_ticket = ring->issued;
+            ring->p96_pending = TRUE;
+            if (queued) {
+                *queued = TRUE;
+            }
+            return GM206_IN_FLIGHT;
+        }
+    }
+
+    if (ring->count) {
+        waitAsync(card, ring->issued);
+    }
+    return card->gr_ready ? submitGraphics2d(card, packet, count) : GM206_NOT_SUBMITTED;
 }
 
 // Size the same per-draw staging used by appendProgram for an exceptional
