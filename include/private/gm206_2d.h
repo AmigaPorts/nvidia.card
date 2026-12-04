@@ -43,3 +43,15 @@ bool encodeGm206Fill(const struct Gm206Surface* surface, struct Gm206Rect rect, 
     uint32_t* words, size_t capacity);
 bool encodeGm206Copy(const struct Gm206Surface* src, const struct Gm206Surface* dst,
     struct Gm206Rect rect, unsigned dst_x, unsigned dst_y, uint32_t* words, size_t capacity);
+
+struct Gm206MonoTemplate {
+    const uint8_t* bits;
+    unsigned pitch, bit_offset;
+    uint32_t foreground, background;
+    bool opaque;
+};
+
+// Copy a one-bit, MSB-first P96 template. Reject invalid requests before
+// touching the command buffer. The caller waits before releasing the bitmap.
+size_t encodeGm206Mono(const struct Gm206Surface* dst, struct Gm206Rect rect,
+    const struct Gm206MonoTemplate* mono, uint32_t* words, size_t capacity);

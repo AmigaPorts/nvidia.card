@@ -126,7 +126,7 @@ struct Gm206Card {
     struct NvidiaSampler2D sampler_views[32];
     uint32_t valid_samplers;
     uint32_t userd;
-    BOOL ce_ready, fill_ready, gr_ready, overlap_ready, gr_config_valid;
+    BOOL ce_ready, fill_ready, gr_ready, overlap_ready, mono_ready, gr_config_valid;
     struct Gm206Output output;
     struct Gm206DisplayDirectory directory;
     struct NvidiaMode mode;
@@ -259,6 +259,23 @@ static void reserveEngines(struct Gm206Card* card, struct Gm206VramRange* displa
 
 static BOOL completeGraphics(struct Gm206Card* card, enum Gm206Submit status);
 
+static enum Gm206Submit submitGraphics2d(struct Gm206Card* card, uint32_t* packet, unsigned count)
+{
+    // Finish the 902D work before the B197 subchannel releases the queue fence.
+    struct Gm206Queue* queue = &card->gr_queue;
+    uint32_t seq = nextGm206Sequence(queue);
+    packet[count++] = 0x20010000 | (GM206_2D_SUBCHANNEL << 13) | (0x110 >> 2);
+    packet[count++] = 0;
+    packet[count++] = 0x20040000 | (0x1b00 >> 2);
+    packet[count++] = queue->fence_va >> 32;
+    packet[count++] = queue->fence_va;
+    packet[count++] = seq;
+    packet[count++] = 0x1000f010;
+
+    enum Gm206Submit result = submitGm206Queue(queue, packet, count, seq);
+    return completeGraphics(card, result) ? GM206_COMPLETED : result;
+}
+
 static enum Gm206Submit copyOverlap(struct Gm206Card* card, const struct Gm206Surface* src,
     const struct Gm206Surface* dst, struct Gm206Rect rect, unsigned dx, unsigned dy, bool initialize)
 {
@@ -275,19 +292,7 @@ static enum Gm206Submit copyOverlap(struct Gm206Card* card, const struct Gm206Su
     }
     count += GM206_2D_COPY_WORDS;
 
-    // Finish the 902D copy before the B197 subchannel releases the queue fence.
-    struct Gm206Queue* queue = &card->gr_queue;
-    uint32_t seq = nextGm206Sequence(queue);
-    packet[count++] = 0x20010000 | (GM206_2D_SUBCHANNEL << 13) | (0x110 >> 2);
-    packet[count++] = 0;
-    packet[count++] = 0x20040000 | (0x1b00 >> 2);
-    packet[count++] = queue->fence_va >> 32;
-    packet[count++] = queue->fence_va;
-    packet[count++] = seq;
-    packet[count++] = 0x1000f010;
-
-    enum Gm206Submit result = submitGm206Queue(queue, packet, count, seq);
-    return completeGraphics(card, result) ? GM206_COMPLETED : result;
+    return submitGraphics2d(card, packet, count);
 }
 
 static BOOL verifyGraphics(struct Gm206Card* card)
@@ -574,6 +579,57 @@ static BOOL verifyOverlap(struct Gm206Card* card)
     return TRUE;
 }
 
+static BOOL verifyMonoTemplate(struct Gm206Card* card)
+{
+    enum { WIDTH = 64, HEIGHT = 8, PITCH = WIDTH * 4, BYTES = PITCH * HEIGHT };
+    struct Gm206GrContext* ctx = &card->gr_context;
+    uint32_t first = ctx->scratch + VERIFY_SURFACE;
+    struct Gm206Surface surface = {ctx->scratch_va + VERIFY_SURFACE, BYTES, PITCH,
+        WIDTH, HEIGHT, GM206_A8R8G8B8};
+    struct Gm206Rect rect = {3, 1, 39, 3};
+    static const uint8_t pattern[] = {
+        0x65, 0x47, 0x2d, 0x91, 0x72, 0x61,
+        0x07, 0xfb, 0xe9, 0x52, 0xa2, 0xba,
+        0x8e, 0x20, 0x74, 0x4d, 0x3f, 0x25
+    };
+    const uint32_t untouched = 0x827a54fc;
+    const uint32_t back = 0xff532a15, fore = 0xffae9733;
+    struct Gm206MonoTemplate mono = {
+        .bits = pattern, .pitch = 6, .bit_offset = 5,
+        .foreground = __builtin_bswap32(fore), .background = __builtin_bswap32(back)
+    };
+
+    for (unsigned opaque = 0; opaque < 2; ++opaque) {
+        mono.opaque = opaque;
+        for (unsigned offset = 0; offset < BYTES + 8; offset += 4) {
+            writeVram(card, first - 4 + offset, untouched);
+        }
+        uint32_t packet[64];
+        size_t used = encodeGm206Mono(&surface, rect, &mono, packet, 64 - 7);
+        enum Gm206Submit result = used ? submitGraphics2d(card, packet, used) : GM206_NOT_SUBMITTED;
+        if (result != GM206_COMPLETED) {
+            return FALSE;
+        }
+        for (unsigned y = 0; y < HEIGHT; ++y) {
+            for (unsigned x = 0; x < WIDTH; ++x) {
+                uint32_t want = untouched;
+                if (y >= rect.y && y < rect.y + rect.height && x >= rect.x && x < rect.x + rect.width) {
+                    unsigned bit = x - rect.x + mono.bit_offset;
+                    uint8_t byte = pattern[(y - rect.y) * mono.pitch + bit / 8];
+                    want = byte & (0x80 >> (bit & 7)) ? fore : opaque ? back : untouched;
+                }
+                if (readVram(card, first + y * PITCH + 4 * x) != want) {
+                    return FALSE;
+                }
+            }
+        }
+        if (readVram(card, first - 4) != untouched || readVram(card, first + BYTES) != untouched) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
 static void openEngines(struct Gm206Card* card)
 {
     struct Gm206HdmiIo* io = &card->output.display;
@@ -596,6 +652,7 @@ static void openEngines(struct Gm206Card* card)
         prepareVertexStream(card)) {
         card->gr_ready = openGm206GrQueue(&card->gr_queue, &card->fifo, &card->gr_context) && verifyGraphics(card);
         card->overlap_ready = card->gr_ready && verifyOverlap(card);
+        card->mono_ready = card->overlap_ready && verifyMonoTemplate(card);
         if (!card->gr_ready && card->gr_queue.fifo && !closeGm206Queue(&card->gr_queue)) {
             abortGm206GrQueue(&card->gr_queue);
         }
@@ -1609,6 +1666,41 @@ static void fillRect(struct BoardInfo* board asm("a0"), struct RenderInfo* ri as
     }
 }
 
+static void blitTemplate(struct BoardInfo* board asm("a0"), struct RenderInfo* ri asm("a1"),
+    struct Template* tm asm("a2"), WORD x asm("d0"), WORD y asm("d1"), WORD width asm("d2"),
+    WORD height asm("d3"), UBYTE mask asm("d4"), RGBFTYPE format asm("d7"))
+{
+    struct Gm206Card* card = (APTR)board->CardData[0];
+    struct Gm206Surface dst;
+    BOOL drawn = FALSE;
+
+    // Avoid a synchronous push for small transfers. On a slow link the
+    // fixed submit cost can exceed the time of the CPU template loop.
+    const unsigned min_pixels = 640;
+    if (tm && tm->Memory && tm->BytesPerRow > 0 && tm->DrawMode <= 1 && mask == 255 &&
+        x >= 0 && width > 0 && height > 0 && (unsigned)width * height >= min_pixels &&
+        (tm->DrawMode || format != RGBFB_B8G8R8A8 || (tm->FgPen & 0xff) == 0xff) &&
+        drawingSurface(card, ri, format, y, height, &dst)) {
+        ULONG source_offset = (ULONG)tm->Memory - (ULONG)board->MemoryBase;
+        // P96 may also pass sources in VRAM. Keep that case in its original path.
+        if (source_offset >= board->MemorySize) {
+            struct ExecBase* SysBase = card->exec;
+            lockSynchronous(card);
+            if (card->gr_ready && card->mono_ready) {
+                const struct Gm206MonoTemplate mono = {tm->Memory, tm->BytesPerRow, tm->XOffset,
+                    tm->FgPen, tm->BgPen, tm->DrawMode != 0};
+                struct Gm206Rect rect = {x, y, width, height};
+                size_t used = encodeGm206Mono(&dst, rect, &mono, card->batch_words, GM206_GR_PUSH_WORDS - 7);
+                drawn = used && submitGraphics2d(card, card->batch_words, used) == GM206_COMPLETED;
+            }
+            ReleaseSemaphore(&card->engine_lock);
+        }
+    }
+    if (!drawn) {
+        board->BlitTemplateDefault(board, ri, tm, x, y, width, height, mask, format);
+    }
+}
+
 static enum Gm206Submit copyOverlappingViews(struct Gm206Card* card,
     const struct Gm206Surface* src, const struct Gm206Surface* dst,
     struct Gm206Rect rect, unsigned dx, unsigned dy)
@@ -1721,6 +1813,9 @@ BOOL initGm206Card(struct Gm206Card* card)
     }
     board->ResolvePixelClock = resolveClock;
     board->GetPixelClock = getClock;
+    if (card->mono_ready) {
+        board->BlitTemplate = blitTemplate;
+    }
     board->WaitVerticalSync = waitSync;
     board->GetVSyncState = syncState;
     card->selected = !(board->Flags & BIF_INDISPLAYCHAIN);

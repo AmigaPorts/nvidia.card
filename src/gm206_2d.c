@@ -19,7 +19,12 @@ enum {
     SOLID_MODE = 0x0580,
     SOLID_POINT = 0x0600,
     CORRAL_SIZE = 0x0884,
-    COPY_DST_X = 0x08b0
+    COPY_DST_X = 0x08b0,
+    CPU_DATA_TYPE = 0x0800,
+    CPU_SRC_WIDTH = 0x0838,
+    CPU_PIXELS = 0x0860,
+    SRCCOPY_AND = 0,
+    SRCCOPY = 3
 };
 
 static uint32_t method(unsigned address, unsigned count)
@@ -160,4 +165,89 @@ bool encodeGm206Copy(const struct Gm206Surface* src, const struct Gm206Surface* 
     *words = rect.y; // Writing SrcY0Int starts the copy.
 
     return true;
+}
+
+size_t encodeGm206Mono(const struct Gm206Surface* dst, struct Gm206Rect rect,
+    const struct Gm206MonoTemplate* mono, uint32_t* words, size_t capacity)
+{
+    if (!words || !validSurface(dst) || !fits(dst, rect.x, rect.y, rect.width, rect.height) ||
+        !mono || !mono->bits || mono->bit_offset > 15) {
+        return 0;
+    }
+
+    unsigned source_bytes = (mono->bit_offset + rect.width + 7) / 8;
+    unsigned row_words = (rect.width + 31) / 32;
+    unsigned data_words = row_words * rect.height;
+    const unsigned setup_words = 30 + (mono->opaque ? 0 : 4);
+    uint64_t span = (uint64_t)(rect.height - 1) * mono->pitch + source_bytes;
+    if (source_bytes > mono->pitch || data_words > 0x1fff || capacity < setup_words + data_words ||
+        span > PTRDIFF_MAX || span - 1 > UINTPTR_MAX - (uintptr_t)mono->bits) {
+        return 0;
+    }
+
+    uint32_t fore = mono->foreground;
+    uint32_t back = mono->background;
+    if (dst->format == GM206_R5G6B5) {
+        fore = __builtin_bswap16(fore);
+        back = __builtin_bswap16(back);
+    } else {
+        fore = __builtin_bswap32(fore);
+        back = __builtin_bswap32(back);
+    }
+
+    uint32_t* p = bindSurface(words, DST_FORMAT, dst);
+    if (!mono->opaque) {
+        *p++ = method(OPERATION, 1);
+        *p++ = SRCCOPY_AND;
+    }
+
+    // 902D CPU-drawn indexed pixels: I1, CGA6 (MSB first), wrap each row
+    // to a dword, and select the source colors without a CPU color buffer.
+    *p++ = method(CPU_DATA_TYPE, 8);
+    *p++ = 1; // Indexed data
+    *p++ = dst->format;
+    *p++ = 0; // One bit per pixel
+    *p++ = 0; // CGA6, most significant bit first
+    *p++ = 2; // Each row starts at a new dword
+    *p++ = back;
+    *p++ = fore;
+    *p++ = mono->opaque;
+    *p++ = method(CPU_SRC_WIDTH, 10);
+    *p++ = rect.width;
+    *p++ = rect.height;
+    *p++ = 0;
+    *p++ = 1;
+    *p++ = 0;
+    *p++ = 1;
+    *p++ = 0;
+    *p++ = rect.x;
+    *p++ = 0;
+    *p++ = rect.y;
+    *p++ = method(CPU_PIXELS, data_words) | 0x40000000u;
+
+    unsigned skip = mono->bit_offset / 8;
+    unsigned shift = mono->bit_offset % 8;
+    unsigned row_bytes = (rect.width + 7) / 8;
+    for (unsigned y = 0; y < rect.height; ++y) {
+        const uint8_t* row = mono->bits + (size_t)y * mono->pitch;
+        for (unsigned at = 0; at < row_words; ++at) {
+            uint32_t value = 0;
+            for (unsigned k = 0; k < 4 && 4 * at + k < row_bytes; ++k) {
+                unsigned source = skip + 4 * at + k;
+                uint32_t byte = (uint32_t)row[source] << shift;
+                if (shift && source + 1 < source_bytes) {
+                    byte |= row[source + 1] >> (8 - shift);
+                }
+                value |= (byte & 255) << (8 * k);
+            }
+            *p++ = value;
+        }
+    }
+
+    if (!mono->opaque) {
+        *p++ = method(OPERATION, 1);
+        *p++ = SRCCOPY;
+    }
+
+    return p - words;
 }
