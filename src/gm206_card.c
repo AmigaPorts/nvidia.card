@@ -1939,11 +1939,55 @@ static void blitRect(struct BoardInfo* board asm("a0"), struct RenderInfo* ri as
     }
 }
 
+static BOOL copyMinterm(struct Gm206Card* card, struct RenderInfo* source, struct RenderInfo* destination,
+    WORD sx, WORD sy, WORD dx, WORD dy, WORD width, WORD height, UBYTE minterm, RGBFTYPE format)
+{
+    // P96 handles the constant and destination-only cases itself. Some
+    // 32-bit minterms also differ in how the software fallback treats alpha.
+    if (!minterm || minterm == 5 || minterm == 10 || minterm >= 15 ||
+        (format == RGBFB_B8G8R8A8 && minterm != 8)) {
+        return FALSE;
+    }
+
+    struct Gm206Surface src, dst;
+    if (sx < 0 || dx < 0 || width <= 0 ||
+        !drawingSurface(card, source, format, sy, height, &src) ||
+        !drawingSurface(card, destination, format, dy, height, &dst)) {
+        return FALSE;
+    }
+
+    // Preserve the software path for complemented source reads from a
+    // destination that overlaps the source.
+    if (minterm == 3 && source->Memory == destination->Memory &&
+        sx < (LONG)dx + width && dx < (LONG)sx + width &&
+        sy < (LONG)dy + height && dy < (LONG)sy + height) {
+        return FALSE;
+    }
+
+    uint32_t packet[GM206_2D_ROP_COPY_WORDS + 7];
+    const struct Gm206Rect rect = {.x = sx, .y = sy, .width = width, .height = height};
+    if (!encodeGm206RopCopy(&src, &dst, rect, dx, dy, minterm, packet, GM206_2D_ROP_COPY_WORDS)) {
+        return FALSE;
+    }
+
+    struct ExecBase* SysBase = card->exec;
+    enum Gm206Submit result = GM206_NOT_SUBMITTED;
+    ObtainSemaphore(&card->engine_lock);
+    if (card->gr_ready && card->overlap_ready && card->invert_ready) {
+        result = submitP96Graphics(card, packet, GM206_2D_ROP_COPY_WORDS, NULL);
+    }
+    ReleaseSemaphore(&card->engine_lock);
+    return result != GM206_NOT_SUBMITTED;
+}
+
 static void blitComplete(struct BoardInfo* board asm("a0"), struct RenderInfo* src asm("a1"),
     struct RenderInfo* dst asm("a2"), WORD sx asm("d0"), WORD sy asm("d1"), WORD dx asm("d2"), WORD dy asm("d3"),
     WORD width asm("d4"), WORD height asm("d5"), UBYTE op asm("d6"), RGBFTYPE format asm("d7"))
 {
-    if (op != 12 || !copyPixels((APTR)board->CardData[0], src, dst, sx, sy, dx, dy, width, height, format)) {
+    struct Gm206Card* card = (APTR)board->CardData[0];
+    BOOL copied = op == 12 ? copyPixels(card, src, dst, sx, sy, dx, dy, width, height, format) :
+        copyMinterm(card, src, dst, sx, sy, dx, dy, width, height, op, format);
+    if (!copied) {
         waitBlitter(board);
         board->BlitRectNoMaskCompleteDefault(board, src, dst, sx, sy, dx, dy, width, height, op, format);
     }

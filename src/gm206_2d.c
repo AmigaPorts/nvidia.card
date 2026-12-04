@@ -188,6 +188,24 @@ bool encodeGm206Copy(const struct Gm206Surface* src, const struct Gm206Surface* 
     return true;
 }
 
+bool encodeGm206RopCopy(const struct Gm206Surface* src, const struct Gm206Surface* dst,
+    struct Gm206Rect rect, unsigned dst_x, unsigned dst_y, unsigned minterm, uint32_t* words, size_t capacity)
+{
+    if (!words || minterm > 15 || capacity < GM206_2D_ROP_COPY_WORDS ||
+        !encodeGm206Copy(src, dst, rect, dst_x, dst_y, words + 4, capacity - 4)) {
+        return false;
+    }
+
+    // Repeat the two-input truth table for both values of the ROP3 pattern bit.
+    words[0] = method(SET_ROP, 1);
+    words[1] = minterm | (minterm << 4);
+    words[2] = method(OPERATION, 1);
+    words[3] = ROP;
+    words[4 + GM206_2D_COPY_WORDS] = method(OPERATION, 1);
+    words[5 + GM206_2D_COPY_WORDS] = SRCCOPY;
+    return true;
+}
+
 static uint32_t* startMono(const struct Gm206Surface* dst, struct Gm206Rect rect,
     uint32_t fore, uint32_t back, bool opaque, unsigned data_words, uint32_t* words, size_t capacity)
 {
