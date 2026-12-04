@@ -126,7 +126,7 @@ struct Gm206Card {
     struct NvidiaSampler2D sampler_views[32];
     uint32_t valid_samplers;
     uint32_t userd;
-    BOOL ce_ready, fill_ready, gr_ready, overlap_ready, mono_ready, gr_config_valid;
+    BOOL ce_ready, fill_ready, gr_ready, overlap_ready, mono_ready, invert_ready, gr_config_valid;
     struct Gm206Output output;
     struct Gm206DisplayDirectory directory;
     struct NvidiaMode mode;
@@ -630,6 +630,36 @@ static BOOL verifyMonoTemplate(struct Gm206Card* card)
     return TRUE;
 }
 
+static BOOL verifyInvert(struct Gm206Card* card)
+{
+    enum { WIDTH = 64, HEIGHT = 8, PITCH = WIDTH * 4, BYTES = PITCH * HEIGHT };
+    const struct Gm206GrContext* ctx = &card->gr_context;
+    const uint32_t first = ctx->scratch + VERIFY_SURFACE;
+    const struct Gm206Rect rect = {3, 1, 39, 3};
+    const struct Gm206Surface surface = {ctx->scratch_va + VERIFY_SURFACE, BYTES, PITCH,
+        WIDTH, HEIGHT, GM206_A8R8G8B8};
+    const uint32_t pattern = 0x827a54fc;
+    uint32_t packet[GM206_2D_INVERT_WORDS + 7];
+
+    for (unsigned offset = 0; offset < BYTES + 8; offset += 4) {
+        writeVram(card, first - 4 + offset, pattern);
+    }
+    if (!encodeGm206Invert(&surface, rect, packet, GM206_2D_INVERT_WORDS) ||
+        submitGraphics2d(card, packet, GM206_2D_INVERT_WORDS) != GM206_COMPLETED) {
+        return FALSE;
+    }
+
+    for (unsigned y = 0; y < HEIGHT; ++y) {
+        for (unsigned x = 0; x < WIDTH; ++x) {
+            bool inside = x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height;
+            if (readVram(card, first + y * PITCH + 4 * x) != (inside ? pattern ^ 0x00ffffff : pattern)) {
+                return FALSE;
+            }
+        }
+    }
+    return readVram(card, first - 4) == pattern && readVram(card, first + BYTES) == pattern;
+}
+
 static void openEngines(struct Gm206Card* card)
 {
     struct Gm206HdmiIo* io = &card->output.display;
@@ -653,6 +683,7 @@ static void openEngines(struct Gm206Card* card)
         card->gr_ready = openGm206GrQueue(&card->gr_queue, &card->fifo, &card->gr_context) && verifyGraphics(card);
         card->overlap_ready = card->gr_ready && verifyOverlap(card);
         card->mono_ready = card->overlap_ready && verifyMonoTemplate(card);
+        card->invert_ready = card->overlap_ready && verifyInvert(card);
         if (!card->gr_ready && card->gr_queue.fifo && !closeGm206Queue(&card->gr_queue)) {
             abortGm206GrQueue(&card->gr_queue);
         }
@@ -1666,6 +1697,34 @@ static void fillRect(struct BoardInfo* board asm("a0"), struct RenderInfo* ri as
     }
 }
 
+static void invertRect(struct BoardInfo* board asm("a0"), struct RenderInfo* ri asm("a1"), WORD x asm("d0"),
+    WORD y asm("d1"), WORD width asm("d2"), WORD height asm("d3"), UBYTE mask asm("d4"), RGBFTYPE format asm("d7"))
+{
+    struct Gm206Card* card = (APTR)board->CardData[0];
+    const unsigned min_pixels = 640;
+    struct Gm206Surface dst;
+    enum Gm206Submit result = GM206_NOT_SUBMITTED;
+
+    if (mask == 255 && x >= 0 && width > 0 && height > 0 && (unsigned)width * height >= min_pixels &&
+        drawingSurface(card, ri, format, y, height, &dst)) {
+        uint32_t packet[GM206_2D_INVERT_WORDS + 7];
+        const struct Gm206Rect rect = {x, y, width, height};
+        if (encodeGm206Invert(&dst, rect, packet, GM206_2D_INVERT_WORDS)) {
+            struct ExecBase* SysBase = card->exec;
+            lockSynchronous(card);
+            if (card->gr_ready && card->invert_ready) {
+                result = submitGraphics2d(card, packet, GM206_2D_INVERT_WORDS);
+            }
+            ReleaseSemaphore(&card->engine_lock);
+        }
+    }
+
+    // Inversion is not idempotent. Retry only when no GPU work was published.
+    if (result == GM206_NOT_SUBMITTED) {
+        board->InvertRectDefault(board, ri, x, y, width, height, mask, format);
+    }
+}
+
 static void blitTemplate(struct BoardInfo* board asm("a0"), struct RenderInfo* ri asm("a1"),
     struct Template* tm asm("a2"), WORD x asm("d0"), WORD y asm("d1"), WORD width asm("d2"),
     WORD height asm("d3"), UBYTE mask asm("d4"), RGBFTYPE format asm("d7"))
@@ -1813,6 +1872,9 @@ BOOL initGm206Card(struct Gm206Card* card)
     }
     board->ResolvePixelClock = resolveClock;
     board->GetPixelClock = getClock;
+    if (card->invert_ready) {
+        board->InvertRect = invertRect;
+    }
     if (card->mono_ready) {
         board->BlitTemplate = blitTemplate;
     }

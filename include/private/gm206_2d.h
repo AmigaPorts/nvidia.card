@@ -41,6 +41,11 @@ bool encodeGm2062dInit(uint32_t* words, size_t capacity);
 // These operations implement full-pixel opaque fills and SRCCOPY only.
 bool encodeGm206Fill(const struct Gm206Surface* surface, struct Gm206Rect rect, uint32_t pen,
     uint32_t* words, size_t capacity);
+#define GM206_2D_INVERT_WORDS (GM206_2D_FILL_WORDS + 6)
+
+bool encodeGm206Invert(const struct Gm206Surface* surface, struct Gm206Rect rect,
+    uint32_t* words, size_t capacity);
+
 bool encodeGm206Copy(const struct Gm206Surface* src, const struct Gm206Surface* dst,
     struct Gm206Rect rect, unsigned dst_x, unsigned dst_y, uint32_t* words, size_t capacity);
 

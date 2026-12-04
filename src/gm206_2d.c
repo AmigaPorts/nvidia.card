@@ -14,6 +14,7 @@ enum {
     SRC_FORMAT = 0x0230,
     CLIP_ENABLE = 0x0290,
     COLOR_KEY_ENABLE = 0x029c,
+    SET_ROP = 0x02a0,
     OPERATION = 0x02ac,
     COPY_DIRECTION = 0x02e0,
     SOLID_MODE = 0x0580,
@@ -24,7 +25,8 @@ enum {
     CPU_SRC_WIDTH = 0x0838,
     CPU_PIXELS = 0x0860,
     SRCCOPY_AND = 0,
-    SRCCOPY = 3
+    SRCCOPY = 3,
+    ROP = 4
 };
 
 static uint32_t method(unsigned address, unsigned count)
@@ -111,6 +113,25 @@ bool encodeGm206Fill(const struct Gm206Surface* surface, struct Gm206Rect rect, 
     *words++ = rect.x + rect.width;
     *words = rect.y + rect.height;
 
+    return true;
+}
+
+bool encodeGm206Invert(const struct Gm206Surface* surface, struct Gm206Rect rect,
+    uint32_t* words, size_t capacity)
+{
+    if (!words || capacity < GM206_2D_INVERT_WORDS ||
+        !encodeGm206Fill(surface, rect, surface && surface->format == GM206_A8R8G8B8 ? 0xffffff00u : 0,
+            words + 4, capacity - 4)) {
+        return false;
+    }
+
+    words[0] = method(SET_ROP, 1);
+    // Picasso96 leaves alpha unchanged in B8G8R8A8. XOR only the color bits.
+    words[1] = surface->format == GM206_A8R8G8B8 ? 0x66 : 0x55;
+    words[2] = method(OPERATION, 1);
+    words[3] = ROP;
+    words[4 + GM206_2D_FILL_WORDS] = method(OPERATION, 1);
+    words[5 + GM206_2D_FILL_WORDS] = SRCCOPY;
     return true;
 }
 
