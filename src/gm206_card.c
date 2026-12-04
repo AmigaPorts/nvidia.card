@@ -496,15 +496,6 @@ static void waitBlitter(struct BoardInfo* board asm("a0"))
     ReleaseSemaphore(&card->engine_lock);
 }
 
-static void lockCopyEngine(struct Gm206Card* card)
-{
-    struct ExecBase* SysBase = card->exec;
-    ObtainSemaphore(&card->engine_lock);
-    if (card->async.count) {
-        waitAsync(card, card->async.issued);
-    }
-}
-
 static void lockSynchronous(struct Gm206Card* card)
 {
     struct ExecBase* SysBase = card->exec;
@@ -1737,11 +1728,13 @@ static void fillRect(struct BoardInfo* board asm("a0"), struct RenderInfo* ri as
                 filled = submitP96Graphics(card, packet, GM206_2D_FILL_WORDS, NULL) != GM206_NOT_SUBMITTED;
             }
         }
-        if (!filled && card->fill_ready) {
+        if (!filled) {
             if (card->async.count) {
                 waitAsync(card, card->async.issued);
             }
-            filled = deferGm206CeFill(&card->ce, &dst, rect, pen) != GM206_NOT_SUBMITTED;
+            if (card->fill_ready) {
+                filled = deferGm206CeFill(&card->ce, &dst, rect, pen) != GM206_NOT_SUBMITTED;
+            }
         }
         ReleaseSemaphore(&card->engine_lock);
     }
@@ -1866,10 +1859,20 @@ static BOOL copyPixels(struct Gm206Card* card, struct RenderInfo* source, struct
     }
 
     struct ExecBase* SysBase = card->exec;
-    lockCopyEngine(card);
+    const struct Gm206Rect rect = {.x = sx, .y = sy, .width = width, .height = height};
     enum Gm206Submit result = GM206_NOT_SUBMITTED;
-    if (card->ce_ready) {
-        struct Gm206Rect rect = {.x = sx, .y = sy, .width = width, .height = height};
+
+    ObtainSemaphore(&card->engine_lock);
+    if (card->async.p96_pending && card->gr_ready && card->overlap_ready) {
+        uint32_t packet[GM206_2D_COPY_WORDS + 7];
+        if (encodeGm206Copy(&src, &dst, rect, dx, dy, packet, GM206_2D_COPY_WORDS)) {
+            result = submitP96Graphics(card, packet, GM206_2D_COPY_WORDS, NULL);
+        }
+    }
+    if (result == GM206_NOT_SUBMITTED && card->async.count) {
+        waitAsync(card, card->async.issued);
+    }
+    if (result == GM206_NOT_SUBMITTED && card->ce_ready) {
         // For small copies the shorter CE submission costs less than switching to 902D.
         ULONG transfer_bytes = (ULONG)width * height * (format == RGBFB_R5G6B5PC ? 2 : 4);
         if (card->gr_ready && card->overlap_ready && transfer_bytes >= 64 * 1024) {
