@@ -49,3 +49,11 @@ struct Gm206GrConfig {
 };
 
 bool readGm206GrConfig(const uint8_t* image, unsigned size, struct Gm206GrConfig* config);
+
+struct Gm206PerformanceLimits {
+    uint32_t settings_script; // Offset in the raw PCI ROM, or zero when absent.
+    uint16_t rated_gpc_limit; // The board's GPC limit field in the rated entry.
+    uint8_t rated_pstate;
+};
+
+bool readGm206PerformanceLimits(const uint8_t* image, unsigned size, struct Gm206PerformanceLimits* limits);

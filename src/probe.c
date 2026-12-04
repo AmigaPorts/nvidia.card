@@ -314,6 +314,12 @@ static LONG probeHdmi(struct ExecBase* SysBase, struct DosLibrary* DOSBase, stru
             goto free_image;
         }
         Printf((CONST_STRPTR) "  Saved %lu bytes of board firmware to %s.\n", (ULONG)size, (ULONG)rom_path);
+
+        struct Gm206PerformanceLimits limits;
+        if (readGm206PerformanceLimits(image, size, &limits)) {
+            Printf((CONST_STRPTR) "  VBIOS rated P%lu, GPC limit field %lu, performance script offset %08lx.\n",
+                (ULONG)limits.rated_pstate, (ULONG)limits.rated_gpc_limit, (ULONG)limits.settings_script);
+        }
     }
 
     timer.request.tr_node.io_Message.mn_Length = sizeof(timer.request);

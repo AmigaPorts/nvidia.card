@@ -153,6 +153,62 @@ bool readGm206GrConfig(const uint8_t* image, unsigned size, struct Gm206GrConfig
     return true;
 }
 
+// NVIDIA Virtual P-state Table Specification, version 1.0.
+bool readGm206PerformanceLimits(const uint8_t* image, unsigned size, struct Gm206PerformanceLimits* limits)
+{
+    struct RomLayout layout = {0};
+    if (!image || !limits || !romLayout(image, size, &layout)) {
+        return false;
+    }
+
+    const uint8_t* bit = bitHeader(&layout);
+    const uint8_t* power = bit ? bitData(&layout, bit, 'P', 2, 0x3c) : 0;
+    if (!power) {
+        return false;
+    }
+
+    uint32_t pointer = read32(power + 0x38);
+    uint32_t offset;
+    if (!pointer || !resolve(&layout, pointer, 18, &offset)) {
+        return false;
+    }
+
+    const uint8_t* table = image + offset;
+    unsigned header = table[1], entry = table[2], domain = table[3];
+    unsigned domains = table[4], entries = table[5], rated = table[17];
+    unsigned stride = entry + domain * domains;
+    if (table[0] != 0x10 || header < 20 || entry < 5 || domain < 2 || !domains || rated >= entries ||
+        !resolve(&layout, pointer, header + stride * entries, &offset)) {
+        return false;
+    }
+
+    const uint8_t* rated_entry = table + header + rated * stride;
+    if (rated_entry[0] == 0xff) {
+        return false;
+    }
+
+    // The specification identifies the sole populated domain as GPC.
+    uint16_t gpc = 0;
+    for (unsigned i = 0; i < domains; ++i) {
+        unsigned value = read16(rated_entry + entry + i * domain);
+        if (value) {
+            if (gpc) {
+                return false;
+            }
+            gpc = value;
+        }
+    }
+
+    struct Gm206PerformanceLimits result = {.rated_gpc_limit = gpc, .rated_pstate = rated_entry[0]};
+    uint32_t script = read32(power + 0x1c);
+    if (!gpc || (script && !resolve(&layout, script, 1, &result.settings_script))) {
+        return false;
+    }
+
+    *limits = result;
+    return true;
+}
+
 bool readGm206DisplayDirectory(const uint8_t* image, unsigned size, struct Gm206DisplayDirectory* directory)
 {
     struct Gm206RomPart part;
