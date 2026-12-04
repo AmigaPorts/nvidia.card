@@ -11,6 +11,10 @@ if(NOT TARGET pcie)
     CPMGetPackage(pcie.library)
 endif()
 
+if(NOT TARGET rtg3d)
+    CPMGetPackage(rtg3d.library)
+endif()
+
 if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
     set(CMAKE_INSTALL_PREFIX "${CMAKE_SOURCE_DIR}/install" CACHE PATH "Install path" FORCE)
 endif()
@@ -72,7 +76,7 @@ set_property(TARGET nvidia.card APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SO
 target_link_options(nvidia.card PRIVATE -m68020 -nostdlib -nostartfiles -s
     "-Wl,-T${CMAKE_CURRENT_SOURCE_DIR}/ldscript.lds"
     "-Wl,-Map,${CMAKE_CURRENT_BINARY_DIR}/nvidia.card.map")
-target_link_libraries(nvidia.card PRIVATE nvidia_hardware nvidia_program pcie gcc)
+target_link_libraries(nvidia.card PRIVATE nvidia_hardware nvidia_program pcie rtg3d gcc)
 
 check_rom(nvidia.card nvidia.card)
 bin_to_header(nvidia.card)
