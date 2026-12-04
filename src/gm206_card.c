@@ -69,7 +69,7 @@ struct NvidiaVertexStream {
     ULONG rows;
 };
 
-enum { ASYNC_SLOTS = 4 };
+enum { ASYNC_SLOTS = 8 };
 
 struct AsyncSlot {
     struct Gm206PacketSlot packet;
