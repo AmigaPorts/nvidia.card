@@ -60,3 +60,13 @@ struct Gm206MonoTemplate {
 // touching the command buffer. The caller waits before releasing the bitmap.
 size_t encodeGm206Mono(const struct Gm206Surface* dst, struct Gm206Rect rect,
     const struct Gm206MonoTemplate* mono, uint32_t* words, size_t capacity);
+
+struct Gm206MonoPattern {
+    const uint8_t* bits;
+    unsigned height_log2, x_offset, y_offset;
+    uint32_t foreground, background;
+    bool opaque, inverse;
+};
+
+size_t encodeGm206Pattern(const struct Gm206Surface* dst, struct Gm206Rect rect,
+    const struct Gm206MonoPattern* pattern, uint32_t* words, size_t capacity);

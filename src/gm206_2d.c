@@ -188,26 +188,15 @@ bool encodeGm206Copy(const struct Gm206Surface* src, const struct Gm206Surface* 
     return true;
 }
 
-size_t encodeGm206Mono(const struct Gm206Surface* dst, struct Gm206Rect rect,
-    const struct Gm206MonoTemplate* mono, uint32_t* words, size_t capacity)
+static uint32_t* startMono(const struct Gm206Surface* dst, struct Gm206Rect rect,
+    uint32_t fore, uint32_t back, bool opaque, unsigned data_words, uint32_t* words, size_t capacity)
 {
+    const unsigned setup_words = 30 + (opaque ? 0 : 4);
     if (!words || !validSurface(dst) || !fits(dst, rect.x, rect.y, rect.width, rect.height) ||
-        !mono || !mono->bits || mono->bit_offset > 15) {
-        return 0;
+        data_words > 0x1fff || capacity < setup_words + data_words) {
+        return NULL;
     }
 
-    unsigned source_bytes = (mono->bit_offset + rect.width + 7) / 8;
-    unsigned row_words = (rect.width + 31) / 32;
-    unsigned data_words = row_words * rect.height;
-    const unsigned setup_words = 30 + (mono->opaque ? 0 : 4);
-    uint64_t span = (uint64_t)(rect.height - 1) * mono->pitch + source_bytes;
-    if (source_bytes > mono->pitch || data_words > 0x1fff || capacity < setup_words + data_words ||
-        span > PTRDIFF_MAX || span - 1 > UINTPTR_MAX - (uintptr_t)mono->bits) {
-        return 0;
-    }
-
-    uint32_t fore = mono->foreground;
-    uint32_t back = mono->background;
     if (dst->format == GM206_R5G6B5) {
         fore = __builtin_bswap16(fore);
         back = __builtin_bswap16(back);
@@ -217,7 +206,7 @@ size_t encodeGm206Mono(const struct Gm206Surface* dst, struct Gm206Rect rect,
     }
 
     uint32_t* p = bindSurface(words, DST_FORMAT, dst);
-    if (!mono->opaque) {
+    if (!opaque) {
         *p++ = method(OPERATION, 1);
         *p++ = SRCCOPY_AND;
     }
@@ -232,7 +221,7 @@ size_t encodeGm206Mono(const struct Gm206Surface* dst, struct Gm206Rect rect,
     *p++ = 2; // Each row starts at a new dword
     *p++ = back;
     *p++ = fore;
-    *p++ = mono->opaque;
+    *p++ = opaque;
     *p++ = method(CPU_SRC_WIDTH, 10);
     *p++ = rect.width;
     *p++ = rect.height;
@@ -245,6 +234,40 @@ size_t encodeGm206Mono(const struct Gm206Surface* dst, struct Gm206Rect rect,
     *p++ = 0;
     *p++ = rect.y;
     *p++ = method(CPU_PIXELS, data_words) | 0x40000000u;
+
+    return p;
+}
+
+static size_t finishMono(uint32_t* words, uint32_t* end, bool opaque)
+{
+    if (!opaque) {
+        *end++ = method(OPERATION, 1);
+        *end++ = SRCCOPY;
+    }
+
+    return end - words;
+}
+
+size_t encodeGm206Mono(const struct Gm206Surface* dst, struct Gm206Rect rect,
+    const struct Gm206MonoTemplate* mono, uint32_t* words, size_t capacity)
+{
+    if (!mono || !mono->bits || mono->bit_offset > 15 || !rect.width || !rect.height) {
+        return 0;
+    }
+
+    unsigned source_bytes = (mono->bit_offset + rect.width + 7) / 8;
+    unsigned row_words = (rect.width + 31) / 32;
+    uint64_t span = (uint64_t)(rect.height - 1) * mono->pitch + source_bytes;
+    if (source_bytes > mono->pitch || span > PTRDIFF_MAX ||
+        span - 1 > UINTPTR_MAX - (uintptr_t)mono->bits) {
+        return 0;
+    }
+
+    uint32_t* p = startMono(dst, rect, mono->foreground, mono->background, mono->opaque,
+        row_words * rect.height, words, capacity);
+    if (!p) {
+        return 0;
+    }
 
     unsigned skip = mono->bit_offset / 8;
     unsigned shift = mono->bit_offset % 8;
@@ -265,10 +288,44 @@ size_t encodeGm206Mono(const struct Gm206Surface* dst, struct Gm206Rect rect,
         }
     }
 
-    if (!mono->opaque) {
-        *p++ = method(OPERATION, 1);
-        *p++ = SRCCOPY;
+    return finishMono(words, p, mono->opaque);
+}
+
+size_t encodeGm206Pattern(const struct Gm206Surface* dst, struct Gm206Rect rect,
+    const struct Gm206MonoPattern* pattern, uint32_t* words, size_t capacity)
+{
+    if (!pattern || !pattern->bits || pattern->height_log2 > 15) {
+        return 0;
     }
 
-    return p - words;
+    unsigned period = 1u << pattern->height_log2;
+    if (2 * period - 1 > UINTPTR_MAX - (uintptr_t)pattern->bits) {
+        return 0;
+    }
+
+    unsigned row_words = (rect.width + 31) / 32;
+    uint32_t* p = startMono(dst, rect, pattern->foreground, pattern->background, pattern->opaque,
+        row_words * rect.height, words, capacity);
+    if (!p) {
+        return 0;
+    }
+
+    unsigned shift = pattern->x_offset & 15;
+    for (unsigned y = 0; y < rect.height; ++y) {
+        const uint8_t* row = pattern->bits + 2 * ((y + pattern->y_offset) & (period - 1));
+        uint32_t bits = ((uint32_t)row[0] << 8) | row[1];
+        bits = (bits << shift) | (bits >> (16 - shift));
+        if (pattern->inverse) {
+            bits = ~bits;
+        }
+
+        // Two copies of the rotated 16-bit source word produce 32 pixels.
+        uint32_t word = __builtin_bswap16((uint16_t)bits);
+        word |= word << 16;
+        for (unsigned i = 0; i < row_words; ++i) {
+            *p++ = word;
+        }
+    }
+
+    return finishMono(words, p, pattern->opaque);
 }

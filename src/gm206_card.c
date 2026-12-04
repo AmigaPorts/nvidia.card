@@ -19,6 +19,7 @@
 #include <dos/var.h>
 #include <dos/dosextens.h>
 #include <exec/memory.h>
+#include <graphics/rastport.h>
 #include <exec/semaphores.h>
 #include <libraries/pcitags.h>
 
@@ -1813,6 +1814,48 @@ static void blitTemplate(struct BoardInfo* board asm("a0"), struct RenderInfo* r
     }
 }
 
+static void blitPattern(struct BoardInfo* board asm("a0"), struct RenderInfo* ri asm("a1"),
+    struct Pattern* pattern asm("a2"), WORD x asm("d0"), WORD y asm("d1"), WORD width asm("d2"),
+    WORD height asm("d3"), UBYTE mask asm("d4"), RGBFTYPE format asm("d7"))
+{
+    struct Gm206Card* card = (APTR)board->CardData[0];
+    struct Gm206Surface dst;
+    enum Gm206Submit status = GM206_NOT_SUBMITTED;
+    const unsigned min_pixels = 640;
+
+    if (pattern && pattern->Memory && !(pattern->DrawMode & ~(JAM2 | INVERSVID)) && mask == 255 &&
+        x >= 0 && width > 0 && height > 0 && (unsigned)width * height >= min_pixels &&
+        ((pattern->DrawMode & JAM2) || format != RGBFB_B8G8R8A8 || (pattern->FgPen & 0xff) == 0xff) &&
+        drawingSurface(card, ri, format, y, height, &dst)) {
+        ULONG source_offset = (ULONG)pattern->Memory - (ULONG)board->MemoryBase;
+        if (source_offset >= board->MemorySize) {
+            struct ExecBase* SysBase = card->exec;
+            const struct Gm206MonoPattern mono = {
+                .bits = pattern->Memory, .height_log2 = pattern->Size,
+                .x_offset = pattern->XOffset, .y_offset = pattern->YOffset,
+                .foreground = pattern->FgPen, .background = pattern->BgPen,
+                .opaque = (pattern->DrawMode & JAM2) != 0,
+                .inverse = (pattern->DrawMode & INVERSVID) != 0
+            };
+            const struct Gm206Rect rect = {x, y, width, height};
+
+            ObtainSemaphore(&card->engine_lock);
+            if (card->gr_ready && card->mono_ready) {
+                size_t used = encodeGm206Pattern(&dst, rect, &mono, card->batch_words, GM206_GR_PUSH_WORDS - 7);
+                if (used) {
+                    status = submitP96Graphics(card, card->batch_words, used, NULL);
+                }
+            }
+            ReleaseSemaphore(&card->engine_lock);
+        }
+    }
+
+    if (status == GM206_NOT_SUBMITTED) {
+        waitBlitter(board);
+        board->BlitPatternDefault(board, ri, pattern, x, y, width, height, mask, format);
+    }
+}
+
 static enum Gm206Submit copyOverlappingViews(struct Gm206Card* card,
     const struct Gm206Surface* src, const struct Gm206Surface* dst,
     struct Gm206Rect rect, unsigned dx, unsigned dy)
@@ -1945,6 +1988,7 @@ BOOL initGm206Card(struct Gm206Card* card)
     }
     if (card->mono_ready) {
         board->BlitTemplate = blitTemplate;
+        board->BlitPattern = blitPattern;
     }
     board->WaitVerticalSync = waitSync;
     board->GetVSyncState = syncState;
