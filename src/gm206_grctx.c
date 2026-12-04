@@ -12,7 +12,8 @@ enum {
     GOLDEN_PREFIX = 0x80000,
     POOL_BYTES = 0x20000,
     BUNDLE_BYTES = 0x3000,
-    SCRATCH_BYTES = 0x40000,
+    // Reserve the verification surface and all asynchronous packet slots.
+    SCRATCH_BYTES = 0x41000,
 };
 
 // Keep internal allocations together in one GPU small-page table. This is

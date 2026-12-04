@@ -221,7 +221,10 @@ size_t encodeGm206CeCopy(const struct Gm206Surface* src, const struct Gm206Surfa
     return count;
 }
 
-enum { QUEUE_BYTES = 5 * 4096, SCRATCH_BYTES = 1024 * 1024 };
+enum {
+    QUEUE_BYTES = (5 + GM206_CE_PACKET_SLOTS) * 4096,
+    SCRATCH_BYTES = 1024 * 1024
+};
 
 uint32_t sizeGm206Ce(uint32_t aperture_size)
 {
@@ -294,7 +297,7 @@ bool openGm206Ce(struct Gm206Ce* ce, struct Gm206Fifo* fifo, const struct Gm206M
     ce->scratch = pages + QUEUE_BYTES;
     uint32_t directory = ce->scratch + SCRATCH_BYTES;
     struct Gm206VmMapping drawing = {pixels.start, pixels.start, pixels.size, false, GM206_PITCH};
-    struct Gm206VmMapping push = {pages + 8192, pages + 8192, 3 * 4096 + SCRATCH_BYTES, false, GM206_PITCH};
+    struct Gm206VmMapping push = {pages + 8192, pages + 8192, QUEUE_BYTES - 8192 + SCRATCH_BYTES, false, GM206_PITCH};
     struct Gm206VmMapping maps[] = {
         drawing, push, {GM206_COLOR_VA + pixels.start, pixels.start, pixels.size, false, GM206_BLOCK}
     };
@@ -312,6 +315,11 @@ bool openGm206Ce(struct Gm206Ce* ce, struct Gm206Fifo* fifo, const struct Gm206M
         closeGm206Ce(ce);
         return false;
     }
+    ce->head = 0;
+    ce->count = 0;
+    for (unsigned i = 0; i < GM206_CE_PACKET_SLOTS; ++i) {
+        ce->slots[i].uploaded = 0;
+    }
     ce->pixels = pixels;
     return true;
 }
@@ -323,23 +331,100 @@ static bool drawable(const struct Gm206Ce* ce, const struct Gm206Surface* surfac
         surface->bytes <= ce->pixels.start + ce->pixels.size - surface->address;
 }
 
-enum Gm206Submit copyGm206Ce(struct Gm206Ce* ce, const struct Gm206Surface* src,
-    const struct Gm206Surface* dst, struct Gm206Rect rect, unsigned x, unsigned y)
+static uint32_t fenceOffset(unsigned index)
+{
+    return (index + 1) * 16;
+}
+
+static unsigned nextSlot(const struct Gm206Ce* ce)
+{
+    return (ce->head + ce->count) % GM206_CE_PACKET_SLOTS;
+}
+
+static bool retireHead(struct Gm206Ce* ce)
+{
+    struct Gm206Queue* queue = &ce->queue;
+    struct Gm206Fifo* fifo = queue->fifo;
+    unsigned index = ce->head;
+    unsigned remaining = 2000000;
+    unsigned delay = 4;
+
+    for (unsigned poll = 0; remaining; ++poll) {
+        if (completedGm206Packet(queue, &ce->slots[index], queue->fence + fenceOffset(index))) {
+            ce->head = (index + 1) % GM206_CE_PACKET_SLOTS;
+            --ce->count;
+            queue->stalled = false;
+            return true;
+        }
+
+        if (poll >= 16) {
+            unsigned interval = remaining < delay ? remaining : delay;
+            fifo->io.delay(fifo->io.timer, interval);
+            remaining -= interval;
+            delay = delay < 50 ? 2 * delay : 100;
+        }
+    }
+
+    queue->stalled = true;
+    return false;
+}
+
+bool drainGm206Ce(struct Gm206Ce* ce)
+{
+    while (ce->count) {
+        if (!retireHead(ce)) {
+            return false;
+        }
+    }
+
+    return drainGm206Queue(&ce->queue);
+}
+
+static enum Gm206Submit submit(struct Gm206Ce* ce, unsigned count, uint32_t sequence, bool defer)
+{
+    struct Gm206Queue* queue = &ce->queue;
+    if (!count) {
+        return GM206_NOT_SUBMITTED;
+    }
+    if (!defer) {
+        return drainGm206Ce(ce) ? submitGm206Queue(queue, ce->commands, count, sequence) : GM206_IN_FLIGHT;
+    }
+
+    // Every launch is non-pipelined. The CE processes commands in FIFO
+    // order, including ones that reuse the same overlapping-copy scratch.
+    unsigned index = nextSlot(ce);
+    if (ce->count == GM206_CE_PACKET_SLOTS && !retireHead(ce)) {
+        return GM206_NOT_SUBMITTED;
+    }
+
+    unsigned offset = (index + 1) * 4096;
+    if (!enqueueGm206Packet(queue, &ce->slots[index], queue->fence + offset,
+            queue->fence_va + offset, queue->fence + fenceOffset(index), ce->commands, count, sequence)) {
+        return GM206_NOT_SUBMITTED;
+    }
+
+    ++ce->count;
+    return GM206_IN_FLIGHT;
+}
+
+static enum Gm206Submit issueCopy(struct Gm206Ce* ce, const struct Gm206Surface* src,
+    const struct Gm206Surface* dst, struct Gm206Rect rect, unsigned x, unsigned y, bool defer)
 {
     if (ce && ce->queue.stalled) {
-        return GM206_IN_FLIGHT;
+        return defer ? GM206_NOT_SUBMITTED : GM206_IN_FLIGHT;
     }
     if (!ce || !ce->queue.bound || !drawable(ce, src) || !drawable(ce, dst)) {
         return GM206_NOT_SUBMITTED;
     }
     uint32_t seq = nextGm206Sequence(&ce->queue);
-    size_t count = encodeGm206CeCopy(src, dst, rect, x, y, ce->scratch, SCRATCH_BYTES, ce->queue.fence_va,
+    uint64_t fence = ce->queue.fence_va + (defer ? fenceOffset(nextSlot(ce)) : 0);
+    size_t count = encodeGm206CeCopy(src, dst, rect, x, y, ce->scratch, SCRATCH_BYTES, fence,
         seq, ce->commands, sizeof(ce->commands) / sizeof(*ce->commands));
-    return submitGm206Queue(&ce->queue, ce->commands, count, seq);
+    return submit(ce, count, seq, defer);
 }
 
 static enum Gm206Submit issueFill(struct Gm206Ce* ce, const struct Gm206Surface* dst,
-    struct Gm206Rect rect, uint32_t pen)
+    struct Gm206Rect rect, uint32_t pen, bool defer)
 {
     if (!dst || (dst->format != GM206_R5G6B5 && dst->format != GM206_A8R8G8B8)) {
         return GM206_NOT_SUBMITTED;
@@ -353,12 +438,13 @@ static enum Gm206Submit issueFill(struct Gm206Ce* ce, const struct Gm206Surface*
 
     struct Gm206Queue* queue = &ce->queue;
     uint32_t seq = nextGm206Sequence(queue);
+    uint64_t fence = queue->fence_va + (defer ? fenceOffset(nextSlot(ce)) : 0);
     uint32_t* p = ce->commands;
     *p++ = method(0, 1);
     *p++ = GM206_CE_CLASS;
     *p++ = method(0x0240, 3);
-    *p++ = queue->fence_va >> 32;
-    *p++ = (uint32_t)queue->fence_va;
+    *p++ = fence >> 32;
+    *p++ = (uint32_t)fence;
     *p++ = seq;
     *p++ = method(0x0704, 2);
     *p++ = cpp == 2 ? __builtin_bswap16((uint16_t)pen) : __builtin_bswap32(pen);
@@ -372,19 +458,43 @@ static enum Gm206Submit issueFill(struct Gm206Ce* ce, const struct Gm206Surface*
     *p++ = rect.height;
     *p++ = method(0x0300, 1);
     *p++ = 0x78e; // Pitched multiline, constant remap, flush and one-word release.
-    return submitGm206Queue(queue, ce->commands, p - ce->commands, seq);
+    return submit(ce, p - ce->commands, seq, defer);
+}
+
+static enum Gm206Submit fill(struct Gm206Ce* ce, const struct Gm206Surface* dst,
+    struct Gm206Rect rect, uint32_t pen, bool defer)
+{
+    if (ce && ce->queue.stalled) {
+        return defer ? GM206_NOT_SUBMITTED : GM206_IN_FLIGHT;
+    }
+    if (!ce || !ce->queue.bound || !drawable(ce, dst)) {
+        return GM206_NOT_SUBMITTED;
+    }
+    return issueFill(ce, dst, rect, pen, defer);
+}
+
+enum Gm206Submit copyGm206Ce(struct Gm206Ce* ce, const struct Gm206Surface* src,
+    const struct Gm206Surface* dst, struct Gm206Rect rect, unsigned x, unsigned y)
+{
+    return issueCopy(ce, src, dst, rect, x, y, false);
+}
+
+enum Gm206Submit deferGm206CeCopy(struct Gm206Ce* ce, const struct Gm206Surface* src,
+    const struct Gm206Surface* dst, struct Gm206Rect rect, unsigned x, unsigned y)
+{
+    return issueCopy(ce, src, dst, rect, x, y, true);
 }
 
 enum Gm206Submit fillGm206Ce(struct Gm206Ce* ce, const struct Gm206Surface* dst,
     struct Gm206Rect rect, uint32_t pen)
 {
-    if (ce && ce->queue.stalled) {
-        return GM206_IN_FLIGHT;
-    }
-    if (!ce || !ce->queue.bound || !drawable(ce, dst)) {
-        return GM206_NOT_SUBMITTED;
-    }
-    return issueFill(ce, dst, rect, pen);
+    return fill(ce, dst, rect, pen, false);
+}
+
+enum Gm206Submit deferGm206CeFill(struct Gm206Ce* ce, const struct Gm206Surface* dst,
+    struct Gm206Rect rect, uint32_t pen)
+{
+    return fill(ce, dst, rect, pen, true);
 }
 
 bool verifyGm206CeFill(struct Gm206Ce* ce)
@@ -405,7 +515,7 @@ bool verifyGm206CeFill(struct Gm206Ce* ce)
         // Odd origin and width leave guards on both sides of each pitch.
         struct Gm206Rect rect = {1, 1, 5, 2};
         uint32_t pen = cpp == 2 ? 0x1af8 : 0x4ca773d1;
-        if (issueFill(ce, &dst, rect, pen) != GM206_COMPLETED) {
+        if (issueFill(ce, &dst, rect, pen, false) != GM206_COMPLETED) {
             return false;
         }
         for (unsigned i = 0; i < dst.bytes; i += 4) {
@@ -432,8 +542,13 @@ bool closeGm206Ce(struct Gm206Ce* ce)
     if (!ce || !ce->queue.fifo) {
         return true;
     }
-    if (ce->queue.pending && !drainGm206Queue(&ce->queue)) {
-        return abortGm206CopyQueue(&ce->queue, ce->engine);
+    if (!drainGm206Ce(ce)) {
+        if (!abortGm206CopyQueue(&ce->queue, ce->engine)) {
+            return false;
+        }
+        ce->head = 0;
+        ce->count = 0;
+        return true;
     }
     return closeGm206Queue(&ce->queue);
 }

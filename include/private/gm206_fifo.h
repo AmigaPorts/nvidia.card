@@ -15,6 +15,7 @@ struct Gm206Fifo {
 
 enum {
     GM206_CE_PUSH_PAGES = 1,
+    GM206_CE_PACKET_SLOTS = 4,
     GM206_GR_PUSH_PAGES = 2,
     GM206_GR_PUSH_WORDS = GM206_GR_PUSH_PAGES * 4096 / 4
 };
@@ -68,4 +69,8 @@ struct Gm206PacketSlot {
 
 bool enqueueGm206Packet(struct Gm206Queue* q, struct Gm206PacketSlot* slot, uint32_t physical,
     uint64_t virtual_address, uint32_t fence, const uint32_t* words, unsigned count, uint32_t sequence);
+// The slot owns count little-endian words in mapped, cache-prepared system RAM
+// until both the release and GP_GET confirm retirement or the channel is reset.
+bool enqueueGm206MappedPacket(struct Gm206Queue* q, struct Gm206PacketSlot* slot, uint64_t virtual_address,
+    uint32_t fence, unsigned count, uint32_t sequence);
 bool completedGm206Packet(struct Gm206Queue* q, const struct Gm206PacketSlot* slot, uint32_t fence);
