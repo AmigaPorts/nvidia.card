@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "gm206_3d.h"
+#include "gm206_dma.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -132,7 +133,7 @@ static void testMixedBatch(void)
         .count = 6, .min_index = 0, .max_index = 3, .vertex_id_base = -2};
     const int32_t bias[] = {41, -2, 0};
 
-    uint32_t expected[GM206_GR_PUSH_WORDS], packet[GM206_GR_PUSH_WORDS], individual[256];
+    uint32_t expected[GM206_GR_DMA_PUSH_WORDS], packet[GM206_GR_DMA_PUSH_WORDS], individual[256];
     size_t body = 0;
     for (unsigned i = 0; i < 3; ++i) {
         struct VertexBases bases = {0};
@@ -149,7 +150,7 @@ static void testMixedBatch(void)
         }
     }
 
-    for (unsigned capacity = 0; capacity <= GM206_GR_PUSH_WORDS + 1; ++capacity) {
+    for (unsigned capacity = 0; capacity <= GM206_GR_DMA_PUSH_WORDS + 1; ++capacity) {
         memset(packet, 0xa5, sizeof(packet));
         struct Gm206DrawBatch batch = {.words = packet, .capacity = capacity,
             .fence = UINT64_C(0x310000000), .sequence = 17};
@@ -167,7 +168,7 @@ static void testMixedBatch(void)
         }
 
         assert(!memcmp(packet, expected, batch.used * sizeof(*packet)));
-        if (capacity >= body + 7 && capacity <= GM206_GR_PUSH_WORDS) {
+        if (capacity >= body + 7 && capacity <= GM206_GR_DMA_PUSH_WORDS) {
             assert(batch.used == body && finishGm206DrawBatch(&batch) == body + 7);
             assert(!memcmp(packet, expected, batch.used * sizeof(*packet)));
             assert(!finishGm206DrawBatch(&batch));
@@ -176,7 +177,7 @@ static void testMixedBatch(void)
         } else {
             assert(batch.used < body);
         }
-        for (size_t j = batch.used; j < GM206_GR_PUSH_WORDS; ++j) {
+        for (size_t j = batch.used; j < GM206_GR_DMA_PUSH_WORDS; ++j) {
             assert(packet[j] == 0xa5a5a5a5);
         }
     }

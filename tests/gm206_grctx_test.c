@@ -1,11 +1,18 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "gm206_grctx.h"
+#include "gm206_fifo.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-enum { BASE = 0x10000, MEM_BYTES = 0x500000, REG_BYTES = 0x510000 };
+enum {
+    BASE = 0x10000,
+    MEM_BYTES = 0x500000,
+    REG_BYTES = 0x510000,
+    GR_PAGES = 4 + GM206_GR_PUSH_PAGES,
+    UPLOAD_PAGES = 4 + GM206_CE_PUSH_PAGES + GM206_UPLOAD_SLOTS,
+};
 static uint32_t memory[MEM_BYTES / 4], registers[REG_BYTES / 4];
 static uint32_t expected_instance, image_offset;
 static unsigned writes, saves;
@@ -88,7 +95,7 @@ int main(int argc, char** argv)
     registers[0x500c30 / 4] = registers[0x508c30 / 4] = 3;
     registers[0x500c34 / 4] = registers[0x508c34 / 4] = 12;
     expected_instance = BASE;
-    image_offset = BASE + 7 * 4096 + 0x40000 + 0x80000;
+    image_offset = BASE + (1 + GR_PAGES + UPLOAD_PAGES) * 4096 + 0x40000 + 0x80000;
     uint32_t bytes = sizeGm206GrContext(&gr, 16, (struct Gm206VramRange){0});
     struct Gm206VramRange range = {BASE, bytes};
     struct Gm206GrContext ctx = {0};
@@ -107,7 +114,16 @@ int main(int argc, char** argv)
         uint32_t physical = ctx.queue + (2 + i) * 4096;
         assert(memory[queue_table / 4 + 2 * (first_queue_page + i)] == ((physical >> 8) | 1));
     }
-    assert(!memory[queue_table / 4 + 2 * (first_queue_page + 4)]);
+    assert(!memory[queue_table / 4 + 2 * (first_queue_page + GR_PAGES - 2)]);
+    assert(ctx.upload_queue == BASE + (1 + GR_PAGES) * 4096);
+    assert(ctx.upload_entries_va == ctx.entries_va + (GR_PAGES - 2) * 4096 + GM206_ASYNC_SLOTS * GM206_WIDE_SLOT_BYTES);
+    unsigned upload_page = (ctx.upload_entries_va >> 12) & 16383;
+    assert(!memory[queue_table / 4 + 2 * (upload_page - 1)]);
+    for (unsigned page = 0; page < UPLOAD_PAGES - 2; ++page) {
+        uint32_t physical = ctx.upload_queue + (2 + page) * 4096;
+        assert(memory[queue_table / 4 + 2 * (upload_page + page)] == ((physical >> 8) | 1));
+    }
+    assert(!memory[queue_table / 4 + 2 * (upload_page + UPLOAD_PAGES - 2)]);
     assert(saves == 1 && ctx.ready && !ctx.bound && ctx.patch_count == 36);
     assert(memory[(ctx.image + 0x100) / 4] == 0x98765123 && memory[(ctx.image + 0x10) / 4] == 36);
     assert(memory[(BASE - 4) / 4] == 0xabababab && memory[(BASE + bytes) / 4] == 0xabababab);

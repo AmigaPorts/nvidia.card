@@ -29,7 +29,7 @@ with tempfile.TemporaryDirectory(prefix="nvidia-gm206-") as directory:
             *([str(root / f"src/{name}.c") for name in ("gm206_vram", "display_mode", "post", "devinit", "pll")]
               if source == "gm206_channel" else []),
             *([str(root / f"src/{name}.c") for name in ("gm206", "gm206_rom", "gm206_firmware", "gm206_hdmi",
-                                                         "display_mode", "pll", "post", "devinit")]
+                                                         "display_mode", "pll", "post", "devinit", "gm206_audio", "hdmi_edid")]
               if source == "gm206_output" else []),
             *([str(root / f"src/{name}.c") for name in ("gm206_fifo", "gm206_vm")] if implementation in ("gm206_ce", "gm206_3d") else []),
             *([str(root / "src/gm206_vm.c")] if source == "gm206_grctx" else []),
