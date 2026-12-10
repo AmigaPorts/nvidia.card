@@ -3471,6 +3471,8 @@ static unsigned bindVertexStreams(struct Gm206Card* card, struct ProgramBatch* b
     return prefix + n;
 }
 
+typedef UWORD AlignedIndexWord __attribute__((may_alias, aligned(2)));
+
 static ULONG indexValue(const UBYTE* address, unsigned bytes)
 {
     if (bytes == 1) {
@@ -3490,6 +3492,19 @@ static BOOL stageSourceIndices(UWORD* output, const struct Gm206IndexSource* sou
     ULONG count, ULONG vertices)
 {
     const UBYTE* address = source->values;
+    if (source->width == 2 && !((uintptr_t)address & 1)) {
+        const AlignedIndexWord* input = (const AlignedIndexWord*)address;
+        ULONG lowest = source->lowest;
+        for (ULONG i = 0; i < count; ++i) {
+            ULONG index = input[i] - lowest;
+            if (index >= vertices) {
+                return FALSE;
+            }
+            output[i] = __builtin_bswap16(index);
+        }
+        return TRUE;
+    }
+
     for (ULONG i = 0; i < count; ++i, address += source->width) {
         ULONG index = indexValue(address, source->width) - source->lowest;
         if (index >= vertices) {
@@ -6040,14 +6055,27 @@ static LONG decodeRtgIndices(struct Gm206Binding* binding, const struct RTG3DDra
         lowest = bounds->lowest;
         highest = bounds->highest;
     } else {
-        const UBYTE* address = values;
-        for (ULONG i = 0; i < draw->count; ++i, address += bytes) {
-            ULONG index = indexValue(address, bytes);
-            if (index < lowest) {
-                lowest = index;
+        if (bytes == 2 && !((uintptr_t)values & 1)) {
+            const AlignedIndexWord* input = (const AlignedIndexWord*)values;
+            for (ULONG i = 0; i < draw->count; ++i) {
+                ULONG index = input[i];
+                if (index < lowest) {
+                    lowest = index;
+                }
+                if (index > highest) {
+                    highest = index;
+                }
             }
-            if (index > highest) {
-                highest = index;
+        } else {
+            const UBYTE* address = values;
+            for (ULONG i = 0; i < draw->count; ++i, address += bytes) {
+                ULONG index = indexValue(address, bytes);
+                if (index < lowest) {
+                    lowest = index;
+                }
+                if (index > highest) {
+                    highest = index;
+                }
             }
         }
 
