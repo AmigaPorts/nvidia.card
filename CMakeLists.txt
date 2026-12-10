@@ -82,6 +82,7 @@ target_compile_definitions(nvidia.card PRIVATE
 )
 target_compile_options(nvidia.card PRIVATE -Os -m68040 -fomit-frame-pointer
     -ffreestanding -fno-builtin -fno-common -Wall -Wextra -Werror)
+set_source_files_properties(src/gm206_card.c src/gm206_3d.c PROPERTIES COMPILE_OPTIONS -O2)
 set_property(TARGET nvidia.card APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/ldscript.lds")
 target_link_options(nvidia.card PRIVATE -m68020 -nostdlib -nostartfiles -s
     "-Wl,-T${CMAKE_CURRENT_SOURCE_DIR}/ldscript.lds"
