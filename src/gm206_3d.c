@@ -104,7 +104,7 @@ static bool validTarget(const struct Gm206Surface* s, struct Gm206Rect rect, uin
 {
     const uint64_t limit = UINT64_C(1) << 40;
     if (!s || !sequence || !rect.width || !rect.height ||
-        (s->format != GM206_A8R8G8B8 && s->format != GM206_R5G6B5) ||
+        (s->format != GM206_A8R8G8B8 && s->format != GM206_A8B8G8R8 && s->format != GM206_R5G6B5) ||
         s->address >= limit || (s->pitch >> 28) ||
         s->pitch < (unsigned)s->width * (s->format == GM206_R5G6B5 ? 2 : 4) ||
         s->bytes > limit - s->address || (uint64_t)s->pitch * s->height > s->bytes ||

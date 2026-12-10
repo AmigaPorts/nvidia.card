@@ -158,6 +158,7 @@ struct ProgramBatch {
     const struct Gm206VertexLayout* vertex_layouts;
     const struct NvidiaRasterState* raster;
     const struct Gm206MipImage* const (*mip_images)[16];
+    ULONG pendingImageWrites;
     UWORD bound_streams;
     BOOL attribute_defaults;
     ULONG used;
@@ -2670,16 +2671,17 @@ static unsigned encodeAttributes(uint32_t* words, unsigned slots, uint64_t addre
     return n;
 }
 
-static struct Gm206MipImage* createMipImageOnCard(struct Gm206Card* card, UWORD width, UWORD height, UWORD levels)
+static struct Gm206MipImage* createAlignedMipImage(struct Gm206Card* card, UWORD width, UWORD height, UWORD levels, ULONG alignment)
 {
     if (!card || !card->gr_ready || !card->ce_ready) {
         return NULL;
     }
 
+    const ULONG paddingLimit = alignment - 1;
     struct BoardInfo* board = card->board;
     struct Gm206MipLayout layout;
     if (!layoutGm206MipChain(width, height, levels, &layout) ||
-        layout.bytes + 511 > board->MemorySize || !board->AllocCardMem || !board->FreeCardMem) {
+        layout.bytes + paddingLimit > board->MemorySize || !board->AllocCardMem || !board->FreeCardMem) {
         return NULL;
     }
 
@@ -2688,20 +2690,20 @@ static struct Gm206MipImage* createMipImageOnCard(struct Gm206Card* card, UWORD 
     if (!image) {
         return NULL;
     }
-    image->storage = board->AllocCardMem(board, layout.bytes + 511, FALSE, FALSE, 0, NULL, RGBFB_NONE);
+    image->storage = board->AllocCardMem(board, layout.bytes + paddingLimit, FALSE, FALSE, 0, NULL, RGBFB_NONE);
     if (!image->storage) {
         FreeVec(image);
         return NULL;
     }
     ULONG offset = (ULONG)image->storage - (ULONG)board->MemoryBase;
-    if (offset > board->MemorySize - layout.bytes - 511) {
+    if (offset > board->MemorySize - layout.bytes - paddingLimit) {
         board->FreeCardMem(board, image->storage);
         FreeVec(image);
         return NULL;
     }
 
     uint64_t address = card->channel.pixels + offset;
-    unsigned padding = (512 - (address & 511)) & 511;
+    unsigned padding = (alignment - (address & paddingLimit)) & paddingLimit;
     image->address = address + padding;
     image->view.rgba = (UBYTE*)image->storage + padding;
     image->view.pitch = layout.levels[0].pitch;
@@ -2712,6 +2714,11 @@ static struct Gm206MipImage* createMipImageOnCard(struct Gm206Card* card, UWORD 
     card->mip_images = image;
     ReleaseSemaphore(&card->engine_lock);
     return image;
+}
+
+static struct Gm206MipImage* createMipImageOnCard(struct Gm206Card* card, UWORD width, UWORD height, UWORD levels)
+{
+    return createAlignedMipImage(card, width, height, levels, 512);
 }
 
 const struct NvidiaMipImage* createGm206MipImage(struct List* boards, struct BoardInfo* board,
@@ -2838,7 +2845,7 @@ static void releaseRetainedObjects(struct Gm206Card* card)
 /* Linked TIC/TSC indices are local to the descriptor pool, while the
  * compiler addresses a separate CB1 handle table in each shader stage. */
 static BOOL describeSamplerImage(struct Gm206Card* card, const struct NvidiaSampler2D* view,
-    const struct Gm206MipImage* image, struct Gm206TextureDescriptor* descriptor)
+    const struct Gm206MipImage* image, BOOL written, struct Gm206TextureDescriptor* descriptor)
 {
     uint32_t offset = (ULONG)view->rgba - (ULONG)card->board->MemoryBase;
     bool mip_filter = view->min_filter >= 0x2700 && view->min_filter <= 0x2703;
@@ -2867,7 +2874,7 @@ static BOOL describeSamplerImage(struct Gm206Card* card, const struct NvidiaSamp
         unsigned mask = (1u << levels) - 1;
         if (image->view.rgba != view->rgba || image->layout.levels[0].width != view->width ||
             image->layout.levels[0].height != view->height || image->view.pitch != view->pitch ||
-            (image->uploaded & mask) != mask) {
+            ((image->uploaded | (written ? 1UL : 0)) & mask) != mask) {
             return FALSE;
         }
         texture.address = GM206_COLOR_VA + image->address;
@@ -2896,7 +2903,7 @@ static BOOL describeSamplerImage(struct Gm206Card* card, const struct NvidiaSamp
 static BOOL describeSampler(struct Gm206Card* card, const struct NvidiaSampler2D* view,
     struct Gm206TextureDescriptor* descriptor)
 {
-    return describeSamplerImage(card, view, NULL, descriptor);
+    return describeSamplerImage(card, view, NULL, FALSE, descriptor);
 }
 
 static BOOL sameSampler(const struct NvidiaSampler2D* a, const struct NvidiaSampler2D* b)
@@ -3250,7 +3257,9 @@ static BOOL batchSamplers(struct Gm206Card* card, struct ProgramBatch* batch, co
             const struct Gm206MipImage* image = batch->mip_images ? batch->mip_images[s][i] : NULL;
             // The shared provider allocates the drawable and images separately.
             // Legacy callers may supply views within the render target itself.
-            if (!describeSamplerImage(card, view, image, &d) || (!image && samplesTarget(card, view, batch->member->draw->state))) {
+            BOOL written = (batch->pendingImageWrites & (1UL << index)) != 0;
+            if (!describeSamplerImage(card, view, image, written, &d) ||
+                (!image && samplesTarget(card, view, batch->member->draw->state))) {
                 return FALSE;
             }
             handles[i] = index;
@@ -4263,10 +4272,10 @@ static BOOL compilerPath(struct DosLibrary* DOSBase, char* escaped, struct Gm206
     return FALSE;
 }
 
-static LONG runShaderCompiler(struct DosLibrary* DOSBase, const char* command, BOOL asynchronous)
+static LONG runShaderCompiler(struct DosLibrary* DOSBase, const char* command, BOOL asynchronous, const char* logPath)
 {
     BPTR input = Open("NIL:", MODE_OLDFILE);
-    BPTR output = Open("NIL:", MODE_NEWFILE);
+    BPTR output = Open((STRPTR)(logPath ? logPath : "NIL:"), MODE_NEWFILE);
     LONG status = -1;
 
     if (input && output) {
@@ -4329,7 +4338,7 @@ static BOOL startRtgCompiler(struct ExecBase* SysBase, struct DosLibrary* DOSBas
 
     char command[sizeof(compiler->executable) + sizeof(compiler->name) + sizeof(" SERVER ")];
     shaderText(shaderText(shaderText(command, compiler->executable), " SERVER "), compiler->name);
-    if (runShaderCompiler(DOSBase, command, TRUE) != -1) {
+    if (runShaderCompiler(DOSBase, command, TRUE, NULL) != -1) {
         for (unsigned ticks = 0; ticks < 1500; ticks += 2) {
             Forbid();
             BOOL ready = FindPort((STRPTR)compiler->name) != NULL;
@@ -4368,7 +4377,7 @@ static BOOL sameCompiler(const struct Gm206Compiler* compiler, const struct Gm20
 
 static BOOL workerCompile(struct ExecBase* SysBase, struct DosLibrary* DOSBase, struct Gm206Compiler** slot,
     const char* path, const struct Gm206CompilerIdentity* identity, const char* profile, char paths[5][48],
-    const char* directory, LONG* status)
+    unsigned files, const char* directory, LONG* status)
 {
     if (*slot && (!identity->bytes || !sameCompiler(*slot, identity, path))) {
         stopRtgCompiler(SysBase, slot);
@@ -4388,7 +4397,7 @@ static BOOL workerCompile(struct ExecBase* SysBase, struct DosLibrary* DOSBase, 
         // executable once instead of waiting for an unavailable port per link.
         char probe[sizeof(compiler->executable) + sizeof(" SERVER?")];
         shaderText(shaderText(probe, path), " SERVER?");
-        LONG capability = runShaderCompiler(DOSBase, probe, FALSE);
+        LONG capability = runShaderCompiler(DOSBase, probe, FALSE, NULL);
         if (capability != RETURN_OK) {
             if (capability < 0) {
                 FreeVec(compiler);
@@ -4433,20 +4442,21 @@ static BOOL workerCompile(struct ExecBase* SysBase, struct DosLibrary* DOSBase, 
     }
 
     struct Gm206CompilerMessage request = {.message.mn_ReplyPort = reply, .message.mn_Length = sizeof(request),
-        .operation = GM206_COMPILE, .argc = 6, .args = {"gm206glslc", profile + 1}};
-    for (unsigned i = 1; i < 5; ++i) {
+        .operation = GM206_COMPILE, .argc = 2 + files, .args = {"gm206glslc", profile + 1}};
+    for (unsigned i = 1; i <= files; ++i) {
         shaderText(absolute[i], absolute[0]);
     }
-    for (unsigned i = 0; i < 5; ++i) {
-        if (!AddPart((STRPTR)absolute[i], FilePart((STRPTR)paths[i]), sizeof(absolute[i]))) {
+    for (unsigned i = 0; i <= files; ++i) {
+        STRPTR leaf = FilePart((STRPTR)paths[i < files ? i : 4]);
+        if (!AddPart((STRPTR)absolute[i], leaf, sizeof(absolute[i]))) {
             DeleteMsgPort(reply);
             return FALSE;
         }
-        if (i < 4) {
+        if (i < files) {
             request.args[i + 2] = absolute[i];
         }
     }
-    request.log_path = absolute[4];
+    request.log_path = absolute[files];
     BOOL sent = sendShaderRequest(SysBase, (*slot)->name, &request);
     if (sent) {
         WaitPort(reply);
@@ -4468,6 +4478,104 @@ static BOOL saveShader(struct DosLibrary* DOSBase, const char* path, const struc
 
     BOOL ok = Write(file, (APTR)shader->source, shader->length) == (LONG)shader->length;
     return Close(file) && ok;
+}
+
+static BOOL createShaderDirectory(struct ExecBase* SysBase, struct DosLibrary* DOSBase, char directory[32])
+{
+    char* sequence = shaderText(shaderHex(shaderText(directory, "T:RTGGL-"), (ULONG)FindTask(NULL)), "-");
+    ULONG instance = 0;
+    BPTR lock;
+
+    do {
+        shaderHex(sequence, instance++);
+        lock = CreateDir((STRPTR)directory);
+    } while (!lock && instance && IoErr() == ERROR_OBJECT_EXISTS);
+
+    if (!lock) {
+        return FALSE;
+    }
+    UnLock(lock);
+    return TRUE;
+}
+
+static LONG validateSharedGlsl(struct ExecBase* SysBase, struct Gm206Compiler** worker,
+    const struct RTG3DShaderSource* source, ULONG version, char* log, ULONG logSize)
+{
+    if (logSize && !log) {
+        return RTG3D_INVALID;
+    }
+    if (logSize) {
+        log[0] = 0;
+    }
+    if (!source || !source->source || !source->length || source->length > MAX_SHADER_BYTES) {
+        return RTG3D_INVALID;
+    }
+
+    const char* leaf;
+    switch (source->stage) {
+        case RTG3D_VERTEX_SHADER: leaf = "/shader.vert"; break;
+        case RTG3D_FRAGMENT_SHADER: leaf = "/shader.frag"; break;
+        default: return RTG3D_UNSUPPORTED;
+    }
+    const char* profile;
+    switch (version) {
+        case 100: profile = " CHECK100"; break;
+        case 300: profile = " CHECK300"; break;
+        case 310: profile = " CHECK310"; break;
+        default: return RTG3D_UNSUPPORTED;
+    }
+
+    struct DosLibrary* DOSBase = (APTR)OpenLibrary("dos.library", 37);
+    if (!DOSBase) {
+        return RTG3D_UNSUPPORTED;
+    }
+
+    char command[2 * MAX_COMPILER_PATH + 260];
+    struct Gm206CompilerIdentity identity = {0};
+    char directory[32];
+    if (!compilerPath(DOSBase, command, &identity) || !createShaderDirectory(SysBase, DOSBase, directory)) {
+        CloseLibrary((APTR)DOSBase);
+        return RTG3D_UNSUPPORTED;
+    }
+
+    char paths[5][48];
+    shaderText(shaderText(paths[0], directory), leaf);
+    shaderText(shaderText(paths[4], directory), "/compiler.log");
+    LONG status = RTG3D_UNSUPPORTED;
+
+    if (saveShader(DOSBase, paths[0], source)) {
+        LONG result;
+        if (!workerCompile(SysBase, DOSBase, worker, command, &identity, profile, paths, 1, directory, &result)) {
+            char* tail = command;
+            while (*tail) {
+                ++tail;
+            }
+            shaderText(shaderText(shaderText(tail, profile), " "), paths[0]);
+            result = runShaderCompiler(DOSBase, command, FALSE, paths[4]);
+        }
+
+        if (result == RETURN_OK) {
+            status = RTG3D_OK;
+        } else if (result == RETURN_ERROR) {
+            status = RTG3D_INVALID;
+        }
+
+        if (logSize > 1) {
+            BPTR file = Open((STRPTR)paths[4], MODE_OLDFILE);
+            if (file) {
+                ULONG available = logSize - 1;
+                LONG bytes = Read(file, log, available > MAX_SHADER_BYTES ? MAX_SHADER_BYTES : available);
+                log[bytes > 0 ? bytes : 0] = 0;
+                Close(file);
+            }
+        }
+    }
+
+    DeleteFile((STRPTR)paths[0]);
+    DeleteFile((STRPTR)paths[4]);
+    DeleteFile((STRPTR)directory);
+    CloseLibrary((APTR)DOSBase);
+    return status;
 }
 
 static ULONG shaderIdentifierLength(const char* name)
@@ -4588,18 +4696,10 @@ static LONG compileSharedGlsl(struct ExecBase* SysBase, struct Gm206Compiler** w
     }
 
     char directory[32];
-    char* sequence = shaderText(shaderHex(shaderText(directory, "T:RTGGL-"), (ULONG)FindTask(NULL)), "-");
-    ULONG instance = 0;
-    BPTR lock;
-    do {
-        shaderHex(sequence, instance++);
-        lock = CreateDir((STRPTR)directory);
-    } while (!lock && instance && IoErr() == ERROR_OBJECT_EXISTS);
-    if (!lock) {
+    if (!createShaderDirectory(SysBase, DOSBase, directory)) {
         CloseLibrary((APTR)DOSBase);
         return RTG3D_INVALID;
     }
-    UnLock(lock);
 
     static const char* const leaves[] = {"/vs.vert", "/fs.frag", "/bindings", "/program.nvgp", "/compiler.log"};
     char paths[5][48];
@@ -4611,7 +4711,7 @@ static LONG compileSharedGlsl(struct ExecBase* SysBase, struct Gm206Compiler** w
     if (saveShader(DOSBase, paths[0], stages[0]) && saveShader(DOSBase, paths[1], stages[1]) &&
         saveBindings(DOSBase, paths[2], info->attribBindings, count)) {
         LONG result;
-        if (!workerCompile(SysBase, DOSBase, worker, command, &identity, profile, paths, directory, &result)) {
+        if (!workerCompile(SysBase, DOSBase, worker, command, &identity, profile, paths, 4, directory, &result)) {
             char* tail = command;
             while (*tail) {
                 ++tail;
@@ -4620,7 +4720,7 @@ static LONG compileSharedGlsl(struct ExecBase* SysBase, struct Gm206Compiler** w
             for (unsigned i = 0; i < 4; ++i) {
                 tail = shaderText(shaderText(tail, " "), paths[i]);
             }
-            result = runShaderCompiler(DOSBase, command, FALSE);
+            result = runShaderCompiler(DOSBase, command, FALSE, NULL);
         }
         if (result == RETURN_OK) {
             status = readShaderBinary(SysBase, DOSBase, paths[3], data, bytes);
@@ -4687,6 +4787,7 @@ struct Gm206Binding {
     volatile RTG3DFence pinned;
     struct BitMap* unsafeBitmap;
     LONG unsafeLock;
+    APTR unsafeReadback;
     uint64_t tickets[ASYNC_SLOTS];
     struct MsgPort* presentPort;
     struct SignalSemaphore bitmapPin;
@@ -4696,6 +4797,7 @@ struct Gm206Binding {
     struct Gm206RtgStream* retiredStreams;
 #ifdef RTG3D_COMPILER_WORKER
     struct Gm206Compiler* compiler;
+    enum { SHADER_UNCHECKED, SHADER_UNAVAILABLE, SHADER_AVAILABLE } shaderValidation;
 #endif
     RTG3DHandle nextHandle;
     struct Gm206StagedSlices stagedSlices;
@@ -4756,6 +4858,10 @@ static LONG createRtgResource(APTR context, const struct RTG3DResourceInfo* info
 static VOID destroyRtgResource(APTR context, RTG3DHandle handle);
 static LONG uploadRtgResource(APTR context, const struct RTG3DTransfer* transfer);
 static LONG readRtgResource(APTR context, const struct RTG3DTransfer* transfer);
+static struct Gm206RtgResource* findRtgResource(struct Gm206Binding* binding, RTG3DHandle handle);
+static LONG prepareRtgTarget(struct Gm206Binding* binding, const struct RTG3DTarget* target,
+    struct Gm206Surface* surface, struct Gm206RtgResource** image, BOOL prepare);
+static void recordRtgTargetWrite(struct Gm206RtgResource* resource);
 static void releaseRtgObjects(struct Gm206Binding* binding);
 static LONG submitRtgDraws(struct Gm206Binding* binding, const struct RTG3DCommand* commands,
     ULONG count, RTG3DFence* fence, BOOL clearDepth);
@@ -4993,6 +5099,9 @@ static void disposeBinding(struct Gm206Binding* binding)
     if (binding->unsafeBitmap) {
         p96UnlockBitMap(binding->unsafeBitmap, binding->unsafeLock);
     }
+    if (binding->unsafeReadback) {
+        card->board->FreeCardMem(card->board, binding->unsafeReadback);
+    }
 
     releaseRtgObjects(binding);
     if (binding->depthStorage) {
@@ -5054,16 +5163,28 @@ static VOID closeBinding(APTR context)
 
 static LONG capsBinding(APTR context, struct RTG3DCaps* caps)
 {
-    (void)context;
     if (!caps || caps->size < sizeof(*caps)) {
         return RTG3D_INVALID;
     }
 
     static const struct RTG3DCaps available = {.size = sizeof(*caps),
-        .features = RTG3D_CAP_DEPTH_STENCIL | RTG3D_CAP_DEPTH_BIAS,
+        .features = RTG3D_CAP_DEPTH_STENCIL | RTG3D_CAP_DEPTH_BIAS |
+            RTG3D_CAP_DRAWABLE_READBACK | RTG3D_CAP_IMAGE_TARGET,
         .maxImageWidth = 2048, .maxImageHeight = 4096, .maxVertexAttributes = 16,
         .maxTextureUnits = 16, .maxColorAttachments = 1};
     *caps = available;
+
+    struct Gm206Binding* binding = context;
+    if (binding->shaderValidation == SHADER_UNCHECKED) {
+        // Earlier compiler builds link pairs but do not validate a lone stage.
+        static const char probe[] = "#version 100\nvoid main() { gl_Position = vec4(0.0); }\n";
+        const struct RTG3DShaderSource source = {RTG3D_VERTEX_SHADER, sizeof(probe) - 1, probe};
+        LONG status = validateSharedGlsl(binding->card->exec, &binding->compiler, &source, 100, NULL, 0);
+        binding->shaderValidation = status == RTG3D_OK ? SHADER_AVAILABLE : SHADER_UNAVAILABLE;
+    }
+    if (binding->shaderValidation == SHADER_AVAILABLE) {
+        caps->features |= RTG3D_CAP_SHADER_VALIDATION;
+    }
     return RTG3D_OK;
 }
 
@@ -5142,10 +5263,11 @@ static BOOL validRect(const struct RTG3DRect* rect, ULONG width, ULONG height)
 enum { CLEAR_COLOR = 0x4000, CLEAR_DEPTH = 0x0100, CLEAR_STENCIL = 0x0400 };
 
 static BOOL appendRtgClear(struct Gm206DrawBatch* packet, const struct Gm206Surface* drawable,
-    const struct RTG3DClear* clear, struct Gm206GrState* state)
+    const struct RTG3DClear* clear, struct Gm206GrState* state, BOOL image)
 {
     const struct RTG3DRect* r = &clear->rect;
-    struct Gm206Rect rect = {r->x, drawable->height - r->y - r->height, r->width, r->height};
+    struct Gm206Rect rect = {r->x, image ? r->y : drawable->height - r->y - (LONG)r->height,
+        r->width, r->height};
     uint32_t color[4];
     for (unsigned j = 0; j < 4; ++j) {
         color[j] = floatBits(clear->color[j]);
@@ -5160,6 +5282,43 @@ static BOOL appendRtgClear(struct Gm206DrawBatch* packet, const struct Gm206Surf
     return appendGm206Clear(packet, drawable, rect, state, color);
 }
 
+static BOOL appendRtgImageBarrier(struct Gm206DrawBatch* packet)
+{
+    // NVB197 WAIT_FOR_IDLE and ROP_MINI_CACHE make prior writes visible
+    // before texture invalidation in a later draw in the same packet.
+    if (packet->used > packet->capacity || packet->capacity - packet->used < 4) {
+        return FALSE;
+    }
+
+    packet->words[packet->used++] = 0x20010044;
+    packet->words[packet->used++] = 0;
+    packet->words[packet->used++] = 0x200100b5;
+    packet->words[packet->used++] = 1;
+    return TRUE;
+}
+
+static LONG appendRtgTargetClear(struct Gm206Binding* binding, struct Gm206DrawBatch* packet,
+    const struct RTG3DClear* clear, struct Gm206GrState* state, BOOL before, struct Gm206RtgResource** image)
+{
+    *image = NULL;
+    if (!clear->target) {
+        return appendRtgClear(packet, &binding->drawable, clear, state, FALSE) ? RTG3D_OK : RTG3D_UNSUPPORTED;
+    }
+
+    struct Gm206Surface plane;
+    LONG status = prepareRtgTarget(binding, clear->target, &plane, image, FALSE);
+    if (status != RTG3D_OK) {
+        return status;
+    }
+
+    struct Gm206GrState imageState = {0};
+    if (*image && before && !appendRtgImageBarrier(packet)) {
+        return RTG3D_UNSUPPORTED;
+    }
+    return appendRtgClear(packet, &plane, clear, *image ? &imageState : state, *image != NULL) ?
+        RTG3D_OK : RTG3D_UNSUPPORTED;
+}
+
 static LONG submitBinding(APTR context, const struct RTG3DCommand* commands, ULONG count, RTG3DFence* fence)
 {
     struct Gm206Binding* binding = context;
@@ -5167,14 +5326,23 @@ static LONG submitBinding(APTR context, const struct RTG3DCommand* commands, ULO
     if (!commands || !count || !fence) {
         return RTG3D_INVALID;
     }
-    BOOL depth = FALSE, draws = FALSE;
+    BOOL depth = FALSE, draws = FALSE, namedClear = FALSE;
     for (unsigned i = 0; i < count; ++i) {
         if (commands[i].size < sizeof(*commands)) {
             return RTG3D_UNSUPPORTED;
         }
         if (commands[i].kind == RTG3D_DRAW) {
-            if (commands[i].data.draw.count > VERTEX_BYTES / 2) {
+            const struct RTG3DDraw* draw = &commands[i].data.draw;
+            if (draw->count > VERTEX_BYTES / 2) {
                 return RTG3D_INVALID;
+            }
+            if (draw->target) {
+                struct Gm206Surface plane;
+                struct Gm206RtgResource* image;
+                LONG status = prepareRtgTarget(binding, draw->target, &plane, &image, TRUE);
+                if (status != RTG3D_OK) {
+                    return status;
+                }
             }
             draws = TRUE;
             continue;
@@ -5184,9 +5352,26 @@ static LONG submitBinding(APTR context, const struct RTG3DCommand* commands, ULO
         }
 
         const struct RTG3DClear* clear = &commands[i].data.clear;
-        if (clear->target || !clear->mask || (clear->mask & ~(CLEAR_COLOR | CLEAR_DEPTH | CLEAR_STENCIL)) ||
-            clear->colorWriteMask > 15 ||
-            !validRect(&clear->rect, drawable->width, drawable->height)) {
+        if (!clear->mask || (clear->mask & ~(CLEAR_COLOR | CLEAR_DEPTH | CLEAR_STENCIL)) ||
+            clear->colorWriteMask > 15) {
+            return RTG3D_INVALID;
+        }
+
+        struct Gm206Surface plane;
+        const struct Gm206Surface* surface = drawable;
+        if (clear->target) {
+            struct Gm206RtgResource* image;
+            LONG status = prepareRtgTarget(binding, clear->target, &plane, &image, TRUE);
+            if (status != RTG3D_OK) {
+                return status;
+            }
+            if (image && clear->mask != CLEAR_COLOR) {
+                return RTG3D_UNSUPPORTED;
+            }
+            namedClear |= image != NULL;
+            surface = &plane;
+        }
+        if (!validRect(&clear->rect, surface->width, surface->height)) {
             return RTG3D_INVALID;
         }
         depth |= (clear->mask & (CLEAR_DEPTH | CLEAR_STENCIL)) != 0;
@@ -5208,21 +5393,28 @@ static LONG submitBinding(APTR context, const struct RTG3DCommand* commands, ULO
     LONG result = beginBindingPacket(binding, &slot, &packet);
     if (result == RTG3D_OK) {
         for (unsigned i = 0; i < count && result == RTG3D_OK; ++i) {
-            if (!appendRtgClear(&packet, drawable, &commands[i].data.clear, &state)) {
-                result = RTG3D_UNSUPPORTED;
-            }
+            struct Gm206RtgResource* image;
+            result = appendRtgTargetClear(binding, &packet, &commands[i].data.clear, &state, i != 0, &image);
         }
         if (result == RTG3D_OK) {
             result = finishQueuedGm206DrawBatch(&packet) ? publishBindingPacket(binding, slot, &packet, 0, fence) :
                 RTG3D_UNSUPPORTED;
+            if (result == RTG3D_OK && namedClear) {
+                for (ULONG i = 0; i < count; ++i) {
+                    const struct RTG3DClear* clear = &commands[i].data.clear;
+                    if (clear->target && clear->target->colorCount && clear->colorWriteMask) {
+                        recordRtgTargetWrite(findRtgResource(binding, clear->target->colors[0]));
+                    }
+                }
+            }
         }
     }
     ReleaseSemaphore(&card->engine_lock);
     return result;
 }
 
-static LONG queuePresent(struct Gm206Binding* binding, const struct RTG3DPresentInfo* info,
-    const struct Gm206Surface* dest, RTG3DFence* fence)
+static LONG queueDrawableStore(struct Gm206Binding* binding, const struct RTG3DPresentInfo* info,
+    const struct Gm206Surface* dest, const struct Gm206Surface* source, RTG3DFence* fence)
 {
     struct Gm206Card* card = binding->card;
     struct ExecBase* SysBase = card->exec;
@@ -5239,7 +5431,7 @@ static LONG queuePresent(struct Gm206Binding* binding, const struct RTG3DPresent
         uint32_t stride = ASYNC_SLOTS * 16;
         uint32_t offset = asyncFenceOffset(slot);
 
-        packet.used = encodeGm206QueuedStoreRect(dest, &binding->drawable, rect, info->destX, info->destY,
+        packet.used = encodeGm206QueuedStoreRect(dest, source, rect, info->destX, info->destY,
             packet.fence + stride, packet.fence + 2 * stride, packet.fence, packet.sequence,
             packet.words, packet.capacity);
         if (packet.used) {
@@ -5280,7 +5472,7 @@ static LONG lockPresent(struct Gm206Binding* binding, const struct RTG3DPresentI
         width <= linear.width && (uint64_t)linear.pitch * height <= linear.bytes) {
         linear.width = width;
         linear.bytes = (uint64_t)linear.pitch * height;
-        result = queuePresent(binding, info, &linear, fence);
+        result = queueDrawableStore(binding, info, &linear, &binding->drawable, fence);
         if (result == RTG3D_OK) {
             *bitmapLock = lock;
             return result;
@@ -5401,10 +5593,18 @@ static LONG presentBinding(APTR context, const struct RTG3DPresentInfo* info, RT
     return result;
 }
 
-static const struct RTG3DOperations gm206ProviderOps = {
-    sizeof(gm206ProviderOps), RTG3D_ABI_VERSION, openBinding, closeBinding, capsBinding,
-    createRtgResource, destroyRtgResource, uploadRtgResource, readRtgResource,
-    createRtgProgram, destroyRtgProgram, reflectRtgProgram, submitBinding, pollBinding, waitBinding, presentBinding
+static LONG validateBindingShader(APTR context, const struct RTG3DShaderSource* source, ULONG version,
+    char* log, ULONG logSize)
+{
+    struct Gm206Binding* binding = context;
+    return validateSharedGlsl(binding->card->exec, &binding->compiler, source, version, log, logSize);
+}
+
+static const struct RTG3DShaderOperations gm206ProviderOps = {
+    {sizeof(gm206ProviderOps), RTG3D_ABI_VERSION, openBinding, closeBinding, capsBinding,
+        createRtgResource, destroyRtgResource, uploadRtgResource, readRtgResource,
+        createRtgProgram, destroyRtgProgram, reflectRtgProgram, submitBinding, pollBinding, waitBinding, presentBinding},
+    validateBindingShader
 };
 
 static void registerGm206Provider(struct Gm206Card* card)
@@ -5421,7 +5621,7 @@ static void registerGm206Provider(struct Gm206Card* card)
     }
 
     card->provider = (struct RTG3DProvider){sizeof(card->provider), RTG3D_ABI_VERSION,
-        (CONST_STRPTR)"nvidia.card", board->MemoryBase, card, &gm206ProviderOps, board->BoardNum};
+        (CONST_STRPTR)"nvidia.card", board->MemoryBase, card, &gm206ProviderOps.base, board->BoardNum};
     if (RTG3DRegisterProvider(&card->provider) == RTG3D_OK) {
         card->registry = RTG3DBase;
     } else {
@@ -5457,6 +5657,7 @@ struct Gm206RtgResource {
     struct Gm206RtgStream* stream;
     ULONG byteSize;
     ULONG stagedVertexBytes;
+    BOOL gpuOwnsLevelZero;
     ULONG levels[sizeof(((struct Gm206MipLayout*)0)->levels) / sizeof(struct Gm206MipLevel)];
     UBYTE bytes[];
 };
@@ -5771,6 +5972,97 @@ static VOID destroyRtgResource(APTR context, RTG3DHandle handle)
     }
 }
 
+static void describeRtgImage(const struct Gm206MipImage* image, struct Gm206Surface* surface)
+{
+    const struct Gm206MipLevel* mip = &image->layout.levels[0];
+    *surface = (struct Gm206Surface){.address = GM206_COLOR_VA + image->address,
+        .bytes = image->layout.bytes, .pitch = mip->pitch, .width = mip->width, .height = mip->height,
+        .format = GM206_A8B8G8R8};
+}
+
+static LONG alignRtgImageForDrawing(struct Gm206Binding* binding, struct Gm206RtgResource* resource)
+{
+    struct Gm206Card* card = binding->card;
+    struct Gm206MipImage* old = resource->image;
+    const struct Gm206MipLevel* mip = &old->layout.levels[0];
+    struct Gm206MipImage* image = createAlignedMipImage(card, mip->width, mip->height, 1, 4096);
+    if (!image) {
+        return RTG3D_NO_MEMORY;
+    }
+
+    LONG status = RTG3D_OK;
+    if (old->uploaded & 1) {
+        struct ExecBase* SysBase = card->exec;
+        uint32_t address;
+        ULONG pitch = mip->width * 4;
+        ULONG size = pitch * mip->height;
+        APTR storage = allocateProgramMemory(card, size, &address);
+        if (!storage) {
+            deleteMipImageOnCard(card, &image->view);
+            return RTG3D_NO_MEMORY;
+        }
+
+        UBYTE* stage = card->bar1 + address;
+        CopyMem(resource->bytes, stage, size);
+        lockSynchronous(card);
+        BOOL uploaded = !card->async.count && uploadMipLevel(card, image, 0, stage, pitch);
+        ReleaseSemaphore(&card->engine_lock);
+        card->board->FreeCardMem(card->board, storage);
+        if (!uploaded) {
+            status = RTG3D_DEVICE_LOST;
+        }
+    }
+
+    if (status == RTG3D_OK) {
+        resource->image = image;
+        deleteMipImageOnCard(card, &old->view);
+    } else {
+        deleteMipImageOnCard(card, &image->view);
+    }
+    return status;
+}
+
+static LONG prepareRtgTarget(struct Gm206Binding* binding, const struct RTG3DTarget* target,
+    struct Gm206Surface* surface, struct Gm206RtgResource** image, BOOL prepare)
+{
+    *image = NULL;
+    if (!target || (!target->colorCount && !target->depthStencil)) {
+        *surface = binding->drawable;
+        return RTG3D_OK;
+    }
+    if (target->colorCount != 1 || target->depthStencil || !target->colors) {
+        return RTG3D_UNSUPPORTED;
+    }
+
+    struct Gm206RtgResource* resource = findRtgResource(binding, target->colors[0]);
+    if (!resource || !resource->image) {
+        return RTG3D_INVALID;
+    }
+    const struct Gm206MipLevel* mip = &resource->image->layout.levels[0];
+    if (resource->image->layout.count != 1 || mip->width > 2048 || mip->height > 4096) {
+        return RTG3D_UNSUPPORTED;
+    }
+    if (resource->image->address & 4095) {
+        LONG status = prepare ? alignRtgImageForDrawing(binding, resource) : RTG3D_UNSUPPORTED;
+        if (status != RTG3D_OK) {
+            return status;
+        }
+    }
+
+    describeRtgImage(resource->image, surface);
+    *image = resource;
+    return RTG3D_OK;
+}
+
+static void recordRtgTargetWrite(struct Gm206RtgResource* resource)
+{
+    resource->gpuOwnsLevelZero = TRUE;
+    resource->image->uploaded |= 1;
+}
+
+static LONG readColorPlane(struct Gm206Binding* binding, const struct Gm206Surface* surface,
+    const struct RTG3DTransfer* transfer, BOOL image);
+
 static BOOL validImageTransfer(const struct Gm206MipLevel* mip, const struct RTG3DTransfer* transfer)
 {
     ULONG bytes = 4 * transfer->width;
@@ -5810,9 +6102,26 @@ static __attribute__((noinline)) LONG transferRtgImage(struct Gm206Binding* bind
     ULONG size = pitch * mip->height;
     ULONG bytes = transfer->width * 4;
     UBYTE* shadow = resource->bytes + resource->levels[transfer->level];
+    BOOL whole = transfer->width == mip->width && transfer->height == mip->height;
     if (!upload) {
+        if (resource->gpuOwnsLevelZero) {
+            struct Gm206Surface surface;
+            describeRtgImage(image, &surface);
+            return readColorPlane(binding, &surface, transfer, TRUE);
+        }
         transferRows(SysBase, shadow + offset, transfer->data, pitch, transfer->rowBytes, bytes, transfer->height);
         return RTG3D_OK;
+    }
+
+    if (!whole && resource->gpuOwnsLevelZero) {
+        struct Gm206Surface surface;
+        describeRtgImage(image, &surface);
+        const struct RTG3DTransfer previous = {.size = sizeof(previous), .width = mip->width,
+            .height = mip->height, .rowBytes = pitch, .byteCount = size, .data = shadow};
+        LONG status = readColorPlane(binding, &surface, &previous, TRUE);
+        if (status != RTG3D_OK) {
+            return status;
+        }
     }
 
     uint32_t address;
@@ -5822,7 +6131,7 @@ static __attribute__((noinline)) LONG transferRtgImage(struct Gm206Binding* bind
     }
 
     UBYTE* stage = card->bar1 + address;
-    if (transfer->width != mip->width || transfer->height != mip->height) {
+    if (!whole) {
         CopyMem(shadow, stage, size);
     }
     transferRows(SysBase, transfer->data, stage + offset, transfer->rowBytes, pitch, bytes, transfer->height);
@@ -5837,6 +6146,7 @@ static __attribute__((noinline)) LONG transferRtgImage(struct Gm206Binding* bind
     }
 
     transferRows(SysBase, transfer->data, shadow + offset, transfer->rowBytes, pitch, bytes, transfer->height);
+    resource->gpuOwnsLevelZero = FALSE;
     return RTG3D_OK;
 }
 
@@ -5880,8 +6190,95 @@ static LONG uploadRtgResource(APTR context, const struct RTG3DTransfer* transfer
     return transferRtgResource(context, transfer, TRUE);
 }
 
+static LONG readColorPlane(struct Gm206Binding* binding, const struct Gm206Surface* drawable,
+    const struct RTG3DTransfer* transfer, BOOL image)
+{
+    const struct RTG3DRect rect = {transfer->x, transfer->y, transfer->width, transfer->height};
+    if (!transfer->data || transfer->offset || transfer->level ||
+        !validRect(&rect, drawable->width, drawable->height)) {
+        return RTG3D_INVALID;
+    }
+
+    ULONG rowBytes = rect.width * 4;
+    if (transfer->rowBytes < rowBytes || transfer->byteCount < rowBytes ||
+        rect.height - 1 > (transfer->byteCount - rowBytes) / transfer->rowBytes) {
+        return RTG3D_INVALID;
+    }
+
+    struct Gm206Card* card = binding->card;
+    struct ExecBase* SysBase = card->exec;
+    if (binding->unsafeReadback || card->async.failed) {
+        return RTG3D_DEVICE_LOST;
+    }
+
+    unsigned cpp = drawable->format == GM206_R5G6B5 ? 2 : 4;
+    struct Gm206Surface linear = {.width = rect.width, .height = rect.height, .format = drawable->format};
+    APTR storage = allocateBindingPlane(card, rect.width, rect.height, cpp,
+        &linear.pitch, &linear.address, &linear.bytes);
+    if (!storage) {
+        return RTG3D_NO_MEMORY;
+    }
+
+    const struct RTG3DPresentInfo copy = {.size = sizeof(copy),
+        .sourceRect = {rect.x, image ? rect.y : drawable->height - rect.y - (LONG)rect.height, rect.width, rect.height},
+        .after = binding->issued};
+    RTG3DFence fence;
+    LONG result = queueDrawableStore(binding, &copy, &linear, drawable, &fence);
+    if (result == RTG3D_BUSY) {
+        lockSynchronous(card);
+        ReleaseSemaphore(&card->engine_lock);
+        result = queueDrawableStore(binding, &copy, &linear, drawable, &fence);
+    }
+    if (result == RTG3D_OK) {
+        result = waitBinding(binding, fence);
+    }
+    if (result == RTG3D_OK) {
+        const volatile UBYTE* start = card->bar1 + linear.address;
+        for (ULONG row = 0; row < rect.height; ++row) {
+            ULONG sourceRow = image ? row : rect.height - 1 - row;
+            const volatile UBYTE* source = start + sourceRow * linear.pitch;
+            UBYTE* output = (UBYTE*)transfer->data + row * transfer->rowBytes;
+
+            for (ULONG col = 0; col < rect.width; ++col, source += cpp, output += 4) {
+                if (cpp == 4) {
+                    output[0] = source[image ? 0 : 2];
+                    output[1] = source[1];
+                    output[2] = source[image ? 2 : 0];
+                    output[3] = source[3];
+                } else {
+                    unsigned pixel = (unsigned)source[1] << 8 | source[0];
+                    unsigned red = (pixel >> 11) & 31;
+                    unsigned green = (pixel >> 5) & 63;
+                    unsigned blue = pixel & 31;
+                    output[0] = (red << 3) | (red >> 2);
+                    output[1] = (green << 2) | (green >> 4);
+                    output[2] = (blue << 3) | (blue >> 2);
+                    output[3] = 255;
+                }
+            }
+        }
+    }
+
+    // Keep an unresolved readback pinned through the same deferred teardown
+    // as a bitmap with a pending presentation.
+    ObtainSemaphore(&card->engine_lock);
+    BOOL safe = result != RTG3D_DEVICE_LOST || !card->async.count;
+    if (!safe) {
+        binding->unsafeReadback = storage;
+    }
+    ReleaseSemaphore(&card->engine_lock);
+    if (safe) {
+        card->board->FreeCardMem(card->board, storage);
+    }
+    return result;
+}
+
 static LONG readRtgResource(APTR context, const struct RTG3DTransfer* transfer)
 {
+    if (transfer && transfer->size >= sizeof(*transfer) && transfer->resource == RTG3D_DEFAULT_DRAWABLE) {
+        struct Gm206Binding* binding = context;
+        return readColorPlane(binding, &binding->drawable, transfer, FALSE);
+    }
     return transferRtgResource(context, transfer, FALSE);
 }
 
@@ -5899,6 +6296,11 @@ static void releaseRtgObjects(struct Gm206Binding* binding)
 
 struct Gm206RtgDraw {
     struct G84RenderState target;
+    struct Gm206Surface imagePlane;
+    const struct Gm206Surface* plane;
+    struct Gm206RtgResource* colorImage;
+    ULONG pendingImageWrites;
+    BOOL needsTextureBarrier;
     struct Gm206GrState raster;
     struct Gm206Rect clip;
     struct NvidiaProgramDraw draw;
@@ -5911,7 +6313,7 @@ struct Gm206RtgDraw {
     struct Gm206IndexSource indices;
 };
 
-void configureRtgViewport(const struct RTG3DRasterState* state, ULONG height, FLOAT* scale, FLOAT* translate);
+void configureRtgViewport(const struct RTG3DRasterState* state, ULONG height, BOOL image, FLOAT* scale, FLOAT* translate);
 
 static inline __attribute__((always_inline)) void copyUniformVectors(struct ExecBase* SysBase,
     ULONG* dest, const UBYTE* source, ULONG vectors, unsigned components)
@@ -5939,8 +6341,11 @@ static inline __attribute__((always_inline)) void copyUniformVectors(struct Exec
 }
 
 static BOOL packRtgUniforms(struct Gm206Binding* binding, struct Gm206RtgProgram* program,
-    const struct RTG3DBindings* bindings, struct Gm206RtgDraw* prepared)
+    const struct RTG3DBindings* bindings, struct Gm206RtgDraw* prepared,
+    struct Gm206RtgResource* const* written, ULONG writtenCount)
 {
+    prepared->pendingImageWrites = 0;
+    prepared->needsTextureBarrier = FALSE;
     struct ExecBase* SysBase = binding->card->exec;
     ULONG vertexBytes = program->program.vertex.uniform_bytes;
     ULONG fragmentBytes = program->program.fragment.uniform_bytes;
@@ -6010,11 +6415,24 @@ static BOOL packRtgUniforms(struct Gm206Binding* binding, struct Gm206RtgProgram
         for (unsigned i = 0; i < counts[s]; ++i) {
             const struct RTG3DTextureBinding* sampler = units[samplerUnits[s][i]];
             struct Gm206RtgResource* resource = sampler ? findRtgResource(binding, sampler->image) : NULL;
-            if (!resource || !resource->image || !(resource->image->uploaded & 1)) {
+            if (!resource || !resource->image || resource == prepared->colorImage) {
                 return FALSE;
             }
 
+            ULONG slot = 0;
+            while (slot < writtenCount && written[slot] != resource) {
+                ++slot;
+            }
+            BOOL queuedWrite = slot != writtenCount;
+            prepared->needsTextureBarrier |= queuedWrite || resource->gpuOwnsLevelZero;
             const struct Gm206MipImage* image = resource->image;
+            if (!(image->uploaded & 1)) {
+                if (!queuedWrite) {
+                    return FALSE;
+                }
+                prepared->pendingImageWrites |= 1UL << (16 * s + i);
+            }
+
             prepared->images[s][i] = image;
             prepared->textures[s][i] = (struct NvidiaSampler2D){image->view.rgba, image->view.pitch,
                 image->layout.levels[0].width, image->layout.levels[0].height,
@@ -6241,8 +6659,7 @@ static unsigned clipCoordinate(int64_t value, unsigned limit)
     return value <= 0 ? 0 : (uint64_t)value >= limit ? limit : value;
 }
 
-static BOOL prepareRtgRaster(struct Gm206Binding* binding, const struct RTG3DRasterState* raster,
-    struct Gm206RtgDraw* prepared)
+static BOOL prepareRtgRaster(const struct RTG3DRasterState* raster, struct Gm206RtgDraw* prepared)
 {
     if (!raster || raster->size < sizeof(*raster) || raster->colorWriteMask > 15 ||
         (raster->flags & ~(RTG3D_RASTER_SCISSOR | RTG3D_RASTER_CULL | RTG3D_RASTER_BLEND |
@@ -6253,9 +6670,14 @@ static BOOL prepareRtgRaster(struct Gm206Binding* binding, const struct RTG3DRas
         return FALSE;
     }
 
+    BOOL image = prepared->colorImage != NULL;
+    if (image && (raster->flags & (RTG3D_RASTER_DEPTH_TEST | RTG3D_RASTER_DEPTH_WRITE | RTG3D_RASTER_STENCIL))) {
+        return FALSE;
+    }
+
     const struct RTG3DRect* viewport = &raster->viewport;
     const struct RTG3DRect* scissor = &raster->scissor;
-    const struct Gm206Surface* drawable = &binding->drawable;
+    const struct Gm206Surface* drawable = prepared->plane;
     unsigned left = 0, right = drawable->width, top = drawable->height, bottom = 0;
     if (raster->flags & RTG3D_RASTER_SCISSOR) {
         left = clipCoordinate(scissor->x, drawable->width);
@@ -6268,10 +6690,10 @@ static BOOL prepareRtgRaster(struct Gm206Binding* binding, const struct RTG3DRas
         return TRUE;
     }
 
-    prepared->clip = (struct Gm206Rect){left, drawable->height - top, right - left, top - bottom};
+    prepared->clip = (struct Gm206Rect){left, image ? bottom : drawable->height - top, right - left, top - bottom};
     prepared->target = (struct G84RenderState){0};
     struct G84DrawTarget* target = &prepared->target.target;
-    configureRtgViewport(raster, drawable->height, target->scale, target->translate);
+    configureRtgViewport(raster, drawable->height, image, target->scale, target->translate);
 
     struct Gm206GrState* state = &prepared->raster;
     *state = (struct Gm206GrState){0};
@@ -6309,12 +6731,16 @@ static BOOL prepareRtgRaster(struct Gm206Binding* binding, const struct RTG3DRas
     }
     state->raster_face = TRUE;
     state->front_face = raster->frontFace ? raster->frontFace : 0x901;
+    if (image) {
+        state->front_face ^= 1;
+    }
     state->cull_face = (raster->flags & RTG3D_RASTER_CULL) ? raster->cullFace : 0;
     return TRUE;
 }
 
 static LONG prepareRtgDraw(struct Gm206Binding* binding, const struct RTG3DDraw* draw,
-    struct Gm206RtgDraw* prepared, BOOL mayAllocate, struct Gm206IndexBounds* indexBounds)
+    struct Gm206RtgDraw* prepared, BOOL mayAllocate, struct Gm206IndexBounds* indexBounds,
+    struct Gm206RtgResource* const* written, ULONG writtenCount)
 {
     prepared->command.draw = NULL;
     const struct RTG3DBindings* bindings = draw->bindings;
@@ -6324,12 +6750,21 @@ static LONG prepareRtgDraw(struct Gm206Binding* binding, const struct RTG3DDraw*
         (bindings->textureCount && !bindings->textures) || draw->count > VERTEX_BYTES / 2 || draw->primitive > 6) {
         return RTG3D_INVALID;
     }
-    if (draw->instanceCount != 1 || bindings->storageCount ||
-        (draw->target && (draw->target->colorCount || draw->target->depthStencil))) {
+    if (draw->instanceCount != 1 || bindings->storageCount) {
         return RTG3D_UNSUPPORTED;
     }
 
-    if (!prepareRtgRaster(binding, draw->raster, prepared)) {
+    prepared->plane = &binding->drawable;
+    prepared->colorImage = NULL;
+    if (draw->target) {
+        LONG status = prepareRtgTarget(binding, draw->target, &prepared->imagePlane, &prepared->colorImage, FALSE);
+        if (status != RTG3D_OK) {
+            return status;
+        }
+        prepared->plane = &prepared->imagePlane;
+    }
+
+    if (!prepareRtgRaster(draw->raster, prepared)) {
         return RTG3D_UNSUPPORTED;
     }
     if (!draw->count || !prepared->clip.width || !prepared->clip.height) {
@@ -6348,7 +6783,7 @@ static LONG prepareRtgDraw(struct Gm206Binding* binding, const struct RTG3DDraw*
         .state = &prepared->target, .program = program->native, .primitive = draw->primitive,
     };
     prepared->command = (struct NvidiaProgramBatchDraw){.draw = &prepared->draw};
-    if (!packRtgUniforms(binding, program, bindings, prepared)) {
+    if (!packRtgUniforms(binding, program, bindings, prepared, written, writtenCount)) {
         return RTG3D_INVALID;
     }
 
@@ -6438,6 +6873,8 @@ static LONG submitRtgDraws(struct Gm206Binding* binding, const struct RTG3DComma
     struct ProgramBatch batch = {.bytes = card->async.slot_bytes};
     struct Gm206DrawTarget target = {0};
     struct Gm206IndexBounds indexBounds = {0};
+    struct Gm206RtgResource* written[GM206_RTG_DRAW_BATCH_MAX];
+    ULONG writtenCount = 0;
     unsigned slot = 0;
     BOOL locked = FALSE;
     LONG status = RTG3D_OK;
@@ -6448,7 +6885,8 @@ static LONG submitRtgDraws(struct Gm206Binding* binding, const struct RTG3DComma
         if (!clear) {
             // Allocations can reenter card drawing. After taking a staging slot
             // prepare the remaining draws without calling Picasso96 allocation.
-            status = prepareRtgDraw(binding, &commands[i].data.draw, &prepared, !locked, count > 1 ? &indexBounds : NULL);
+            status = prepareRtgDraw(binding, &commands[i].data.draw, &prepared, !locked,
+                count > 1 ? &indexBounds : NULL, written, writtenCount);
             if (status != RTG3D_OK || !prepared.command.draw) {
                 continue;
             }
@@ -6481,8 +6919,11 @@ static LONG submitRtgDraws(struct Gm206Binding* binding, const struct RTG3DComma
         }
 
         if (clear) {
-            if (!appendRtgClear(&batch.push, &binding->drawable, &commands[i].data.clear, &clearState)) {
-                status = RTG3D_UNSUPPORTED;
+            const struct RTG3DClear* command = &commands[i].data.clear;
+            struct Gm206RtgResource* image;
+            status = appendRtgTargetClear(binding, &batch.push, command, &clearState, i != 0, &image);
+            if (status == RTG3D_OK && image && command->colorWriteMask) {
+                written[writtenCount++] = image;
             }
             continue;
         }
@@ -6492,8 +6933,12 @@ static LONG submitRtgDraws(struct Gm206Binding* binding, const struct RTG3DComma
         batch.source_indices = prepared.indices.values ? &prepared.indices : NULL;
         batch.vertex_layouts = prepared.layouts;
         batch.mip_images = prepared.images;
-        if (!appendProgram(card, &batch, &binding->drawable, prepared.clip, &prepared.raster)) {
+        batch.pendingImageWrites = prepared.pendingImageWrites;
+        if (((prepared.needsTextureBarrier || (prepared.colorImage && i)) && !appendRtgImageBarrier(&batch.push)) ||
+            !appendProgram(card, &batch, prepared.plane, prepared.clip, &prepared.raster)) {
             status = RTG3D_UNSUPPORTED;
+        } else if (prepared.colorImage && prepared.raster.channels) {
+            written[writtenCount++] = prepared.colorImage;
         }
     }
 
@@ -6501,6 +6946,11 @@ static LONG submitRtgDraws(struct Gm206Binding* binding, const struct RTG3DComma
     if (status == RTG3D_OK) {
         if (locked) {
             status = finishRtgDraws(binding, &batch, slot, fence);
+            if (status == RTG3D_OK) {
+                for (ULONG i = 0; i < writtenCount; ++i) {
+                    recordRtgTargetWrite(written[i]);
+                }
+            }
         } else {
             *fence = binding->issued;
         }
