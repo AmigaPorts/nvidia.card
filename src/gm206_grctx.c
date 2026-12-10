@@ -9,10 +9,11 @@
 enum {
     PAGE = 4096,
     QUEUE_PAGES = 4 + GM206_GR_PUSH_PAGES,
+    UPLOAD_PAGES = 4 + GM206_CE_PUSH_PAGES + GM206_UPLOAD_SLOTS,
     GOLDEN_PREFIX = 0x80000,
     POOL_BYTES = 0x20000,
     BUNDLE_BYTES = 0x3000,
-    SCRATCH_BYTES = 0x40000,
+    SCRATCH_BYTES = 0x41000,
 };
 
 // Keep internal allocations together in one GPU small-page table. This is
@@ -126,7 +127,7 @@ uint32_t sizeGm206GrContext(const struct Gm206Gr* gr, unsigned shift, struct Gm2
         }
     }
     uint64_t image = ((uint64_t)gr->context_bytes + PAGE - 1) & ~(uint64_t)(PAGE - 1);
-    uint64_t size = (1 + QUEUE_PAGES + 1) * PAGE + tableBytes(shift, pixels) +
+    uint64_t size = (1 + QUEUE_PAGES + UPLOAD_PAGES + 1) * PAGE + tableBytes(shift, pixels) +
         GOLDEN_PREFIX + image + POOL_BYTES + BUNDLE_BYTES + attributeBytes(gr) + SCRATCH_BYTES;
     return total == gr->total_tpcs && size < (1u << (shift + 10)) ? (uint32_t)size : 0;
 }
@@ -416,7 +417,8 @@ bool buildGm206GrContext(struct Gm206GrContext* ctx, const struct Gm206Gr* gr, c
 
     uint32_t start = (uint32_t)owned.start;
     uint32_t page_tables = tableBytes(shift, pixels);
-    uint32_t table = start + (1 + QUEUE_PAGES) * PAGE;
+    uint32_t upload_queue = start + (1 + QUEUE_PAGES) * PAGE;
+    uint32_t table = upload_queue + UPLOAD_PAGES * PAGE;
     uint32_t working = table + page_tables;
     uint32_t image_size = (gr->context_bytes + PAGE - 1) & ~(PAGE - 1);
     uint32_t image = GOLDEN_PREFIX;
@@ -426,12 +428,16 @@ bool buildGm206GrContext(struct Gm206GrContext* ctx, const struct Gm206Gr* gr, c
     buffers.attributes = buffers.bundle + BUNDLE_BYTES;
     uint32_t scratch = buffers.attributes + attributeBytes(gr);
     uint64_t entries_va = PRIVATE_VA + scratch + SCRATCH_BYTES;
-    const struct Gm206VmMapping mappings[] = {
+    uint64_t upload_entries_va = entries_va + (2 + GM206_GR_PUSH_PAGES) * PAGE +
+        GM206_ASYNC_SLOTS * GM206_WIDE_SLOT_BYTES;
+    bool upload_fits = upload_entries_va + (UPLOAD_PAGES - 2) * PAGE <= PRIVATE_VA + (1u << (shift + 10));
+    struct Gm206VmMapping mappings[] = {
         {pixels.start, pixels.start, pixels.size, false, GM206_PITCH},
         {PRIVATE_VA, working, patches, false, GM206_PITCH},
         {PRIVATE_VA + patches, working + patches, PAGE + POOL_BYTES + BUNDLE_BYTES, true, GM206_PITCH},
         {PRIVATE_VA + buffers.attributes, working + buffers.attributes, attributeBytes(gr) + SCRATCH_BYTES, false, GM206_PITCH},
         {entries_va, start + 3 * PAGE, (QUEUE_PAGES - 2) * PAGE, false, GM206_PITCH},
+        {upload_entries_va, upload_queue + 2 * PAGE, (UPLOAD_PAGES - 2) * PAGE, false, GM206_PITCH},
         {GM206_COLOR_VA + pixels.start, pixels.start, pixels.size, false, GM206_BLOCK},
         {GM206_Z16_VA + pixels.start, pixels.start, pixels.size, false, GM206_Z16},
         {GM206_ZF32_VA + pixels.start, pixels.start, pixels.size, false, GM206_ZF32},
@@ -439,7 +445,13 @@ bool buildGm206GrContext(struct Gm206GrContext* ctx, const struct Gm206Gr* gr, c
     };
     struct Gm206Vm vm;
     unsigned first = pixels.size ? 0 : 1;
-    unsigned count = pixels.size ? sizeof(mappings) / sizeof(*mappings) : 4;
+    unsigned count = pixels.size ? sizeof(mappings) / sizeof(*mappings) : 5;
+    if (!upload_fits) {
+        for (unsigned i = 5; i + 1 < first + count; ++i) {
+            mappings[i] = mappings[i + 1];
+        }
+        --count;
+    }
     if (!buildGm206Vm(mem, table, page_tables, shift, &mappings[first], count, &vm)) {
         return false;
     }
@@ -452,7 +464,9 @@ bool buildGm206GrContext(struct Gm206GrContext* ctx, const struct Gm206Gr* gr, c
     *ctx = (struct Gm206GrContext){
         .instance = start, .queue = start + PAGE, .tables = table, .image = working + image,
         .patches = working + patches, .scratch = working + scratch, .image_va = PRIVATE_VA + image,
-        .entries_va = entries_va, .scratch_va = PRIVATE_VA + scratch, .vm = vm
+        .entries_va = entries_va, .scratch_va = PRIVATE_VA + scratch,
+        .upload_queue = upload_fits ? upload_queue : 0,
+        .upload_entries_va = upload_fits ? upload_entries_va : 0, .vm = vm
     };
     if (!joinGm206Vm(mem, start, &vm)) {
         return false;

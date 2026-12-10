@@ -49,6 +49,12 @@ bool encodeGm206Invert(const struct Gm206Surface* surface, struct Gm206Rect rect
 bool encodeGm206Copy(const struct Gm206Surface* src, const struct Gm206Surface* dst,
     struct Gm206Rect rect, unsigned dst_x, unsigned dst_y, uint32_t* words, size_t capacity);
 
+#define GM206_2D_ROP_COPY_WORDS (GM206_2D_COPY_WORDS + 6)
+
+// The minterm bits are indexed by (source << 1) | destination.
+bool encodeGm206RopCopy(const struct Gm206Surface* src, const struct Gm206Surface* dst,
+    struct Gm206Rect rect, unsigned dst_x, unsigned dst_y, unsigned minterm, uint32_t* words, size_t capacity);
+
 struct Gm206MonoTemplate {
     const uint8_t* bits;
     unsigned pitch, bit_offset;
@@ -60,3 +66,13 @@ struct Gm206MonoTemplate {
 // touching the command buffer. The caller waits before releasing the bitmap.
 size_t encodeGm206Mono(const struct Gm206Surface* dst, struct Gm206Rect rect,
     const struct Gm206MonoTemplate* mono, uint32_t* words, size_t capacity);
+
+struct Gm206MonoPattern {
+    const uint8_t* bits;
+    unsigned height_log2, x_offset, y_offset;
+    uint32_t foreground, background;
+    bool opaque, inverse;
+};
+
+size_t encodeGm206Pattern(const struct Gm206Surface* dst, struct Gm206Rect rect,
+    const struct Gm206MonoPattern* pattern, uint32_t* words, size_t capacity);

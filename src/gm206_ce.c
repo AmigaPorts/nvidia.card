@@ -8,7 +8,8 @@
  */
 #include "gm206_ce.h"
 
-bool findGm206Ce(const struct NvidiaRegisters* registers, struct Gm206CeRoute* route)
+static bool findCe(const struct NvidiaRegisters* registers, uint32_t runlist_mask, uint32_t pbdma_mask,
+    uint32_t reset_mask, struct Gm206CeRoute* route)
 {
     if (!registers || !registers->read32 || !route || registers->size < 0x22800) {
         return false;
@@ -21,7 +22,7 @@ bool findGm206Ce(const struct NvidiaRegisters* registers, struct Gm206CeRoute* r
 
     struct Gm206CeRoute ce[2] = {0};
     unsigned candidates = 0;
-    uint32_t other_runlists = 0;
+    uint32_t other_runlists = runlist_mask;
     unsigned engine = 32, runlist = 32, reset = 32, type = UINT32_MAX, instance = 0;
     for (unsigned i = 0; i < 64; ++i) {
         uint32_t data = read32(ctx, 0x22700 + i * 4);
@@ -52,6 +53,9 @@ bool findGm206Ce(const struct NvidiaRegisters* registers, struct Gm206CeRoute* r
         if (data >> 31) {
             continue;
         }
+        if (runlist < 16 && reset < 32 && (runlist_mask & (1u << runlist))) {
+            reset_mask |= 1u << reset;
+        }
         if (type >= 1 && type <= 2 && !instance && runlist < 16 && engine < 16 && reset < 32) {
             unsigned index = type - 1;
             if (candidates & (1u << index)) {
@@ -72,10 +76,16 @@ bool findGm206Ce(const struct NvidiaRegisters* registers, struct Gm206CeRoute* r
         return false;
     }
     for (unsigned i = 0; i < 2; ++i) {
-        if (!(candidates & (1u << i)) || (other_runlists & (1u << ce[i].runlist))) {
+        if (!(candidates & (1u << i)) || (other_runlists & (1u << ce[i].runlist)) ||
+            (reset_mask & (1u << ce[i].reset_bit)) ||
+            (runlist_mask && candidates == 3 &&
+                (ce[0].runlist == ce[1].runlist || ce[0].reset_bit == ce[1].reset_bit))) {
             continue;
         }
         for (unsigned j = 0; j < count; ++j) {
+            if (pbdma_mask & (1u << j)) {
+                continue;
+            }
             uint32_t mask = read32(ctx, 0x2390 + j * 4);
             if (mask != UINT32_MAX && (mask & (1u << ce[i].runlist))) {
                 ce[i].pbdma = j;
@@ -85,6 +95,18 @@ bool findGm206Ce(const struct NvidiaRegisters* registers, struct Gm206CeRoute* r
         }
     }
     return false;
+}
+
+bool findGm206Ce(const struct NvidiaRegisters* registers, struct Gm206CeRoute* route)
+{
+    return findCe(registers, 0, 0, 0, route);
+}
+
+bool findUnusedGm206Ce(const struct Gm206Fifo* fifo, uint32_t reset_mask, struct Gm206CeRoute* route)
+{
+    uint32_t enabled = fifo->io.registers.read32(fifo->io.registers.context, 0x204);
+    return enabled != UINT32_MAX &&
+        findCe(&fifo->io.registers, fifo->runlists, fifo->pbdmas | ~enabled, reset_mask, route);
 }
 
 static uint32_t method(unsigned address, unsigned count)
@@ -341,18 +363,18 @@ static unsigned nextSlot(const struct Gm206Ce* ce)
     return (ce->head + ce->count) % GM206_CE_PACKET_SLOTS;
 }
 
-static bool retireHead(struct Gm206Ce* ce)
+static bool retireHead(struct Gm206Queue* queue, const struct Gm206PacketSlot* slots,
+    unsigned capacity, unsigned* head, unsigned* count)
 {
-    struct Gm206Queue* queue = &ce->queue;
     struct Gm206Fifo* fifo = queue->fifo;
-    unsigned index = ce->head;
+    unsigned index = *head;
     unsigned remaining = 2000000;
     unsigned delay = 4;
 
     for (unsigned poll = 0; remaining; ++poll) {
-        if (completedGm206Packet(queue, &ce->slots[index], queue->fence + fenceOffset(index))) {
-            ce->head = (index + 1) % GM206_CE_PACKET_SLOTS;
-            --ce->count;
+        if (completedGm206Packet(queue, &slots[index], queue->fence + fenceOffset(index))) {
+            *head = (index + 1) % capacity;
+            --*count;
             queue->stalled = false;
             return true;
         }
@@ -369,15 +391,21 @@ static bool retireHead(struct Gm206Ce* ce)
     return false;
 }
 
-bool drainGm206Ce(struct Gm206Ce* ce)
+static bool drainCopyPackets(struct Gm206Queue* queue, struct Gm206PacketSlot* slots,
+    unsigned capacity, unsigned* head, unsigned* count)
 {
-    while (ce->count) {
-        if (!retireHead(ce)) {
+    while (*count) {
+        if (!retireHead(queue, slots, capacity, head, count)) {
             return false;
         }
     }
 
-    return drainGm206Queue(&ce->queue);
+    return drainGm206Queue(queue);
+}
+
+bool drainGm206Ce(struct Gm206Ce* ce)
+{
+    return drainCopyPackets(&ce->queue, ce->slots, GM206_CE_PACKET_SLOTS, &ce->head, &ce->count);
 }
 
 static enum Gm206Submit submit(struct Gm206Ce* ce, unsigned count, uint32_t sequence, bool defer)
@@ -393,7 +421,8 @@ static enum Gm206Submit submit(struct Gm206Ce* ce, unsigned count, uint32_t sequ
     // Every launch is non-pipelined. The CE processes commands in FIFO
     // order, including ones that reuse the same overlapping-copy scratch.
     unsigned index = nextSlot(ce);
-    if (ce->count == GM206_CE_PACKET_SLOTS && !retireHead(ce)) {
+    if (ce->count == GM206_CE_PACKET_SLOTS &&
+        !retireHead(queue, ce->slots, GM206_CE_PACKET_SLOTS, &ce->head, &ce->count)) {
         return GM206_NOT_SUBMITTED;
     }
 
@@ -537,18 +566,24 @@ bool verifyGm206CeFill(struct Gm206Ce* ce)
     return true;
 }
 
-bool closeGm206Ce(struct Gm206Ce* ce)
+bool closeGm206CopyPackets(struct Gm206Queue* queue, struct Gm206PacketSlot* slots,
+    unsigned capacity, unsigned* head, unsigned* count, unsigned engine)
 {
-    if (!ce || !ce->queue.fifo) {
+    if (!queue->fifo) {
         return true;
     }
-    if (!drainGm206Ce(ce)) {
-        if (!abortGm206CopyQueue(&ce->queue, ce->engine)) {
+    if (!drainCopyPackets(queue, slots, capacity, head, count)) {
+        if (!abortGm206CopyQueue(queue, engine)) {
             return false;
         }
-        ce->head = 0;
-        ce->count = 0;
+        *head = 0;
+        *count = 0;
         return true;
     }
-    return closeGm206Queue(&ce->queue);
+    return closeGm206Queue(queue);
+}
+
+bool closeGm206Ce(struct Gm206Ce* ce)
+{
+    return !ce || closeGm206CopyPackets(&ce->queue, ce->slots, GM206_CE_PACKET_SLOTS, &ce->head, &ce->count, ce->engine);
 }

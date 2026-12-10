@@ -203,7 +203,8 @@ bool setGm206Output(struct Gm206Output* output, const struct NvidiaMode* mode,
     if (!output->powered && !powerSor(output, true)) {
         return false;
     }
-    if (!submit(output, methods, p - methods, &pending)) {
+    if (!disableGm206Audio(&output->display, output->head, output->binding.sor, &output->audio) ||
+        !submit(output, methods, p - methods, &pending)) {
         return false;
     }
     output->mode = *mode;
@@ -212,7 +213,7 @@ bool setGm206Output(struct Gm206Output* output, const struct NvidiaMode* mode,
     output->viewport = viewport;
     output->attached = true;
     output->visible = visible;
-    return true;
+    return enableGm206Audio(&output->display, output->head, output->binding.sor, &resolved, &output->audio);
 }
 
 bool displayGm206Output(struct Gm206Output* output, bool visible)
@@ -230,6 +231,9 @@ bool displayGm206Output(struct Gm206Output* output, bool visible)
 bool blankGm206Output(struct Gm206Output* output)
 {
     if (!validOutput(output)) {
+        return false;
+    }
+    if (!disableGm206Audio(&output->display, output->head, output->binding.sor, &output->audio)) {
         return false;
     }
     if (output->attached) {

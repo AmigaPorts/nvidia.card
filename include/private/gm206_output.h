@@ -4,6 +4,7 @@
 #include "display_mode.h"
 #include "gm206_channel.h"
 #include "post.h"
+#include "gm206_audio.h"
 
 #define GM206_LINEAR_LUT_BYTES (257u * 8u)
 
@@ -15,6 +16,7 @@ struct Gm206Output {
     unsigned rom_size, head;
     uint64_t lut_offset;
     struct Gm206Hdmi port;
+    struct Gm206Audio audio;
     struct Gm206PadBinding binding;
     bool cold_init;
 

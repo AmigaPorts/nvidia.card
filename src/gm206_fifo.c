@@ -6,6 +6,7 @@
  * use NVIDIA open-gpu-doc classes/host/clb06f.h.
  */
 #include "gm206_fifo.h"
+#include "gm206_dma.h"
 #include <stddef.h>
 
 enum {
@@ -459,7 +460,8 @@ bool abortGm206GrQueue(struct Gm206Queue* q)
 }
 
 static bool enqueuePacket(struct Gm206Queue* q, struct Gm206PacketSlot* slot, uint32_t physical,
-    uint64_t virtual_address, uint32_t fence, const uint32_t* words, unsigned count, uint32_t sequence)
+    uint64_t virtual_address, uint32_t fence, const uint32_t* words, unsigned count, uint32_t sequence,
+    unsigned copy_slots)
 {
     const uint64_t limit = UINT64_C(1) << 40;
     if (!q || !q->fifo || !slot || !q->bound || q->pending || q->stalled || !count ||
@@ -468,14 +470,15 @@ static bool enqueuePacket(struct Gm206Queue* q, struct Gm206PacketSlot* slot, ui
             count > (q->fifo->memory.bar1.size - physical) / 4)) ||
         (uint64_t)count * 4 > limit - virtual_address || fence <= q->fence || (fence & 15) ||
         fence - q->fence > 4096 - 16 ||
-        count > GM206_GR_PUSH_WORDS || sequence != nextGm206Sequence(q)) {
+        count > (words ? GM206_GR_PUSH_WORDS : GM206_GR_DMA_PUSH_WORDS) ||
+        sequence != nextGm206Sequence(q)) {
         return false;
     }
     if (!q->gr_engines) {
         uint32_t slot_offset = fence - q->fence;
         unsigned index = slot_offset / 16 - 1;
         uint64_t address = (uint64_t)q->fence + (index + 1) * 4096;
-        if (!words || index >= GM206_CE_PACKET_SLOTS || physical != address ||
+        if (!words || index >= copy_slots || physical != address ||
             virtual_address != q->fence_va + (index + 1) * 4096 || count > 4096 / 4) {
             return false;
         }
@@ -520,13 +523,26 @@ static bool enqueuePacket(struct Gm206Queue* q, struct Gm206PacketSlot* slot, ui
 bool enqueueGm206Packet(struct Gm206Queue* q, struct Gm206PacketSlot* slot, uint32_t physical,
     uint64_t virtual_address, uint32_t fence, const uint32_t* words, unsigned count, uint32_t sequence)
 {
-    return words && enqueuePacket(q, slot, physical, virtual_address, fence, words, count, sequence);
+    return words && enqueuePacket(q, slot, physical, virtual_address, fence, words, count, sequence,
+        GM206_CE_PACKET_SLOTS);
+}
+
+bool enqueueGm206UploadPacket(struct Gm206Queue* q, struct Gm206PacketSlot* slot, unsigned index,
+    const uint32_t* words, unsigned count, uint32_t sequence)
+{
+    if (!q || q->gr_engines || !words || index >= GM206_UPLOAD_SLOTS) {
+        return false;
+    }
+
+    uint32_t offset = (index + 1) * 4096;
+    return enqueuePacket(q, slot, q->fence + offset, q->fence_va + offset, q->fence + (index + 1) * 16,
+        words, count, sequence, GM206_UPLOAD_SLOTS);
 }
 
 bool enqueueGm206MappedPacket(struct Gm206Queue* q, struct Gm206PacketSlot* slot, uint64_t virtual_address,
     uint32_t fence, unsigned count, uint32_t sequence)
 {
-    return enqueuePacket(q, slot, 0, virtual_address, fence, NULL, count, sequence);
+    return enqueuePacket(q, slot, 0, virtual_address, fence, NULL, count, sequence, 0);
 }
 
 bool completedGm206Packet(struct Gm206Queue* q, const struct Gm206PacketSlot* slot, uint32_t fence)

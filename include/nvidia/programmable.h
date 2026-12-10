@@ -342,4 +342,21 @@ static inline LONG nvidiaQueueRasterBatch(struct Library* card, const struct Nvi
         NVIDIA_QUEUE_REJECTED;
 }
 
+static inline BOOL nvidiaHasQueuedStoreInterface(const struct Library *card)
+{
+    return card && (card->lib_Version > 1 || (card->lib_Version == 1 && card->lib_Revision >= 12)) &&
+        card->lib_NegSize >= 174;
+}
+
+/* Enqueue a store into an owned P96 display bitmap. The source and board
+ * must remain valid until the reported fence. P96 consumes its own pending
+ * blits through WaitBlitter; other clients wait before touching either image. */
+static inline LONG nvidiaQueueStore(struct Library *card, const struct G84RenderCommand *command,
+    struct NvidiaBatchFence *fence)
+{
+    return nvidiaHasQueuedStoreInterface(card) ?
+        LP2(0xae, LONG, QueueStore, const struct G84RenderCommand *, command, a0,
+            struct NvidiaBatchFence *, fence, a1, , card) : NVIDIA_QUEUE_REJECTED;
+}
+
 #endif

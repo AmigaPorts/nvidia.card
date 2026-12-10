@@ -23,3 +23,10 @@ CPMDeclarePackage(pcie.library
   GITHUB_REPOSITORY AmigaPorts/pcie.library
   EXCLUDE_FROM_ALL YES
 )
+
+# RTG3D provider SDK for nvidia.card.
+CPMDeclarePackage(rtg3d.library
+  GIT_TAG d9e88761dec78a557327f75c4eba5feac60de1a0
+  GITHUB_REPOSITORY AmigaPorts/rtg3d.library
+  EXCLUDE_FROM_ALL YES
+)

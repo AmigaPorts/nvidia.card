@@ -25,3 +25,44 @@ Both use the [MIT license](COPYING.NOUVEAU).
 Tiled surfaces, blending and texture-cache control follow [Mesa’s NV50 driver](https://android.googlesource.com/platform/external/mesa3d/+/224e91e39836d3ca31f80df2e0379e55c70574f8/src/gallium/drivers/nouveau/nv50/) under the same MIT license.
 
 GM206 color and depth layouts were checked against Mesa’s MIT-licensed [NIL page kinds](https://gitlab.freedesktop.org/mesa/mesa/-/blob/0826d58109e70c0e78eadec7ebe441c28441edc2/src/nouveau/nil/image.rs) and [NVK render targets](https://gitlab.freedesktop.org/mesa/mesa/-/blob/0826d58109e70c0e78eadec7ebe441c28441edc2/src/nouveau/vulkan/nvk_cmd_draw.c), by Collabora and Red Hat.
+
+GM206 CPU-written vertex DMA uses the coherent HOST aperture, read-only and
+volatile PTE fields documented by `gf100_vmm_aper` and `gf100_vmm_valid` in
+[Nouveau vmmgf100.c at AROS 3793aef](https://github.com/aros-development-team/AROS/blob/3793aefc6f2d8498b9629eec852e1613cf69f21f/workbench/hidds/nouveau/drm/nouveau/nvkm/subdev/mmu/vmmgf100.c),
+under [Red Hat MIT](COPYING.MIT). PCI allocation, translation, bus-master
+ownership and CPU cache maintenance use the public pcie.library and Exec APIs.
+The legacy vertex-array flush method is deliberately absent: Mesa's
+[nvc0_vbo.c](https://github.com/chaotic-cx/mesa-mirror/blob/main/src/gallium/drivers/nouveau/nvc0/nvc0_vbo.c)
+restricts it to classes older than GM107. This MIT reference was checked on
+2026-12-01; its Christoph Bumiller notice is retained in [COPYING.NOUVEAU](COPYING.NOUVEAU).
+
+## GM206 HDMI audio handoff
+
+`src/gm206_audio.c` adapts display-owned HDMI packet enable and HDA presence/ELD
+publication from these individually MIT-licensed Nouveau files at Linux `v6.12`:
+
+- `drivers/gpu/drm/nouveau/nvkm/engine/disp/gf119.c`
+  (`gf119_sor_hda_device_entry`, `gf119_sor_hda_hpd`, `gf119_sor_hda_eld`),
+  Copyright 2012 Red Hat Inc.
+- `drivers/gpu/drm/nouveau/nvkm/engine/disp/gk104.c`
+  (`gk104_sor_hdmi_ctrl`, AVI packet register layout), Copyright 2012 Red Hat Inc.
+- `drivers/gpu/drm/nouveau/nvkm/engine/disp/gm200.c`
+  (GM206 HDA-capability selection and inherited SOR operations), Copyright
+  2012 Red Hat Inc.
+- `drivers/gpu/drm/nouveau/dispnv50/disp.c`
+  (HDMI rekey/audio-packet budget), Copyright 2011 Red Hat Inc.
+
+Source: https://github.com/torvalds/linux/tree/v6.12/drivers/gpu/drm/nouveau
+The enclosing Linux repository license does not replace these files' explicit
+MIT notices, retained in `COPYING.MIT` and the implementation.
+
+`src/hdmi_edid.c` is an independent bounded EDID/CTA parser. Its ELD field
+layout follows MIT-licensed `include/drm/drm_eld.h` at Linux `v6.12`, Copyright
+2023 Intel Corporation. Original MIT notice is retained in `COPYING.MIT`.
+No Linux HDA driver implementation is used.
+
+NVIDIA's public description of the display/audio ownership boundary:
+https://download.nvidia.com/XFree86/gpu-hdmi-audio-document/
+The graphics driver supplies monitor presence and ELD to the hardware codec;
+the AHI driver accesses only the HDA function. No private guest service or
+cross-library graphics register access is introduced.
