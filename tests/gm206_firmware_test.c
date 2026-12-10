@@ -76,8 +76,51 @@ static void rejected(const uint8_t* rom, unsigned size)
     assert(!memcmp(&before, &output, sizeof(output)));
 }
 
+static void checkPerformanceLimits(void)
+{
+    uint8_t rom[2048] = {0};
+    makeRom(rom);
+
+    uint8_t* token = rom + 0x60 + 12;
+    const uint8_t power[] = {'P', 2, 0x3c, 0, 0, 1};
+    memcpy(token, power, sizeof(power));
+    put32(rom + 0x100 + 0x1c, 0x360);
+    put32(rom + 0x100 + 0x38, 0x300);
+
+    uint8_t* table = rom + 1024 + 0x100;
+    const uint8_t entries[] = {7, 0, 0, 0, 0, 0x34, 0x12, 0, 0,
+                               8, 0, 0, 0, 0, 0, 0, 0x78, 0x56};
+    table[0] = 0x10;
+    table[1] = 23;
+    table[2] = 5;
+    table[3] = 2;
+    table[4] = 2;
+    table[5] = 2;
+    table[17] = 1;
+    memcpy(table + 23, entries, sizeof(entries));
+
+    struct Gm206PerformanceLimits limits = {0};
+    assert(readGm206PerformanceLimits(rom, sizeof(rom), &limits));
+    assert(limits.rated_pstate == 8 && limits.rated_gpc_limit == 0x5678 && limits.settings_script == 0x560);
+
+    table[17] = 2; // The rated index must lie inside the entries.
+    assert(!readGm206PerformanceLimits(rom, sizeof(rom), &limits));
+    table[17] = 1;
+    table[23 + 9 + 5] = 1; // Multiple populated domains are ambiguous.
+    assert(!readGm206PerformanceLimits(rom, sizeof(rom), &limits));
+    table[23 + 9 + 5] = 0;
+    put32(rom + 0x100 + 0x1c, 0x900);
+    assert(!readGm206PerformanceLimits(rom, sizeof(rom), &limits));
+    assert(limits.rated_pstate == 8 && limits.rated_gpc_limit == 0x5678 && limits.settings_script == 0x560);
+
+    put32(rom + 0x100 + 0x1c, 0);
+    assert(!readGm206PerformanceLimits(rom, sizeof(rom) - 1, &limits));
+    assert(readGm206PerformanceLimits(rom, sizeof(rom), &limits) && !limits.settings_script);
+}
+
 int main(void)
 {
+    checkPerformanceLimits();
     uint8_t rom[2048] = {0};
     makeRom(rom);
     struct Gm206DisplayDirectory directory = {0};

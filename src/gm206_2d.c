@@ -5,7 +5,7 @@
  * Method definitions from NVIDIA open-gpu-doc classes/twod/cl902d.h.
  * Pitch surfaces and drawing follow xf86-video-nouveau 1.0.18 nvc0_exa.c.
  */
-#include "gm206_2d.h"
+#include "private/gm206_2d.h"
 
 enum {
     SET_OBJECT = 0x0000,

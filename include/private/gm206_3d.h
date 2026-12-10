@@ -64,6 +64,31 @@ size_t encodeGm206Triangles(const struct Gm206Surface* surface, struct Gm206Rect
     uint64_t programs, uint64_t vertex_data, unsigned vertices, uint64_t fence, uint32_t sequence,
     uint32_t* words, size_t capacity);
 
+// Serializes the resolve behind earlier draws and releases a separate
+// completion fence only after the copy engine has flushed its destination.
+size_t encodeGm206QueuedStore(const struct Gm206Surface *linear, const struct Gm206Surface *tiled,
+    uint64_t drawn, uint64_t copied, uint64_t complete, uint32_t sequence, uint32_t *words, size_t capacity);
+size_t encodeGm206QueuedStoreRect(const struct Gm206Surface* linear, const struct Gm206Surface* tiled,
+    struct Gm206Rect rect, unsigned x, unsigned y, uint64_t drawn, uint64_t copied, uint64_t complete,
+    uint32_t sequence, uint32_t* words, size_t capacity);
+
+enum {
+    GM206_INPUT_COPY_WORDS = 17,
+    GM206_INPUT_ACQUIRE_WORDS = 5,
+    GM206_INPUT_UPLOAD_WORDS = GM206_INPUT_COPY_WORDS + GM206_INPUT_ACQUIRE_WORDS
+};
+
+bool encodeGm206InputUpload(uint64_t source, uint64_t dest, uint32_t bytes, uint64_t fence,
+    uint32_t sequence, uint32_t* words, size_t capacity);
+
+struct Gm206DrawTarget {
+    struct Gm206Surface surface;
+    uint64_t depth;
+    uint32_t depth_pitch;
+    uint8_t depth_bits;
+    bool valid;
+};
+
 struct Gm206DrawBatch {
     uint32_t* words;
     size_t capacity, used;
@@ -71,6 +96,7 @@ struct Gm206DrawBatch {
     uint32_t sequence;
     bool sealed, raster_active;
     uint16_t legacy_front_face;
+    struct Gm206DrawTarget* target;
 };
 
 bool appendGm206Clear(struct Gm206DrawBatch* batch, const struct Gm206Surface* surface,

@@ -8,6 +8,8 @@
 struct Mock {
     unsigned pad_route, sor, control, status;
     unsigned submissions, enables, disables, delays;
+    unsigned eld_writes, publications, withdrawals;
+    uint32_t hda;
     uint32_t method[0x800 / 4];
     uint8_t seen[0x800 / 4];
     bool armed, pending, timeout;
@@ -31,6 +33,12 @@ static uint32_t readReg(void* context, uint32_t reg)
     if (reg == 0) {
         return 0x12600001;
     }
+    if (reg == 0x08a15c) {
+        return 0x40000000 | 1u << mock->sor;
+    }
+    if (reg == 0x10ec10 + mock->sor * 0x30) {
+        return mock->hda;
+    }
     if (reg == 0x612004) {
         return 1 | (0x100u << mock->sor);
     }
@@ -49,6 +57,19 @@ static uint32_t readReg(void* context, uint32_t reg)
 static void writeReg(void* context, uint32_t reg, uint32_t value)
 {
     struct Mock* mock = context;
+    if (reg == 0x10ec00 + mock->sor * 0x30) {
+        assert((mock->hda & 3) == 1);
+        ++mock->eld_writes;
+    }
+    if (reg == 0x10ec10 + mock->sor * 0x30) {
+        if ((value & 3) == 3) {
+            assert(mock->submissions && !mock->timeout);
+            ++mock->publications;
+        } else if (!(value & 3)) {
+            ++mock->withdrawals;
+        }
+        mock->hda = value;
+    }
     if (reg == 0x61c004 + mock->sor * 0x800) {
         assert((value & 0x80001000) == 0x80001000);
         mock->control = value & ~0x80000000u;
@@ -160,7 +181,7 @@ static void syntheticRom(uint8_t* image)
     limits[13] = 63;
 }
 
-static void exercise(const uint8_t* rom, unsigned size, struct Gm206Hdmi port)
+static void exercise(const uint8_t* rom, unsigned size, struct Gm206Hdmi port, bool hdmi)
 {
     struct Mock mock = {.sor = 1, .control = 0x1000};
     mock.pad_route = 0x612308 + __builtin_ctz((unsigned)port.pads) * 0x100 + (port.links == 2 ? 0x80 : 0);
@@ -170,6 +191,8 @@ static void exercise(const uint8_t* rom, unsigned size, struct Gm206Hdmi port)
     struct Gm206Output out = {.ch = &ch, .display = ch.io, .firmware_io = {&mock, readReg, writeReg,
         readByte, writeByte, delay, &mock}, .rom = rom, .rom_size = size, .lut_offset = 512, .port = port,
         .binding = {.sor = 1, .links = port.links}, .cold_init = true};
+    out.audio = (struct Gm206Audio){.hdmi = hdmi, .audio = hdmi, .eld_size = 24,
+        .eld = {16, 0, 5}};
     struct NvidiaMode mode = {1920, 1080, 2200, 1125, 2008, 1084, 2052, 1089, 148500000, 24, false, false};
     struct Gm206Surface surface = {.address = 4096, .bytes = 16u << 20, .pitch = 3840,
         .width = 1920, .height = 1080, .format = GM206_R5G6B5};
@@ -183,6 +206,8 @@ static void exercise(const uint8_t* rom, unsigned size, struct Gm206Hdmi port)
     assert(!mock.armed && mock.pending && out.attached && !out.visible && !out.cold_init);
     assert(mock.method[0x474 / 4] == 0 && mock.method[0x45c / 4] == 0 && !mock.seen[0x460 / 4]);
     assert(mock.method[0x220 / 4] == 0x101 && mock.enables == 1);
+    assert(out.audio.present == hdmi && mock.publications == hdmi);
+    assert(mock.eld_writes == (hdmi ? 96u : 0u));
     uint32_t procamp = mock.method[0x498 / 4];
     assert(mock.seen[0x498 / 4] && (procamp & 0xff) == 0);
     assert(((procamp >> 8) & 0xfff) == 1024 && (procamp >> 20) == 0);
@@ -207,6 +232,8 @@ static void exercise(const uint8_t* rom, unsigned size, struct Gm206Hdmi port)
     assert(blankGm206Output(&out));
     assert(mock.armed && !mock.pending && !out.attached && !out.powered && mock.method[0x220 / 4] == 0);
     assert(mock.submissions == 5 && mock.disables == 1 && out.binding.links == port.links);
+    assert(!out.audio.present && !out.audio.enabled && mock.withdrawals == hdmi);
+    assert(mock.publications == hdmi);
     assert(blankGm206Output(&out) && mock.submissions == 5);
 
     mock.timeout = true;
@@ -220,7 +247,8 @@ int main(int argc, char** argv)
     lutTest();
     uint8_t synthetic[512] = {0};
     syntheticRom(synthetic);
-    exercise(synthetic, sizeof(synthetic), (struct Gm206Hdmi){.heads = 1, .pads = 1, .links = 1});
+    exercise(synthetic, sizeof(synthetic), (struct Gm206Hdmi){.heads = 1, .pads = 1, .links = 1}, false);
+    exercise(synthetic, sizeof(synthetic), (struct Gm206Hdmi){.heads = 1, .pads = 1, .links = 1}, true);
     if (argc == 2) {
         FILE* file = fopen(argv[1], "rb");
         assert(file);
@@ -231,7 +259,8 @@ int main(int argc, char** argv)
         fclose(file);
         struct Gm206Hdmi port;
         assert(findGm206Hdmi(image, size, 0, &port));
-        exercise(image, size, port);
+        exercise(image, size, port, false);
+        exercise(image, size, port, true);
         free(image);
     }
     return 0;

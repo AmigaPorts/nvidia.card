@@ -1,10 +1,13 @@
 /* SPDX-License-Identifier: MIT
  * Copyright (c) 2020 NVIDIA Corporation. See COPYING.NVIDIA.
- * Command fields from NVIDIA open-gpu-doc classes/3d/clb197.h.
+ * Command fields from NVIDIA open-gpu-doc classes/3d/clb197.h and
+ * open-gpu-kernel-modules src/common/sdk/nvidia/inc/class/clb0b5.h
+ * (Copyright (c) 2019, NVIDIA CORPORATION, MIT).
  * TOP routing follows Nouveau nvkm/subdev/top/gk104.c. Copyright 2014 Red Hat Inc.
  * See COPYING.MIT.
  */
 #include "gm206_3d.h"
+#include "gm206_dma.h"
 
 bool openGm206GrQueue(struct Gm206Queue* queue, struct Gm206Fifo* fifo, const struct Gm206GrContext* ctx)
 {
@@ -371,7 +374,7 @@ static unsigned setIndexBases(const struct Gm206IndexBuffer* indices, bool resto
 
 static size_t encodeTiledDraw(const struct Gm206Surface* s, struct Gm206Rect rect, const struct Gm206GrState* state, const uint32_t viewport[6],
     uint64_t programs, uint64_t vertex_data, unsigned vertices, uint64_t fence, uint32_t sequence,
-    uint32_t* words, size_t capacity)
+    uint32_t* words, size_t capacity, bool bind_target)
 {
     const uint64_t limit = UINT64_C(1) << 40;
     const struct Gm206TextureBindings* textures = state ? state->textures : NULL;
@@ -391,7 +394,7 @@ static size_t encodeTiledDraw(const struct Gm206Surface* s, struct Gm206Rect rec
     }
     uint64_t end = vertex_data + bytes - 1;
     uint32_t setup[67];
-    unsigned setup_count = bindTarget(s, state, setup);
+    unsigned setup_count = bind_target ? bindTarget(s, state, setup) : 0;
     setup_count += bindStencil(state, setup + setup_count);
     if (state && state->raster_face) {
         setup[setup_count++] = method(0x191c, state->cull_face ? 2 : 1);
@@ -525,11 +528,14 @@ bool appendGm206Clear(struct Gm206DrawBatch* batch, const struct Gm206Surface* s
     struct Gm206Rect rect, const struct Gm206GrState* state, const uint32_t color[4])
 {
     if (!batch || !batch->words || batch->sealed || batch->used > batch->capacity ||
-        batch->capacity > GM206_GR_PUSH_WORDS) {
+        batch->capacity > GM206_GR_DMA_PUSH_WORDS) {
         return false;
     }
     size_t n = encodeClear(surface, rect, state, color, batch->fence, batch->sequence,
         batch->words + batch->used, batch->capacity - batch->used);
+    if (n && batch->target) {
+        batch->target->valid = false;
+    }
     batch->used += n;
     return n != 0;
 }
@@ -542,7 +548,7 @@ size_t encodeGm206TiledTriangles(const struct Gm206Surface* s, struct Gm206Rect 
         return 0;
     }
     size_t n = encodeTiledDraw(s, rect, state, viewport, programs, vertex_data, vertices, fence, sequence,
-        words, capacity - GM206_DRAW_RELEASE_WORDS);
+        words, capacity - GM206_DRAW_RELEASE_WORDS, true);
     if (!n) {
         return 0;
     }
@@ -559,11 +565,21 @@ static void restorePolygonFacing(uint32_t* words, uint16_t front)
     words[2] = front;
 }
 
+static bool sameDrawTarget(const struct Gm206DrawTarget* target, const struct Gm206Surface* surface,
+    const struct Gm206GrState* state)
+{
+    return target && target->valid && surface && state && target->surface.address == surface->address &&
+        target->surface.pitch == surface->pitch && target->surface.format == surface->format &&
+        target->surface.width == surface->width && target->surface.height == surface->height &&
+        target->depth == state->depth && target->depth_bits == state->depth_bits &&
+        target->depth_pitch == state->depth_pitch;
+}
+
 bool appendGm206Draw(struct Gm206DrawBatch* batch, const struct Gm206Surface* surface,
     struct Gm206Rect rect, const struct Gm206GrState* state, const uint32_t viewport[6],
     uint64_t programs, uint64_t vertices, unsigned count)
 {
-    if (!batch || !batch->words || batch->sealed || batch->capacity > GM206_GR_PUSH_WORDS ||
+    if (!batch || !batch->words || batch->sealed || batch->capacity > GM206_GR_DMA_PUSH_WORDS ||
         batch->used > batch->capacity || batch->capacity - batch->used < GM206_DRAW_RELEASE_WORDS) {
         return false;
     }
@@ -576,10 +592,20 @@ bool appendGm206Draw(struct Gm206DrawBatch* batch, const struct Gm206Surface* su
     }
 
     uint32_t* words = batch->words + batch->used;
+    bool bind_target = !sameDrawTarget(batch->target, surface, state);
     size_t n = encodeTiledDraw(surface, rect, state, viewport, programs, vertices, count, batch->fence,
-        batch->sequence, words + restore, space - restore);
+        batch->sequence, words + restore, space - restore, bind_target);
     if (!n) {
         return false;
+    }
+    if (bind_target && batch->target) {
+        batch->target->valid = state != NULL;
+        if (state) {
+            *batch->target = (struct Gm206DrawTarget){
+                .surface = *surface, .depth = state->depth, .depth_pitch = state->depth_pitch,
+                .depth_bits = state->depth_bits, .valid = true,
+            };
+        }
     }
     if (restore) {
         restorePolygonFacing(words, batch->legacy_front_face);
@@ -595,7 +621,7 @@ bool appendGm206Draw(struct Gm206DrawBatch* batch, const struct Gm206Surface* su
 static size_t finishBatch(struct Gm206DrawBatch* batch, bool asynchronous)
 {
     unsigned n = asynchronous ? 5 : GM206_DRAW_RELEASE_WORDS;
-    if (!batch || !batch->used || !batch->words || batch->sealed || batch->capacity > GM206_GR_PUSH_WORDS ||
+    if (!batch || !batch->used || !batch->words || batch->sealed || batch->capacity > GM206_GR_DMA_PUSH_WORDS ||
         batch->used > batch->capacity || batch->capacity - batch->used < n) {
         return 0;
     }
@@ -631,36 +657,154 @@ size_t encodeGm206Triangles(const struct Gm206Surface* s, struct Gm206Rect rect,
 
 // B0B5 can resolve a pitch-linear P96 bitmap to or from a one-GOB
 // Maxwell color target. Widths below are in bytes; remapping is disabled.
-size_t encodeGm206ColorTransfer(const struct Gm206Surface* linear, const struct Gm206Surface* tiled,
-    bool store, uint64_t fence, uint32_t sequence, uint32_t* words, size_t capacity)
+static size_t encodeColorTransfer(const struct Gm206Surface* linear, const struct Gm206Surface* tiled,
+    struct Gm206Rect tiled_rect, unsigned linear_x, unsigned linear_y, bool store,
+    uint64_t fence, uint32_t sequence, uint32_t* words, size_t capacity)
 {
-    if (!linear || !tiled || !words || linear->width != tiled->width || linear->height != tiled->height ||
-        linear->format != tiled->format) {
+    if (!linear || !tiled || !words || linear->format != tiled->format ||
+        linear_x > linear->width || linear_y > linear->height) {
         return 0;
     }
-    struct Gm206Rect all = {0, 0, linear->width, linear->height};
-    if (!validTarget(linear, all, fence, sequence) || !validTarget(tiled, all, fence, sequence) ||
+
+    struct Gm206Rect linear_rect = {linear_x, linear_y, tiled_rect.width, tiled_rect.height};
+    if (!validTarget(linear, linear_rect, fence, sequence) || !validTarget(tiled, tiled_rect, fence, sequence) ||
         (tiled->address & 511) || tiled->pitch & 63 ||
         (linear->address < tiled->address + tiled->bytes && tiled->address < linear->address + linear->bytes)) {
         return 0;
     }
+
+    unsigned cpp = linear->format == GM206_R5G6B5 ? 2 : 4;
+    unsigned tiled_x = (unsigned)tiled_rect.x * cpp;
     unsigned rows = (tiled->height + 7u) & ~7u;
-    if ((uint64_t)rows * tiled->pitch > tiled->bytes) {
+    if (tiled_x > UINT16_MAX || (uint64_t)rows * tiled->pitch > tiled->bytes) {
         return 0;
     }
-    const struct Gm206Surface* source = store ? tiled : linear;
-    const struct Gm206Surface* dest = store ? linear : tiled;
-    unsigned bytes = linear->width * (linear->format == GM206_R5G6B5 ? 2 : 4);
+
+    uint64_t linear_address = linear->address + (uint64_t)linear_y * linear->pitch + linear_x * cpp;
+    uint64_t source = store ? tiled->address : linear_address;
+    uint64_t dest = store ? linear_address : tiled->address;
+    unsigned bytes = tiled_rect.width * cpp;
+    unsigned source_pitch = store ? tiled->pitch : linear->pitch;
+    unsigned dest_pitch = store ? linear->pitch : tiled->pitch;
+    uint32_t tiled_origin = (uint32_t)tiled_rect.y << 16 | tiled_x;
     const uint32_t sub = 4u << 13;
     const uint32_t packet[] = {
         method(0, 1) | sub, 0xb0b5,
         method(0x240, 3) | sub, (uint32_t)(fence >> 32), (uint32_t)fence, sequence,
-        method(store ? 0x728 : 0x70c, 6) | sub, 0x1000, tiled->pitch, rows, 1, 0, 0,
-        method(0x400, 8) | sub, (uint32_t)(source->address >> 32), (uint32_t)source->address,
-        (uint32_t)(dest->address >> 32), (uint32_t)dest->address, source->pitch, dest->pitch,
-        bytes, linear->height, method(0x300, 1) | sub, 0x20e | (store ? 0x100 : 0x80)
+        method(store ? 0x728 : 0x70c, 6) | sub, 0x1000, tiled->pitch, rows, 1, 0, tiled_origin,
+        method(0x400, 8) | sub, (uint32_t)(source >> 32), (uint32_t)source,
+        (uint32_t)(dest >> 32), (uint32_t)dest, source_pitch, dest_pitch,
+        bytes, tiled_rect.height, method(0x300, 1) | sub, 0x20e | (store ? 0x100 : 0x80)
     };
     return renderPacket(words, capacity, packet, sizeof(packet) / sizeof(*packet), NULL, 0);
+}
+
+size_t encodeGm206ColorTransfer(const struct Gm206Surface* linear, const struct Gm206Surface* tiled,
+    bool store, uint64_t fence, uint32_t sequence, uint32_t* words, size_t capacity)
+{
+    if (!linear || !tiled || linear->width != tiled->width || linear->height != tiled->height) {
+        return 0;
+    }
+
+    struct Gm206Rect all = {0, 0, tiled->width, tiled->height};
+    return encodeColorTransfer(linear, tiled, all, 0, 0, store, fence, sequence, words, capacity);
+}
+
+static void acquireSequence(uint32_t *words, uint64_t fence, uint32_t sequence)
+{
+    // B06F SemaphoreA through SemaphoreD, using an equality wait.
+    words[0] = 0x20040004u;
+    words[1] = fence >> 32;
+    words[2] = fence;
+    words[3] = sequence;
+    words[4] = 0x1001u;
+}
+
+bool encodeGm206InputUpload(uint64_t source, uint64_t dest, uint32_t bytes, uint64_t fence,
+    uint32_t sequence, uint32_t* words, size_t capacity)
+{
+    const uint64_t limit = UINT64_C(1) << 40;
+    if (!words || capacity < GM206_INPUT_UPLOAD_WORDS || !bytes || !sequence ||
+        ((source | dest) & 3) || source >= limit || dest >= limit ||
+        bytes > limit - source || bytes > limit - dest ||
+        (source < dest + bytes && dest < source + bytes) || (fence & 15) || fence > limit - 16 ||
+        (source < fence + 16 && fence < source + bytes) || (dest < fence + 16 && fence < dest + bytes)) {
+        return false;
+    }
+
+    const uint32_t sub = 4u << 13;
+    const uint32_t packet[] = {
+        method(0, 1) | sub, 0xb0b5,
+        method(0x0240, 3) | sub, (uint32_t)(fence >> 32), (uint32_t)fence, sequence,
+        method(0x0400, 8) | sub, (uint32_t)(source >> 32), (uint32_t)source,
+        (uint32_t)(dest >> 32), (uint32_t)dest, bytes, bytes, bytes, 1,
+        // One linear copy, writeback, and a one-word completion report.
+        method(0x0300, 1) | sub, 0x18e,
+    };
+    _Static_assert(sizeof(packet) / sizeof(*packet) == GM206_INPUT_COPY_WORDS,
+        "Input upload must fill the reserved prefix");
+
+    for (unsigned i = 0; i < sizeof(packet) / sizeof(*packet); ++i) {
+        words[i] = packet[i];
+    }
+    acquireSequence(words + sizeof(packet) / sizeof(*packet), fence, sequence);
+    return true;
+}
+
+static bool semaphoreIntersects(const struct Gm206Surface* surface, uint64_t address)
+{
+    return address < surface->address + surface->bytes && address + 16 > surface->address;
+}
+
+size_t encodeGm206QueuedStoreRect(const struct Gm206Surface* linear, const struct Gm206Surface* tiled,
+    struct Gm206Rect rect, unsigned x, unsigned y, uint64_t drawn, uint64_t copied, uint64_t complete,
+    uint32_t sequence, uint32_t* words, size_t capacity)
+{
+    const unsigned report_words = 5, acquire_words = 5;
+    const unsigned head = report_words + acquire_words;
+    const unsigned tail = acquire_words + report_words;
+    const uint64_t max_fence = (UINT64_C(1) << 40) - 16;
+
+    if (!linear || !tiled || !words || capacity < head + tail || (drawn | copied | complete) & 15 ||
+        drawn > max_fence || copied > max_fence || complete > max_fence ||
+        drawn == copied || drawn == complete || copied == complete || !sequence ||
+        linear->address > max_fence || linear->bytes > max_fence + 16 - linear->address ||
+        tiled->address > max_fence || tiled->bytes > max_fence + 16 - tiled->address) {
+        return 0;
+    }
+
+    const uint64_t semaphores[] = {drawn, copied, complete};
+    for (unsigned i = 0; i < sizeof(semaphores) / sizeof(*semaphores); ++i) {
+        if (semaphoreIntersects(linear, semaphores[i]) || semaphoreIntersects(tiled, semaphores[i])) {
+            return 0;
+        }
+    }
+
+    size_t transfer = encodeColorTransfer(linear, tiled, rect, x, y, true, copied, sequence,
+        words + head, capacity - head - tail);
+    if (!transfer) {
+        return 0;
+    }
+
+    // The GPU observes drawn before launching the companion copy engine.
+    // Wait again after the transfer to protect the tiled source against the
+    // next render and the linear destination against P96 or CPU access.
+    encodeEndReport(words, drawn, sequence);
+    acquireSequence(words + report_words, drawn, sequence);
+    acquireSequence(words + head + transfer, copied, sequence);
+    encodeEndReport(words + head + transfer + acquire_words, complete, sequence);
+    return head + transfer + tail;
+}
+
+size_t encodeGm206QueuedStore(const struct Gm206Surface* linear, const struct Gm206Surface* tiled,
+    uint64_t drawn, uint64_t copied, uint64_t complete, uint32_t sequence, uint32_t* words, size_t capacity)
+{
+    if (!linear || !tiled || linear->width != tiled->width || linear->height != tiled->height) {
+        return 0;
+    }
+
+    struct Gm206Rect all = {0, 0, tiled->width, tiled->height};
+    return encodeGm206QueuedStoreRect(linear, tiled, all, 0, 0, drawn, copied, complete, sequence, words, capacity);
 }
 
 size_t finishGm206DrawBatch(struct Gm206DrawBatch* batch)

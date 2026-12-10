@@ -14,6 +14,7 @@ struct Gm206CeRoute {
 
 // Select an available dedicated CE0/CE1 runlist from the GPU's TOP table.
 bool findGm206Ce(const struct NvidiaRegisters* registers, struct Gm206CeRoute* route);
+bool findUnusedGm206Ce(const struct Gm206Fifo* fifo, uint32_t reset_mask, struct Gm206CeRoute* route);
 
 // All addresses are canonical GPU VAs. Each submission binds class B0B5 on
 // subchannel 4 and releases sequence at fence after completing the copies.
@@ -51,3 +52,5 @@ enum Gm206Submit deferGm206CeFill(struct Gm206Ce* ce, const struct Gm206Surface*
     struct Gm206Rect rect, uint32_t pen);
 bool drainGm206Ce(struct Gm206Ce* ce);
 bool closeGm206Ce(struct Gm206Ce* ce);
+bool closeGm206CopyPackets(struct Gm206Queue* queue, struct Gm206PacketSlot* slots,
+    unsigned capacity, unsigned* head, unsigned* count, unsigned engine);

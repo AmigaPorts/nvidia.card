@@ -5,10 +5,14 @@
 #include "gm206_vm.h"
 #include "gm206_vram.h"
 
+enum { GM206_ASYNC_SLOTS = 8, GM206_WIDE_SLOT_BYTES = 320 * 1024 };
+
 struct Gm206GrContext {
     struct Gm206Vm vm;
     uint32_t instance, queue, tables, image, patches, scratch;
     uint64_t image_va, entries_va, scratch_va;
+    uint32_t upload_queue;
+    uint64_t upload_entries_va;
     uint32_t patch_count;
     bool bound, ready;
     uint16_t legacy_front_face;

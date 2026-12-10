@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MPL-2.0
 cmake_minimum_required(VERSION 3.14.0)
-project(nvidia.card LANGUAGES C VERSION 1.11)
+project(nvidia.card LANGUAGES C VERSION 1.12)
 
 set(CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
 
@@ -41,12 +41,19 @@ target_link_libraries(nvidia_hardware PRIVATE pcie)
 target_compile_options(nvidia_hardware PRIVATE -Os -m68040 -fomit-frame-pointer
     -ffreestanding -fno-builtin -fno-common -Wall -Wextra -Werror)
 
+add_library(nvidia_viewport OBJECT src/viewport.c)
+target_link_libraries(nvidia_viewport PRIVATE rtg3d)
+target_compile_options(nvidia_viewport PRIVATE -Os -m68040 -m68881 -fomit-frame-pointer
+    -ffreestanding -fno-builtin -fno-common -Wall -Wextra -Werror)
+
 add_executable(nvidia.card
     src/main.c
     src/scanout.c
     src/gm206_card.c
     src/gm206_channel.c
     src/gm206_output.c
+    src/gm206_audio.c
+    src/hdmi_edid.c
     src/blitter.c
     src/gm206_2d.c
     src/gm206_vm.c
@@ -65,6 +72,8 @@ add_executable(nvidia.card
 
 target_include_directories(nvidia.card PRIVATE include include/private)
 target_compile_definitions(nvidia.card PRIVATE
+    RTG3D_COMPILER_WORKER
+    RTG3D_RESOURCE_CACHE
     VERSION_STRING="${VERSTRING}"
     LIBRARY_VERSION=${PROJECT_VERSION_MAJOR}
     LIBRARY_REVISION=${PROJECT_VERSION_MINOR}
@@ -72,11 +81,12 @@ target_compile_definitions(nvidia.card PRIVATE
 )
 target_compile_options(nvidia.card PRIVATE -Os -m68040 -fomit-frame-pointer
     -ffreestanding -fno-builtin -fno-common -Wall -Wextra -Werror)
+set_source_files_properties(src/gm206_card.c src/gm206_3d.c PROPERTIES COMPILE_OPTIONS -O2)
 set_property(TARGET nvidia.card APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/ldscript.lds")
 target_link_options(nvidia.card PRIVATE -m68020 -nostdlib -nostartfiles -s
     "-Wl,-T${CMAKE_CURRENT_SOURCE_DIR}/ldscript.lds"
     "-Wl,-Map,${CMAKE_CURRENT_BINARY_DIR}/nvidia.card.map")
-target_link_libraries(nvidia.card PRIVATE nvidia_hardware nvidia_program pcie rtg3d gcc)
+target_link_libraries(nvidia.card PRIVATE nvidia_hardware nvidia_viewport nvidia_program pcie rtg3d gcc)
 
 check_rom(nvidia.card nvidia.card)
 bin_to_header(nvidia.card)
