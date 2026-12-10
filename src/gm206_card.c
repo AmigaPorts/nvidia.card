@@ -4272,7 +4272,8 @@ static BOOL compilerPath(struct DosLibrary* DOSBase, char* escaped, struct Gm206
     return FALSE;
 }
 
-static LONG runShaderCompiler(struct DosLibrary* DOSBase, const char* command, BOOL asynchronous, const char* logPath)
+static LONG runShaderCompiler(struct DosLibrary* DOSBase, const char* command, BOOL asynchronous, const char* logPath,
+    LONG* secondary)
 {
     BPTR input = Open("NIL:", MODE_OLDFILE);
     BPTR output = Open((STRPTR)(logPath ? logPath : "NIL:"), MODE_NEWFILE);
@@ -4282,6 +4283,9 @@ static LONG runShaderCompiler(struct DosLibrary* DOSBase, const char* command, B
         struct TagItem tags[] = {{SYS_Input, input}, {SYS_Output, output}, {SYS_Asynch, asynchronous},
             {NP_StackSize, 4UL << 20}, {NP_WindowPtr, (ULONG)-1}, {TAG_DONE, 0}};
         status = SystemTagList((STRPTR)command, tags);
+        if (secondary) {
+            *secondary = IoErr();
+        }
     }
     if (!asynchronous || status == -1) {
         if (input) {
@@ -4338,7 +4342,7 @@ static BOOL startRtgCompiler(struct ExecBase* SysBase, struct DosLibrary* DOSBas
 
     char command[sizeof(compiler->executable) + sizeof(compiler->name) + sizeof(" SERVER ")];
     shaderText(shaderText(shaderText(command, compiler->executable), " SERVER "), compiler->name);
-    if (runShaderCompiler(DOSBase, command, TRUE, NULL) != -1) {
+    if (runShaderCompiler(DOSBase, command, TRUE, NULL, NULL) != -1) {
         for (unsigned ticks = 0; ticks < 1500; ticks += 2) {
             Forbid();
             BOOL ready = FindPort((STRPTR)compiler->name) != NULL;
@@ -4397,12 +4401,15 @@ static BOOL workerCompile(struct ExecBase* SysBase, struct DosLibrary* DOSBase, 
         // executable once instead of waiting for an unavailable port per link.
         char probe[sizeof(compiler->executable) + sizeof(" SERVER?")];
         shaderText(shaderText(probe, path), " SERVER?");
-        LONG capability = runShaderCompiler(DOSBase, probe, FALSE, NULL);
+        LONG secondary = 0;
+        LONG capability = runShaderCompiler(DOSBase, probe, FALSE, NULL, &secondary);
         if (capability != RETURN_OK) {
-            if (capability < 0) {
-                FreeVec(compiler);
-            } else {
+            // The legacy compiler returns RETURN_FAIL for an unknown command.
+            // A DOS launch error says nothing about the executable's protocol.
+            if (capability == RETURN_FAIL && !secondary) {
                 *slot = compiler;
+            } else {
+                FreeVec(compiler);
             }
             return FALSE;
         }
@@ -4551,7 +4558,7 @@ static LONG validateSharedGlsl(struct ExecBase* SysBase, struct Gm206Compiler** 
                 ++tail;
             }
             shaderText(shaderText(shaderText(tail, profile), " "), paths[0]);
-            result = runShaderCompiler(DOSBase, command, FALSE, paths[4]);
+            result = runShaderCompiler(DOSBase, command, FALSE, paths[4], NULL);
         }
 
         if (result == RETURN_OK) {
@@ -4720,7 +4727,7 @@ static LONG compileSharedGlsl(struct ExecBase* SysBase, struct Gm206Compiler** w
             for (unsigned i = 0; i < 4; ++i) {
                 tail = shaderText(shaderText(tail, " "), paths[i]);
             }
-            result = runShaderCompiler(DOSBase, command, FALSE, NULL);
+            result = runShaderCompiler(DOSBase, command, FALSE, NULL, NULL);
         }
         if (result == RETURN_OK) {
             status = readShaderBinary(SysBase, DOSBase, paths[3], data, bytes);
