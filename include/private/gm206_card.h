@@ -9,6 +9,7 @@
 struct Gm206Card;
 struct BoardInfo;
 struct ExecBase;
+struct Library;
 struct RenderInfo;
 struct G84DrawTarget;
 struct G84ClipVertex;
@@ -16,7 +17,8 @@ struct G84RenderCommand;
 struct NvidiaStencilState;
 
 struct Gm206Card* findGm206Board(struct List* boards, struct BoardInfo* board);
-BOOL findGm206Card(struct List* boards, struct BoardInfo* board, struct ExecBase* SysBase);
+// Takes over the open PCI reference, closing it when no card is acquired.
+BOOL findGm206Card(struct List* boards, struct BoardInfo* board, struct ExecBase* SysBase, struct Library* PCIEBase);
 unsigned gm206ClockCount(const struct Gm206Card* card);
 BOOL initGm206Card(struct Gm206Card* card);
 BOOL releaseGm206Cards(struct List* boards, struct ExecBase* SysBase);

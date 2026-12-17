@@ -1370,13 +1370,10 @@ struct Gm206Card* findGm206Board(struct List* boards, struct BoardInfo* board)
     return NULL;
 }
 
-BOOL findGm206Card(struct List* boards, struct BoardInfo* board, struct ExecBase* SysBase)
+BOOL findGm206Card(struct List* boards, struct BoardInfo* board, struct ExecBase* SysBase, struct Library* PCIEBase)
 {
-    struct Library* PCIEBase = OpenLibrary("pcie.library", 2);
-    if (!PCIEBase) {
-        return FALSE;
-    }
     struct pci_dev* device = NULL;
+
     while ((device = pci_find_device(0x10de, 0x1401, device))) {
         struct Gm206Card* card = AllocVec(sizeof(*card), MEMF_PUBLIC | MEMF_CLEAR);
         if (!card) {

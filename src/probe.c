@@ -78,7 +78,7 @@ static const char* pciFailure(enum NvidiaPciResult result)
         case NVIDIA_PCI_DISABLED:
             return "PCI memory decoding is disabled";
         case NVIDIA_PCI_UNMAPPED:
-            return "BAR0 is not accessible through pcie.library";
+            return "BAR0 is not accessible through the PCI library";
         default:
             return "invalid PCI attributes";
     }
@@ -402,8 +402,8 @@ static LONG probe(struct ExecBase* SysBase)
     if (!DOSBase) {
         return RETURN_FAIL;
     }
-    LONG options[5] = {0};
-    struct RDArgs* args = ReadArgs("ENABLE/S,ROM/K,POST/S,HDMI/S,EDID/K", options, NULL);
+    LONG options[6] = {0};
+    struct RDArgs* args = ReadArgs("ENABLE/S,ROM/K,POST/S,HDMI/S,EDID/K,PCI/S", options, NULL);
     if (!args) {
         PrintFault(IoErr(), "NvidiaInfo");
         CloseLibrary((struct Library*)DOSBase);
@@ -416,6 +416,15 @@ static LONG probe(struct ExecBase* SysBase)
     BOOL requested_rom = output_path != NULL;
     BOOL hdmi = options[3] != 0;
     CONST_STRPTR edid = (CONST_STRPTR)options[4];
+    BOOL pci_only = options[5] != 0;
+
+    if (pci_only && (enable_decode || requested_rom || hdmi || edid)) {
+        PutStr("Use PCI alone to inspect the PCI assignments.\n");
+        FreeArgs(args);
+        CloseLibrary((struct Library*)DOSBase);
+        return RETURN_ERROR;
+    }
+
     if (edid && !hdmi) {
         PutStr("EDID requires HDMI.\n");
         FreeArgs(args);
@@ -424,13 +433,16 @@ static LONG probe(struct ExecBase* SysBase)
     }
     BOOL saved_rom = FALSE;
     Printf((CONST_STRPTR) "%s\nNVIDIA register diagnostic.\n", (ULONG)(uintptr_t)version);
-    struct Library* PCIEBase = OpenLibrary("pcie.library", 2);
+    struct Library* PCIEBase = openNvidiaPci(SysBase);
     if (!PCIEBase) {
-        PutStr("Cannot open pcie.library version 2.\n");
+        PutStr("Cannot open pcie.library or bcmpcie.library version 2.\n");
         FreeArgs(args);
         CloseLibrary((struct Library*)DOSBase);
         return RETURN_FAIL;
     }
+    Printf((CONST_STRPTR) "Using %s %lu.%lu\n", (ULONG)PCIEBase->lib_Node.ln_Name,
+        (ULONG)PCIEBase->lib_Version, (ULONG)PCIEBase->lib_Revision);
+
     struct TagItem filter[] = {{PRM_Vendor, 0x10de}, {PRM_Class, 3},
         {hdmi ? PRM_Device : TAG_IGNORE, 0x1401}, {TAG_DONE, 0}};
     struct pci_dev* board = NULL;
@@ -447,6 +459,22 @@ static LONG probe(struct ExecBase* SysBase)
             continue;
         }
         Printf((CONST_STRPTR) "PCI %lu:%lu.%lu NVIDIA %04lx\n", bus, slot, function, device);
+        if (pci_only) {
+            for (ULONG index = 0; index < 6; ++index) {
+                ULONG address = 0, bytes = 0, flags = 0;
+                struct TagItem bar[] = {{PRM_MemoryAddr0 + index, (ULONG)&address},
+                    {PRM_MemorySize0 + index, (ULONG)&bytes}, {PRM_MemoryFlags0 + index, (ULONG)&flags}, {TAG_DONE, 0}};
+
+                if (GetBoardAttrsA(board, bar) != 3) {
+                    Printf((CONST_STRPTR) "  BAR%lu attributes unavailable\n", index);
+                    result = RETURN_WARN;
+                } else if (bytes || index < 2) {
+                    Printf((CONST_STRPTR) "  BAR%lu logical %08lx size %08lx flags %lx\n", index, address, bytes, flags);
+                }
+            }
+            continue;
+        }
+
         struct NvidiaPci* state = AllocMem(sizeof(*state), MEMF_PUBLIC | MEMF_CLEAR);
         if (!state) {
             result = RETURN_FAIL;

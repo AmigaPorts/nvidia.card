@@ -8,6 +8,36 @@
 #include "pci.h"
 
 static struct Library library;
+static struct Library bcm;
+static struct ExecBase* const exec = (struct ExecBase*)&library;
+static BOOL have_pcie, have_bcm;
+static unsigned opens;
+
+struct Library* mockOpen(struct ExecBase* base, const char* name, ULONG version)
+{
+    assert(base == exec && version == 2);
+    if (++opens == 1) {
+        assert(!strcmp(name, "pcie.library"));
+        return have_pcie ? &library : NULL;
+    }
+
+    assert(opens == 2 && !strcmp(name, "bcmpcie.library"));
+    return have_bcm ? &bcm : NULL;
+}
+
+static void checkProviders(void)
+{
+    for (unsigned providers = 0; providers < 4; ++providers) {
+        have_pcie = providers & 1;
+        have_bcm = providers & 2;
+        opens = 0;
+        struct Library* expected = have_pcie ? &library : (have_bcm ? &bcm : NULL);
+
+        assert(openNvidiaPci(exec) == expected);
+        assert(opens == (have_pcie ? 1u : 2u));
+    }
+}
+
 static struct pci_dev board;
 static struct NvidiaPci state;
 static struct Node other_owner;
@@ -148,6 +178,7 @@ static void reset(void)
 
 int main(void)
 {
+    checkProviders();
     reset();
     assert(claimNvidiaRegisters(NULL, &board, &state, FALSE) == NVIDIA_PCI_INVALID);
     fixture.owner = &other_owner;

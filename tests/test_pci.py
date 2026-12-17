@@ -25,6 +25,12 @@ typedef void* APTR;
 #include <exec/types.h>
 struct Node { UBYTE* ln_Name; };
 """,
+    "proto/exec.h": """#pragma once
+#include <exec/types.h>
+struct ExecBase;
+struct Library* mockOpen(struct ExecBase*, const char*, ULONG);
+#define OpenLibrary(name,version) mockOpen(SysBase,name,version)
+""",
     "proto/pcie.h": """#pragma once
 #include <exec/nodes.h>
 #include <libraries/openpci.h>

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 // NVIDIA Picasso96 driver. Library organization follows VideoCore.card
-// by Michal Schulz (MPL-2.0); all hardware access is through public pcie.library.
+// by Michal Schulz (MPL-2.0). Both PCI libraries expose the same 68k API.
 #include "render.h"
 #include "gm206_card.h"
 
@@ -58,7 +58,7 @@ static BOOL findCard(struct BoardInfo* board asm("a0"), struct NvidiaBase* base 
     if (!board || findInstance(base, board) || findGm206Board(&base->gm206_boards, board)) {
         return FALSE;
     }
-    struct Library* PCIEBase = OpenLibrary("pcie.library", 2);
+    struct Library* PCIEBase = openNvidiaPci(SysBase);
 
     if (!PCIEBase) {
         return FALSE;
@@ -95,8 +95,7 @@ static BOOL findCard(struct BoardInfo* board asm("a0"), struct NvidiaBase* base 
         }
     }
     FreeMem(instance, sizeof(*instance));
-    CloseLibrary(PCIEBase);
-    return findGm206Card(&base->gm206_boards, board, SysBase);
+    return findGm206Card(&base->gm206_boards, board, SysBase, PCIEBase);
 }
 
 static unsigned formatDepth(RGBFTYPE format)

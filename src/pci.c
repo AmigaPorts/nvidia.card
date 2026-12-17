@@ -4,7 +4,19 @@
 #include <stdint.h>
 #include <libraries/pcitags.h>
 #define __NOLIBBASE__
+#include <proto/exec.h>
 #include <proto/pcie.h>
+
+struct Library* openNvidiaPci(struct ExecBase* SysBase)
+{
+    struct Library* library = OpenLibrary("pcie.library", 2);
+
+    if (!library) {
+        library = OpenLibrary("bcmpcie.library", 2);
+    }
+
+    return library;
+}
 
 enum NvidiaPciResult claimNvidiaRegisters(
     struct Library* PCIEBase, struct pci_dev* board, struct NvidiaPci* state, BOOL enable_decode)
