@@ -9,8 +9,11 @@ display modes, hardware rectangle fills and copies, and textured 3D rendering.
 | GeForce GTX 960 (GM206) | `10de:1401` | HDMI, including 1920×1080 |
 
 Install `nvidia.card` in `LIBS:Picasso96/` and set `BOARDTYPE=nvidia` in the
-Picasso96 monitor tooltypes. Requires Picasso96 and `pcie.library` 2.0 or
-later. Use `NvidiaInfo` to inspect the card and its output routing.
+Picasso96 monitor tooltypes. The driver and `NvidiaInfo` open `pcie.library`
+or [`bcmpcie.library`](https://github.com/rondoval/emu68-pcie-library) version 2 or later.
+On PiStorm, keep the Pi PCI stack. Run `NvidiaInfo PCI` to check the library,
+device ID and BAR assignments without claiming the GPU or reading its registers.
+PiStorm hardware testing is pending.
 
 When the monitor supplies EDID, the driver publishes it as
 `ENV:P96-<board>-<unit>.edid`. `P96Modes` reads it automatically and adds
@@ -21,7 +24,9 @@ Use the profile's board name when generating modes. [P96Modes source](https://gi
 P96Modes DEVS:Picasso96Settings RAM:Picasso96Settings.new ALL BOARD="GTX 960"
 ```
 
-For textured 3D, install `minigl.library` in `LIBS:`. The GTX 960 fetches
+For GTX 960 3D, install [rtg3d.library](https://github.com/AmigaPorts/rtg3d.library/releases),
+`gm206glslc` and your choice of MiniGL, GLES2 or GLES3 in `LIBS:` before
+loading the monitor. Both GLES archives include `gm206glslc`. The GTX 960 fetches
 vertices by DMA and accelerates overlapping framebuffer copies for scrolling.
 The GTX 960 programmable interface supports compiled vertex and fragment
 shaders and uniforms. The GLES libraries use independent texture bindings for
@@ -34,6 +39,9 @@ masked clears with completion fences, and front- and back-face culling.
 
 For GTX 960 3D, copy `acr/` and `gr/` from the `linux-firmware`
 package's `nvidia/gm206/` directory into `DEVS:Firmware/nvidia/gm206/`.
+
+On the GTX 960, activating an HDMI mode publishes the monitor's audio capabilities
+to the NVIDIA HD Audio codec. The separate `hdaudio.audio` AHI driver provides stereo playback.
 
 ## Building
 
