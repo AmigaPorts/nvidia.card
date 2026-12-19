@@ -617,11 +617,15 @@ static LONG readStatus(APTR device asm("a0"), struct NvidiaStatus* status asm("a
 
     struct ExecBase* SysBase = base->card.ExecBase;
     struct NvidiaDisplayCheck sample = {.lut_matches = -1};
-    BOOL check_lut = bytes >= sizeof(sample);
+    const ULONG display_size = offsetof(struct NvidiaDisplayCheck, link);
+    BOOL check_lut = bytes >= display_size;
     LONG result = collectStatus(base, device, &sample, check_lut);
 
     ULONG length = bytes >= sizeof(sample.status) ? sizeof(sample.status) : original_size;
-    CopyMem(&sample, status, check_lut ? sizeof(sample) : length);
+    if (check_lut) {
+        length = bytes >= sizeof(sample) ? sizeof(sample) : display_size;
+    }
+    CopyMem(&sample, status, length);
     return result;
 }
 

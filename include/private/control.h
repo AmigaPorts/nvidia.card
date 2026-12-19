@@ -19,9 +19,23 @@ struct NvidiaStatus {
     ULONG core_khz, memory_khz;
 };
 
+enum {
+    NV_LINK_UNKNOWN, NV_LINK_OWNER, NV_LINK_TOPOLOGY, NV_LINK_GPU, NV_LINK_BRIDGE,
+    NV_LINK_DISAGREE, NV_LINK_LIMIT, NV_LINK_SPEEDS, NV_LINK_AUDIO_OWNED,
+    NV_LINK_AUDIO_BUSY, NV_LINK_REFUSED, NV_LINK_RESTORED, NV_LINK_TRAINED
+};
+
+// Acquisition only. Do not retry link training while DMA is active.
+struct NvidiaLinkCheck {
+    UBYTE initial, common, limit, selected;
+    UBYTE attempted, errors, reason;
+};
+
 // Only an explicit diagnostic requests PCI reads of the display LUT.
 struct NvidiaDisplayCheck {
     struct NvidiaStatus status;
     LONG lut_matches;
     UWORD lut_rgb[3];
+    // Appended in 1.25. Keep the 1.24 display check prefix intact.
+    struct NvidiaLinkCheck link;
 };

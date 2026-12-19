@@ -233,6 +233,7 @@ struct Gm206Card {
     uint32_t batch_words[GM206_GR_DMA_PUSH_WORDS];
     BOOL enabled_master;
     unsigned restore_generation;
+    struct NvidiaLinkCheck link;
     __typeof__(((struct BoardInfo*)0)->AllocCardMem) allocate;
     __typeof__(((struct BoardInfo*)0)->AllocCardMemAbs) allocate_abs;
     BOOL initialized, selected, visible;
@@ -1183,6 +1184,7 @@ static BOOL requestLink(struct Gm206Card* card, const struct Gm206LinkEnd* root,
         // BOOT0 transactions over the four intervals before enabling DMA.
         if (gen > card->restore_generation) {
             if (!errorsStable(PCIEBase, root) || !errorsStable(PCIEBase, gpu)) {
+                card->link.errors |= 1u << gen;
                 return FALSE;
             }
             for (unsigned j = 0; j < 4096; ++j) {
@@ -1205,14 +1207,18 @@ static BOOL setCardLink(struct Gm206Card* card, BOOL restore)
     struct pci_dev* parent = NULL;
     struct pci_dev* audio = NULL;
     struct pci_dev* dev = NULL;
+    struct NvidiaLinkCheck release;
+    struct NvidiaLinkCheck* link = restore ? &release : &card->link;
     ULONG bus = ~0UL, owner = 0;
     struct TagItem attrs[] = {{PRM_BusNumber, (ULONG)&bus}, {PRM_BoardOwner, (ULONG)&owner}, {TAG_DONE, 0}};
 
+    link->reason = NV_LINK_OWNER;
     if (GetBoardAttrsA(gpu, attrs) != 2 || !bus || bus > 255 || owner != (ULONG)&card->pci.owner ||
         card->pci.register_size < 0x8c1c4 || (gpu->devfn & 7)) {
         return !restore;
     }
 
+    link->reason = NV_LINK_TOPOLOGY;
     while ((dev = pci_find_device(0xffff, 0xffff, dev))) {
         if ((dev->devclass >> 8) == 0x0604 && pci_read_config_byte(0x19, dev) == bus) {
             if (parent) {
@@ -1238,9 +1244,20 @@ static BOOL setCardLink(struct Gm206Card* card, BOOL restore)
     }
 
     struct Gm206LinkEnd ep, root;
-    if (!audio || !describeEnd(PCIEBase, gpu, &ep, FALSE) ||
-        !describeEnd(PCIEBase, parent, &root, TRUE) ||
-        ep.width != root.width || ep.generation != root.generation) {
+    if (!audio) {
+        return !restore;
+    }
+    if (!describeEnd(PCIEBase, gpu, &ep, FALSE)) {
+        link->reason = NV_LINK_GPU;
+        return !restore;
+    }
+    link->initial = ep.generation;
+    if (!describeEnd(PCIEBase, parent, &root, TRUE)) {
+        link->reason = NV_LINK_BRIDGE;
+        return !restore;
+    }
+    if (ep.width != root.width || ep.generation != root.generation) {
+        link->reason = NV_LINK_DISAGREE;
         return !restore;
     }
 
@@ -1249,34 +1266,47 @@ static BOOL setCardLink(struct Gm206Card* card, BOOL restore)
     if (!restore) {
         ULONG cap = card->output.display.registers.read32(&card->pci, 0x8c1c0);
         ULONG features = card->output.display.registers.read32(&card->pci, 0x2241c);
-        gen = gm206FasterLink(speeds, ep.generation, gm206LinkLimit(cap, features));
+        link->common = gm206FasterLink(speeds, 0, 3);
+        link->limit = gm206LinkLimit(cap, features);
+        gen = gm206FasterLink(speeds, ep.generation, link->limit);
         if (!gen) {
+            link->reason = NV_LINK_LIMIT;
             return TRUE;
         }
     }
 
     if (!(speeds & (1u << gen)) || !(speeds & (1u << ep.generation))) {
+        link->reason = NV_LINK_SPEEDS;
         return !restore;
     }
 
     struct TagItem claim[] = {{PRM_BoardOwner, (ULONG)&card->pci.owner}, {TAG_DONE, 0}};
     if (!SetBoardAttrsA(audio, claim)) {
+        link->reason = NV_LINK_AUDIO_OWNED;
         return !restore;
     }
 
     BOOL ok = !restore;
+    link->reason = NV_LINK_AUDIO_BUSY;
     if (audioQuiet(PCIEBase, audio)) {
         // A failed attempt can set sticky corrected-error bits. Keep that
         // evidence and compare the next candidate against its own baseline.
         while (!restore && gen) {
+            link->attempted |= 1u << gen;
             BOOL trained = requestLink(card, &root, &ep, gen);
             if (trained && errorsStable(PCIEBase, &root) && errorsStable(PCIEBase, &ep)) {
+                link->selected = gen;
+                link->reason = NV_LINK_TRAINED;
                 break;
             }
             if (!card->restore_generation) {
+                link->reason = NV_LINK_REFUSED;
                 break;
             }
 
+            if (trained) {
+                link->errors |= 1u << gen;
+            }
             root.corrected = ReadExtConfigLong(root.aer + 16, root.dev);
             ep.corrected = ReadExtConfigLong(ep.aer + 16, ep.dev);
             gen = gm206FasterLink(speeds, ep.generation, gen - 1);
@@ -1290,6 +1320,7 @@ static BOOL setCardLink(struct Gm206Card* card, BOOL restore)
             ok = requestLink(card, &root, &ep, card->restore_generation) &&
                 !ReadExtConfigLong(ep.aer + 4, ep.dev) && !ReadExtConfigLong(root.aer + 4, root.dev);
             if (ok) {
+                link->reason = NV_LINK_RESTORED;
                 card->restore_generation = 0;
             }
         }
@@ -7564,6 +7595,7 @@ LONG readGm206Status(struct List* boards, APTR device, struct NvidiaDisplayCheck
         status->queue_error = card->async.failed || card->async.lost;
         ReleaseSemaphore(&card->engine_lock);
         if (check_lut) {
+            CopyMem(&card->link, &sample->link, sizeof(card->link));
             sample->lut_matches = checkGm206LinearLut(&card->output, sample->lut_rgb);
         }
         ReleaseSemaphore(&card->display_lock);

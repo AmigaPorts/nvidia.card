@@ -429,6 +429,81 @@ static BOOL check2D(void)
     return ok;
 }
 
+// Exercise the Intuition pen to true-color conversion before the card callbacks.
+static BOOL checkPens(void)
+{
+    static const char* const names[] = {
+        "Detail", "Block", "Text", "Shine", "Shadow", "Fill", "Fill text",
+        "Background", "Highlight", "Bar detail", "Bar block", "Bar trim", "Bar contour"
+    };
+    if (GfxBase->LibNode.lib_Version < 39) {
+        PutStr("CHECKPENS requires graphics.library V39.\n");
+        return FALSE;
+    }
+
+    struct Screen* screen = LockPubScreen(NULL);
+    if (!drawingBoard(screen)) {
+        if (screen) {
+            UnlockPubScreen(NULL, screen);
+        }
+        PutStr("The public screen has no available NVIDIA drawing interface.\n");
+        return FALSE;
+    }
+
+    struct BitMap* front = screen->RastPort.BitMap;
+    struct ColorMap* map = screen->ViewPort.ColorMap;
+    struct DrawInfo* draw = GetScreenDrawInfo(screen);
+    struct BitMap* bitmap = AllocBitMap(128, 16, GetBitMapAttr(front, BMA_DEPTH), BMF_CLEAR, front);
+    BOOL ok = FALSE;
+
+    if (map && map->Count >= 2 && draw && bitmap &&
+        p96GetBitMapAttr(bitmap, P96BMA_RGBFORMAT) == p96GetBitMapAttr(front, P96BMA_RGBFORMAT)) {
+        struct RastPort rp;
+        InitRastPort(&rp);
+        rp.BitMap = bitmap;
+        SetDrMd(&rp, JAM2);
+        UWORD bits[8][8];
+        memset(bits, 0x55, sizeof(bits));
+        unsigned tested = 0;
+        unsigned failures = 0;
+        printf("Role          Pen  Palette  Fill    Template\n");
+        for (unsigned i = 0; i < draw->dri_NumPens && i < sizeof(names) / sizeof(*names); ++i) {
+            UWORD pen = draw->dri_Pens[i];
+            if (pen >= map->Count) {
+                continue;
+            }
+
+            ULONG channels[3];
+            GetRGB32(map, pen, 1, channels);
+            ULONG rgb = ((channels[0] >> 24) << 16) | ((channels[1] >> 24) << 8) | (channels[2] >> 24);
+            SetAPen(&rp, pen);
+            SetBPen(&rp, pen ? 0 : 1);
+            RectFill(&rp, 0, 0, 127, 7);
+            BltTemplate(bits, 0, 16, &rp, 0, 8, 128, 8);
+            ULONG fill = p96ReadPixel(&rp, 32, 4) & 0xffffff;
+            ULONG text = p96ReadPixel(&rp, 33, 12) & 0xffffff;
+            printf("%-12s %4u  %06lx   %06lx  %06lx\n", names[i], (unsigned)pen, rgb, fill, text);
+            ++tested;
+            if (fill != text) {
+                ++failures;
+            }
+        }
+        printf("%u roles, %u fill/template differences\n", tested, failures);
+        ok = tested && !failures;
+    } else {
+        PutStr("No matching offscreen bitmap or screen palette.\n");
+    }
+
+    if (bitmap) {
+        FreeBitMap(bitmap);
+    }
+    if (draw) {
+        FreeScreenDrawInfo(screen, draw);
+    }
+    UnlockPubScreen(NULL, screen);
+    return ok;
+}
+
 // Leave the last attempted operation visible even if the machine locks up.
 static void reportStage(const char* stage)
 {
@@ -700,6 +775,47 @@ static BOOL check3D(BPTR file, BOOL gm206)
     return ok;
 }
 
+static BOOL reportLink(BPTR file, const struct NvidiaLinkCheck* link)
+{
+    static const char* const reasons[] = {
+        [NV_LINK_OWNER] = "GPU ownership or resources unavailable",
+        [NV_LINK_TOPOLOGY] = "could not isolate GPU and audio functions",
+        [NV_LINK_GPU] = "GPU link or error checks failed",
+        [NV_LINK_BRIDGE] = "bridge link or error checks failed",
+        [NV_LINK_DISAGREE] = "bridge and GPU disagree",
+        [NV_LINK_LIMIT] = "no faster permitted speed",
+        [NV_LINK_SPEEDS] = "inconsistent supported speeds",
+        [NV_LINK_AUDIO_OWNED] = "could not claim audio function",
+        [NV_LINK_AUDIO_BUSY] = "audio function not idle",
+        [NV_LINK_REFUSED] = "GPU not ready for retraining",
+        [NV_LINK_RESTORED] = "restored initial speed",
+        [NV_LINK_TRAINED] = "trained"
+    };
+    if (!link->reason || link->reason >= sizeof(reasons) / sizeof(*reasons)) {
+        return TRUE;
+    }
+    if (FPrintf(file, (CONST_STRPTR)"PCIe startup   %s\n", (ULONG)reasons[link->reason]) < 0) {
+        return FALSE;
+    }
+    if (link->initial && FPrintf(file, (CONST_STRPTR)"  Initial Gen%lu\n", (ULONG)link->initial) < 0) {
+        return FALSE;
+    }
+    if (link->limit && FPrintf(file, (CONST_STRPTR)"  Common target Gen%lu, GPU limit Gen%lu\n",
+            (ULONG)link->common, (ULONG)link->limit) < 0) {
+        return FALSE;
+    }
+    for (unsigned gen = 3; gen >= 2; --gen) {
+        if (link->attempted & (1u << gen)) {
+            const char* result = link->selected == gen ? "stable" :
+                (link->errors & (1u << gen)) ? "PCIe errors" : "training failed";
+            if (FPrintf(file, (CONST_STRPTR)"  Gen%lu   %s\n", (ULONG)gen, (ULONG)result) < 0) {
+                return FALSE;
+            }
+        }
+    }
+    return TRUE;
+}
+
 static BOOL checkDisplay(BPTR file, const struct Board* board)
 {
     if (board->id != 0x1401 || !NvidiaBase || NvidiaBase->lib_Version != 1 ||
@@ -709,6 +825,9 @@ static BOOL checkDisplay(BPTR file, const struct Board* board)
 
     struct NvidiaDisplayCheck check = {.lut_matches = -1};
     LONG result = NvidiaReadStatus(board->device, &check.status, sizeof(check));
+    if (result == NV_READY && !reportLink(file, &check.link)) {
+        return FALSE;
+    }
     if (result != NV_READY || check.lut_matches < 0) {
         return FPuts(file, "Display LUT   unavailable\n") >= 0;
     }
@@ -1061,10 +1180,22 @@ int main(int argc, char** argv)
         } while (ok && ++panel.selected < panel.count);
     } else if (ok && argc == 2 && !stricmp(argv[1], "CHECK2D")) {
         ok = check2D();
+    } else if (ok && argc == 2 && !stricmp(argv[1], "CHECKPENS")) {
+        ok = checkPens();
     } else if (ok && argc == 2 && !stricmp(argv[1], "CHECK3D")) {
         ok = test3D();
+    } else if (!ok) {
+        PutStr("Cannot open intuition.library or graphics.library V37.\n");
     } else if (argc > 1) {
-        PutStr("Usage: NvidiaControl [CHECK|CHECK2D|CHECK3D]\n");
+        printf("Expected one check. Received %d argument(s):", argc - 1);
+        for (int i = 1; i < argc; ++i) {
+            printf(" '%s'", argv[i]);
+        }
+        printf("\nRun one command at a time.\n"
+            "  NvidiaControl CHECK\n"
+            "  NvidiaControl CHECK2D\n"
+            "  NvidiaControl CHECKPENS\n"
+            "  NvidiaControl CHECK3D\n");
         ok = FALSE;
     } else if (ok) {
         loadPrefs(&panel);
