@@ -103,6 +103,7 @@ struct AsyncRing {
     uint64_t va, issued, completed, p96_ticket;
     unsigned head, count;
     BOOL failed, lost, disabled, p96_pending;
+    struct NvidiaQueueFault fault;
 };
 
 struct Gm206Uploads {
@@ -192,6 +193,8 @@ struct Gm206Card {
     struct Gm206GrContext gr_context;
     struct Gm206Queue gr_queue;
     struct Gm206GrConfig gr_config;
+    struct Gm206Clocks initial_clocks;
+    struct Gm206PerformanceLimits limits;
     struct Gm206Preos preos;
     struct Gm206VramRange ce_range, acr_range, gr_range;
     struct Gm206AcrSize acr_size;
@@ -593,6 +596,32 @@ static void reapAsync(struct Gm206Card* card)
     }
 }
 
+static void captureQueueFault(struct Gm206Card* card)
+{
+    struct NvidiaRegisters* io = &card->output.display.registers;
+    struct NvidiaQueueFault* fault = &card->async.fault;
+
+    fault->fifo = io->read32(io->context, 0x2100);
+    fault->graphics = io->read32(io->context, 0x400100);
+    fault->trap = io->read32(io->context, 0x400108);
+    fault->status = io->read32(io->context, 0x400700);
+
+    // Ignore stale MMU records and channels belonging to other engines.
+    uint32_t mask = io->read32(io->context, 0x259c);
+    while (mask && mask != UINT32_MAX) {
+        unsigned unit = __builtin_ctz(mask);
+        uint32_t base = 0x2800 + 16 * unit;
+        if (io->read32(io->context, base) == (card->gr_queue.instance >> 12)) {
+            fault->units = 1u << unit;
+            fault->addressLow = io->read32(io->context, base + 4);
+            fault->addressHigh = io->read32(io->context, base + 8);
+            fault->info = io->read32(io->context, base + 12);
+            break;
+        }
+        mask &= mask - 1;
+    }
+}
+
 static LONG waitAsync(struct Gm206Card* card, uint64_t ticket)
 {
     struct AsyncRing* ring = &card->async;
@@ -609,6 +638,7 @@ static LONG waitAsync(struct Gm206Card* card, uint64_t ticket)
         if (elapsed >= 2000000) {
             card->gr_ready = FALSE;
             ring->failed = TRUE;
+            captureQueueFault(card);
             if (abortGm206GrQueue(&card->gr_queue) && stopUploadQueue(card)) {
                 ring->p96_pending = FALSE;
                 while (ring->count) {
@@ -935,6 +965,7 @@ static BOOL readFirmware(struct Gm206Card* card)
                 struct Gm206Firmware fw;
                 BOOL own_preos = post == GM206_COLD_READY && readGm206Firmware(image, size, &fw) && fw.has_preos;
                 unsigned keep = own_preos ? size : legacy;
+                readGm206PerformanceLimits(image, size, &card->limits);
                 card->gr_config_valid = readGm206GrConfig(image, size, &card->gr_config);
                 if (card->gr_config_valid && card->gr_config.controls) {
                     unsigned end = card->gr_config.offset + 4u * (card->gr_config.controls + card->gr_config.values);
@@ -1423,6 +1454,7 @@ static BOOL acquireCard(struct Gm206Card* card, const struct NvidiaAperture* fra
     if (!findGm206VramRange(&out->display, vram.normal, aperture.size, &display_range)) {
         return FALSE;
     }
+    card->initial_clocks = readGm206Clocks(&out->display.registers);
     InitSemaphore(&card->display_lock);
     InitSemaphore(&card->engine_lock);
     if (card->gr_config_valid) {
@@ -4553,6 +4585,17 @@ struct Gm206Compiler {
     char executable[2 * MAX_COMPILER_PATH + 3];
 };
 
+// RTG3D serializes calls on each binding. Worker arguments must stay alive
+// through the reply, but the launch command is only needed during startup.
+struct Gm206ShaderWork {
+    char command[2 * MAX_COMPILER_PATH + 260];
+    char paths[5][48];
+    union {
+        char launch[2 * MAX_COMPILER_PATH + 3 + 48 + sizeof(" SERVER ")];
+        char absolute[5][MAX_COMPILER_PATH + 48];
+    };
+};
+
 static char* shaderText(char* out, const char* text)
 {
     while (*text) {
@@ -4668,7 +4711,8 @@ static void stopRtgCompiler(struct ExecBase* SysBase, struct Gm206Compiler** slo
     }
 }
 
-static BOOL startRtgCompiler(struct ExecBase* SysBase, struct DosLibrary* DOSBase, struct Gm206Compiler* compiler)
+static BOOL startRtgCompiler(struct ExecBase* SysBase, struct DosLibrary* DOSBase,
+    struct Gm206Compiler* compiler, char* command)
 {
     struct MsgPort* rendezvous = CreateMsgPort();
     if (!rendezvous) {
@@ -4687,7 +4731,6 @@ static BOOL startRtgCompiler(struct ExecBase* SysBase, struct DosLibrary* DOSBas
     AddPort(rendezvous);
     Permit();
 
-    char command[sizeof(compiler->executable) + sizeof(compiler->name) + sizeof(" SERVER ")];
     shaderText(shaderText(shaderText(command, compiler->executable), " SERVER "), compiler->name);
     if (runShaderCompiler(DOSBase, command, TRUE, NULL, NULL) != -1) {
         for (unsigned ticks = 0; ticks < 1500; ticks += 2) {
@@ -4731,9 +4774,10 @@ static BOOL sameCompiler(const struct Gm206Compiler* compiler, const struct Gm20
 }
 
 static BOOL workerCompile(struct ExecBase* SysBase, struct DosLibrary* DOSBase, struct Gm206Compiler** slot,
-    const char* path, const struct Gm206CompilerIdentity* identity, const char* profile, char paths[5][48],
+    struct Gm206ShaderWork* work, const struct Gm206CompilerIdentity* identity, const char* profile,
     unsigned files, const char* directory, LONG* status)
 {
+    const char* path = work->command;
     if (*slot && (!identity->bytes || !sameCompiler(*slot, identity, path))) {
         stopRtgCompiler(SysBase, slot);
     }
@@ -4750,10 +4794,9 @@ static BOOL workerCompile(struct ExecBase* SysBase, struct DosLibrary* DOSBase, 
 
         // The standalone compiler predates the worker protocol. Probe each
         // executable once instead of waiting for an unavailable port per link.
-        char probe[sizeof(compiler->executable) + sizeof(" SERVER?")];
-        shaderText(shaderText(probe, path), " SERVER?");
+        shaderText(shaderText(work->launch, path), " SERVER?");
         LONG secondary = 0;
-        LONG capability = runShaderCompiler(DOSBase, probe, FALSE, NULL, &secondary);
+        LONG capability = runShaderCompiler(DOSBase, work->launch, FALSE, NULL, &secondary);
         if (capability != RETURN_OK) {
             // The legacy compiler returns RETURN_FAIL for an unknown command.
             // A DOS launch error says nothing about the executable's protocol.
@@ -4772,7 +4815,7 @@ static BOOL workerCompile(struct ExecBase* SysBase, struct DosLibrary* DOSBase, 
         }
         compiler->quit->message.mn_Length = sizeof(*compiler->quit);
         compiler->quit->operation = GM206_QUIT;
-        if (!startRtgCompiler(SysBase, DOSBase, compiler)) {
+        if (!startRtgCompiler(SysBase, DOSBase, compiler, work->launch)) {
             FreeVec(compiler->quit);
             FreeVec(compiler);
             return FALSE;
@@ -4787,7 +4830,7 @@ static BOOL workerCompile(struct ExecBase* SysBase, struct DosLibrary* DOSBase, 
     if (!lock) {
         return FALSE;
     }
-    char absolute[5][MAX_COMPILER_PATH + 48];
+    char (*absolute)[MAX_COMPILER_PATH + 48] = work->absolute;
     BOOL ok = NameFromLock(lock, (STRPTR)absolute[0], MAX_COMPILER_PATH);
     UnLock(lock);
     if (!ok) {
@@ -4805,7 +4848,7 @@ static BOOL workerCompile(struct ExecBase* SysBase, struct DosLibrary* DOSBase, 
         shaderText(absolute[i], absolute[0]);
     }
     for (unsigned i = 0; i <= files; ++i) {
-        STRPTR leaf = FilePart((STRPTR)paths[i < files ? i : 4]);
+        STRPTR leaf = FilePart((STRPTR)work->paths[i < files ? i : 4]);
         if (!AddPart((STRPTR)absolute[i], leaf, sizeof(absolute[i]))) {
             DeleteMsgPort(reply);
             return FALSE;
@@ -5025,7 +5068,7 @@ static void rememberShader(struct Gm206Card* card, struct CachedShader* entry, c
 }
 
 static LONG validateSharedGlsl(struct Gm206Card* card, struct Gm206Compiler** worker,
-    const struct RTG3DShaderSource* source, ULONG version, char* log, ULONG logSize)
+    struct Gm206ShaderWork* work, const struct RTG3DShaderSource* source, ULONG version, char* log, ULONG logSize)
 {
     struct ExecBase* SysBase = card->exec;
     if (logSize && !log) {
@@ -5057,7 +5100,7 @@ static LONG validateSharedGlsl(struct Gm206Card* card, struct Gm206Compiler** wo
         return RTG3D_UNSUPPORTED;
     }
 
-    char command[2 * MAX_COMPILER_PATH + 260];
+    char* command = work->command;
     struct Gm206CompilerIdentity identity = {0};
     char directory[32];
     if (!compilerPath(DOSBase, command, &identity)) {
@@ -5084,14 +5127,14 @@ static LONG validateSharedGlsl(struct Gm206Card* card, struct Gm206Compiler** wo
         return RTG3D_UNSUPPORTED;
     }
 
-    char paths[5][48];
+    char (*paths)[48] = work->paths;
     shaderText(shaderText(paths[0], directory), leaf);
     shaderText(shaderText(paths[4], directory), "/compiler.log");
     LONG status = RTG3D_UNSUPPORTED;
 
     if (saveShader(DOSBase, paths[0], source)) {
         LONG result;
-        if (!workerCompile(SysBase, DOSBase, worker, command, &identity, profile, paths, 1, directory, &result)) {
+        if (!workerCompile(SysBase, DOSBase, worker, work, &identity, profile, 1, directory, &result)) {
             char* tail = command;
             while (*tail) {
                 ++tail;
@@ -5199,7 +5242,8 @@ static LONG readShaderBinary(struct ExecBase* SysBase, struct DosLibrary* DOSBas
     return status;
 }
 
-static LONG compileSharedGlsl(struct Gm206Card* card, struct Gm206Compiler** worker, const struct RTG3DProgramInfo* info,
+static LONG compileSharedGlsl(struct Gm206Card* card, struct Gm206Compiler** worker,
+    struct Gm206ShaderWork* work, const struct RTG3DProgramInfo* info,
     UBYTE** data, ULONG* bytes, struct CachedShader** pending)
 {
     struct ExecBase* SysBase = card->exec;
@@ -5244,7 +5288,7 @@ static LONG compileSharedGlsl(struct Gm206Card* card, struct Gm206Compiler** wor
     if (!DOSBase) {
         return RTG3D_UNSUPPORTED;
     }
-    char command[2 * MAX_COMPILER_PATH + 260];
+    char* command = work->command;
     struct Gm206CompilerIdentity identity = {0};
     if (!compilerPath(DOSBase, command, &identity)) {
         CloseLibrary((APTR)DOSBase);
@@ -5267,7 +5311,7 @@ static LONG compileSharedGlsl(struct Gm206Card* card, struct Gm206Compiler** wor
     }
 
     static const char* const leaves[] = {"/vs.vert", "/fs.frag", "/bindings", "/program.nvgp", "/compiler.log"};
-    char paths[5][48];
+    char (*paths)[48] = work->paths;
     for (unsigned i = 0; i < 5; ++i) {
         shaderText(shaderText(paths[i], directory), leaves[i]);
     }
@@ -5276,7 +5320,7 @@ static LONG compileSharedGlsl(struct Gm206Card* card, struct Gm206Compiler** wor
     if (saveShader(DOSBase, paths[0], stages[0]) && saveShader(DOSBase, paths[1], stages[1]) &&
         saveBindings(DOSBase, paths[2], info->attribBindings, count)) {
         LONG result;
-        if (!workerCompile(SysBase, DOSBase, worker, command, &identity, profile, paths, 4, directory, &result)) {
+        if (!workerCompile(SysBase, DOSBase, worker, work, &identity, profile, 4, directory, &result)) {
             char* tail = command;
             while (*tail) {
                 ++tail;
@@ -5337,6 +5381,25 @@ static void saveLookupProfile(struct Gm206Card* card, const struct Gm206LookupPr
 }
 #endif
 
+struct Gm206RtgDraw {
+    struct G84RenderState target;
+    struct Gm206Surface imagePlane;
+    const struct Gm206Surface* plane;
+    struct Gm206RtgResource* colorImage;
+    ULONG pendingImageWrites;
+    BOOL needsTextureBarrier;
+    struct Gm206GrState raster;
+    struct Gm206Rect clip;
+    struct NvidiaProgramDraw draw;
+    struct NvidiaProgramBatchDraw command;
+    struct NvidiaVertexInput inputs[16];
+    struct Gm206VertexLayout layouts[16];
+    struct NvidiaProgramSamplers samplers;
+    struct NvidiaSampler2D textures[2][16];
+    const struct Gm206MipImage* images[2][16];
+    struct Gm206IndexSource indices;
+};
+
 struct Gm206Binding {
     struct Gm206Card* card;
     struct Gm206Binding* deferred;
@@ -5370,6 +5433,11 @@ struct Gm206Binding {
 #endif
     RTG3DHandle nextHandle;
     struct Gm206StagedSlices stagedSlices;
+    // Keep transient compiler and draw data off the calling application's stack.
+    union {
+        struct Gm206ShaderWork shader;
+        struct Gm206RtgDraw draw;
+    } work;
 #ifdef RTG3D_RESOURCE_CACHE
     struct Gm206RtgResource* resource_cache[RESOURCE_CACHE_SIZE];
 #endif
@@ -5748,7 +5816,8 @@ static LONG capsBinding(APTR context, struct RTG3DCaps* caps)
         // Earlier compiler builds link pairs but do not validate a lone stage.
         static const char probe[] = "#version 100\nvoid main() { gl_Position = vec4(0.0); }\n";
         const struct RTG3DShaderSource source = {RTG3D_VERTEX_SHADER, sizeof(probe) - 1, probe};
-        LONG status = validateSharedGlsl(binding->card, &binding->compiler, &source, 100, NULL, 0);
+        LONG status = validateSharedGlsl(binding->card, &binding->compiler, &binding->work.shader,
+            &source, 100, NULL, 0);
         binding->shaderValidation = status == RTG3D_OK ? SHADER_AVAILABLE : SHADER_UNAVAILABLE;
     }
     if (binding->shaderValidation == SHADER_AVAILABLE) {
@@ -6166,7 +6235,8 @@ static LONG validateBindingShader(APTR context, const struct RTG3DShaderSource* 
     char* log, ULONG logSize)
 {
     struct Gm206Binding* binding = context;
-    return validateSharedGlsl(binding->card, &binding->compiler, source, version, log, logSize);
+    return validateSharedGlsl(binding->card, &binding->compiler, &binding->work.shader,
+        source, version, log, logSize);
 }
 
 static const struct RTG3DShaderOperations gm206ProviderOps = {
@@ -6316,7 +6386,8 @@ static LONG createRtgProgram(APTR context, const struct RTG3DProgramInfo* info, 
     UBYTE* binary = NULL;
     ULONG bytes = 0;
     struct CachedShader* pending = NULL;
-    LONG status = compileSharedGlsl(card, &binding->compiler, info, &binary, &bytes, &pending);
+    LONG status = compileSharedGlsl(card, &binding->compiler, &binding->work.shader, info,
+        &binary, &bytes, &pending);
     if (status != RTG3D_OK) {
         return status;
     }
@@ -6887,25 +6958,6 @@ static void releaseRtgObjects(struct Gm206Binding* binding)
 }
 /* SPDX-License-Identifier: MPL-2.0 */
 
-struct Gm206RtgDraw {
-    struct G84RenderState target;
-    struct Gm206Surface imagePlane;
-    const struct Gm206Surface* plane;
-    struct Gm206RtgResource* colorImage;
-    ULONG pendingImageWrites;
-    BOOL needsTextureBarrier;
-    struct Gm206GrState raster;
-    struct Gm206Rect clip;
-    struct NvidiaProgramDraw draw;
-    struct NvidiaProgramBatchDraw command;
-    struct NvidiaVertexInput inputs[16];
-    struct Gm206VertexLayout layouts[16];
-    struct NvidiaProgramSamplers samplers;
-    struct NvidiaSampler2D textures[2][16];
-    const struct Gm206MipImage* images[2][16];
-    struct Gm206IndexSource indices;
-};
-
 void configureRtgViewport(const struct RTG3DRasterState* state, ULONG height, BOOL image, FLOAT* scale, FLOAT* translate);
 
 static inline __attribute__((always_inline)) void copyUniformVectors(struct ExecBase* SysBase,
@@ -7473,14 +7525,14 @@ static LONG submitRtgDraws(struct Gm206Binding* binding, const struct RTG3DComma
     LONG status = RTG3D_OK;
 
     for (ULONG i = 0; i < count && status == RTG3D_OK; ++i) {
-        struct Gm206RtgDraw prepared;
+        struct Gm206RtgDraw* prepared = &binding->work.draw;
         BOOL clear = commands[i].kind == RTG3D_CLEAR;
         if (!clear) {
             // Allocations can reenter card drawing. After taking a staging slot
             // prepare the remaining draws without calling Picasso96 allocation.
-            status = prepareRtgDraw(binding, &commands[i].data.draw, &prepared, !locked,
+            status = prepareRtgDraw(binding, &commands[i].data.draw, prepared, !locked,
                 count > 1 ? &indexBounds : NULL, written, writtenCount);
-            if (status != RTG3D_OK || !prepared.command.draw) {
+            if (status != RTG3D_OK || !prepared->command.draw) {
                 continue;
             }
         }
@@ -7521,17 +7573,17 @@ static LONG submitRtgDraws(struct Gm206Binding* binding, const struct RTG3DComma
             continue;
         }
 
-        batch.member = &prepared.command;
-        batch.inputs = prepared.inputs;
-        batch.source_indices = prepared.indices.values ? &prepared.indices : NULL;
-        batch.vertex_layouts = prepared.layouts;
-        batch.mip_images = prepared.images;
-        batch.pendingImageWrites = prepared.pendingImageWrites;
-        if (((prepared.needsTextureBarrier || (prepared.colorImage && i)) && !appendRtgImageBarrier(&batch.push)) ||
-            !appendProgram(card, &batch, prepared.plane, prepared.clip, &prepared.raster)) {
+        batch.member = &prepared->command;
+        batch.inputs = prepared->inputs;
+        batch.source_indices = prepared->indices.values ? &prepared->indices : NULL;
+        batch.vertex_layouts = prepared->layouts;
+        batch.mip_images = prepared->images;
+        batch.pendingImageWrites = prepared->pendingImageWrites;
+        if (((prepared->needsTextureBarrier || (prepared->colorImage && i)) && !appendRtgImageBarrier(&batch.push)) ||
+            !appendProgram(card, &batch, prepared->plane, prepared->clip, &prepared->raster)) {
             status = RTG3D_UNSUPPORTED;
-        } else if (prepared.colorImage && prepared.raster.channels) {
-            written[writtenCount++] = prepared.colorImage;
+        } else if (prepared->colorImage && prepared->raster.channels) {
+            written[writtenCount++] = prepared->colorImage;
         }
     }
 
@@ -7593,14 +7645,21 @@ LONG readGm206Status(struct List* boards, APTR device, struct NvidiaDisplayCheck
         status->queued = card->async.count;
         status->submitted = (ULONG)card->async.issued;
         status->queue_error = card->async.failed || card->async.lost;
+        if (check_lut && card->async.failed) {
+            CopyMem(&card->async.fault, &sample->fault, sizeof(sample->fault));
+        }
         ReleaseSemaphore(&card->engine_lock);
         if (check_lut) {
             CopyMem(&card->link, &sample->link, sizeof(card->link));
+            sample->initial_core_khz = card->initial_clocks.core_khz;
+            sample->initial_memory_khz = card->initial_clocks.memory_khz;
+            // GM206's VBIOS uses the doubled GPC clock domain.
+            sample->rated_core_khz = card->limits.rated_gpc_limit * 500UL;
             sample->lut_matches = checkGm206LinearLut(&card->output, sample->lut_rgb);
         }
+        status->temperature = gm206Temperature(&card->output.display.registers);
         ReleaseSemaphore(&card->display_lock);
 
-        status->temperature = gm206Temperature(&card->output.display.registers);
         struct Gm206Clocks clocks = readGm206Clocks(&card->output.display.registers);
         status->core_khz = clocks.core_khz;
         status->memory_khz = clocks.memory_khz;

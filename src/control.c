@@ -828,6 +828,27 @@ static BOOL checkDisplay(BPTR file, const struct Board* board)
     if (result == NV_READY && !reportLink(file, &check.link)) {
         return FALSE;
     }
+    if (result == NV_READY && check.status.queue_error && NvidiaBase->lib_Revision >= 27) {
+        const struct NvidiaQueueFault* fault = &check.fault;
+        if (FPrintf(file, (CONST_STRPTR)"Queue fault   FIFO %08lx GR %08lx trap %08lx status %08lx\n",
+                fault->fifo, fault->graphics, fault->trap, fault->status) < 0) {
+            return FALSE;
+        }
+        if (fault->units && FPrintf(file, (CONST_STRPTR)"MMU unit mask %08lx address %08lx%08lx info %08lx\n",
+                fault->units, fault->addressHigh, fault->addressLow, fault->info) < 0) {
+            return FALSE;
+        }
+    }
+    if (result == NV_READY && check.initial_core_khz && check.initial_memory_khz) {
+        if (FPrintf(file, (CONST_STRPTR)"At driver startup   core %lu MHz, MCLK %lu MHz\n",
+                (check.initial_core_khz + 500) / 1000, (check.initial_memory_khz + 500) / 1000) < 0) {
+            return FALSE;
+        }
+    }
+    if (result == NV_READY && check.rated_core_khz &&
+        FPrintf(file, (CONST_STRPTR)"VBIOS rated core    %lu MHz\n", (check.rated_core_khz + 500) / 1000) < 0) {
+        return FALSE;
+    }
     if (result != NV_READY || check.lut_matches < 0) {
         return FPuts(file, "Display LUT   unavailable\n") >= 0;
     }

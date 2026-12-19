@@ -31,6 +31,12 @@ struct NvidiaLinkCheck {
     UBYTE attempted, errors, reason;
 };
 
+// Read before the engine reset clears the failed channel's registers.
+struct NvidiaQueueFault {
+    ULONG fifo, graphics, trap, status;
+    ULONG units, addressLow, addressHigh, info;
+};
+
 // Only an explicit diagnostic requests PCI reads of the display LUT.
 struct NvidiaDisplayCheck {
     struct NvidiaStatus status;
@@ -38,4 +44,7 @@ struct NvidiaDisplayCheck {
     UWORD lut_rgb[3];
     // Appended in 1.25. Keep the 1.24 display check prefix intact.
     struct NvidiaLinkCheck link;
+    // Appended in 1.27. Zero means no reliable clock reading.
+    ULONG initial_core_khz, initial_memory_khz, rated_core_khz;
+    struct NvidiaQueueFault fault;
 };

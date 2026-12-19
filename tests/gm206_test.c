@@ -233,6 +233,8 @@ static uint32_t sensorRead(void* context, uint32_t offset)
             return values[2];
         case 0x020400:
             return values[3];
+        case 0x0200f8:
+            return values[4];
         default:
             assert(0);
             return UINT32_MAX;
@@ -241,7 +243,7 @@ static uint32_t sensorRead(void* context, uint32_t offset)
 
 static void testTemperature(void)
 {
-    uint32_t values[] = {1, 0x80000000, 0, 49};
+    uint32_t values[] = {1, 0x80000000, 0, 49, 0};
     struct NvidiaRegisters registers = {values, 0x1000000, sensorRead};
 
     assert(gm206Temperature(&registers) == 49);
@@ -255,6 +257,23 @@ static void testTemperature(void)
     assert(!gm206Temperature(&registers));
     values[2] = 0;
     values[3] = UINT32_MAX;
+    assert(!gm206Temperature(&registers));
+
+    // Firmware-initialized GM206, raw ADC enable clear.
+    values[1] = 0x356e;
+    values[2] = 0x2260;
+    values[4] = 0x20001c20;
+    assert(gm206Temperature(&registers) == 28);
+    values[4] = 0x40001c40;
+    assert(gm206Temperature(&registers) == 28);
+    values[4] = 0x1c20;
+    assert(!gm206Temperature(&registers));
+    values[4] = 0x2001fff8;
+    assert(!gm206Temperature(&registers));
+    values[4] = 0xbadf1201;
+    assert(!gm206Temperature(&registers));
+    values[4] = 0x20001c20;
+    registers.size = 0x0212ab;
     assert(!gm206Temperature(&registers));
 }
 

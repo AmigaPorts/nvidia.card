@@ -623,7 +623,11 @@ static LONG readStatus(APTR device asm("a0"), struct NvidiaStatus* status asm("a
 
     ULONG length = bytes >= sizeof(sample.status) ? sizeof(sample.status) : original_size;
     if (check_lut) {
-        length = bytes >= sizeof(sample) ? sizeof(sample) : display_size;
+        const ULONG link_size = offsetof(struct NvidiaDisplayCheck, initial_core_khz);
+        length = bytes >= link_size ? link_size : display_size;
+        if (bytes >= sizeof(sample)) {
+            length = sizeof(sample);
+        }
     }
     CopyMem(&sample, status, length);
     return result;
