@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MPL-2.0
 cmake_minimum_required(VERSION 3.14.0)
-project(nvidia.card LANGUAGES C VERSION 1.25)
+project(nvidia.card LANGUAGES C VERSION 1.26)
 
 set(CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
 
@@ -130,6 +130,23 @@ target_compile_options(NvidiaControl PRIVATE -mcrt=nix20 -m68020 -Os -Wall -Wext
 target_link_options(NvidiaControl PRIVATE -mcrt=nix20 -m68020 -s)
 target_link_libraries(NvidiaControl PRIVATE nvidia pcie rtg3d)
 install(TARGETS NvidiaControl RUNTIME DESTINATION Nvidia)
+
+string(REPLACE "${PROJECT_NAME}" "NvidiaSetup" SETUP_VERSION "${VERSTRING}")
+add_executable(NvidiaSetup src/setup.c)
+target_compile_definitions(NvidiaSetup PRIVATE VERSION_STRING="${SETUP_VERSION}")
+target_compile_options(NvidiaSetup PRIVATE -Os -m68020 -fomit-frame-pointer
+    -ffreestanding -fno-builtin -fno-common -Wall -Wextra -Werror)
+set_property(TARGET NvidiaSetup APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/nvidiainfo.lds")
+target_link_options(NvidiaSetup PRIVATE -nostdlib -nostartfiles "-Wl,-T${CMAKE_CURRENT_SOURCE_DIR}/nvidiainfo.lds")
+target_link_libraries(NvidiaSetup PRIVATE gcc)
+
+add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/NvidiaSetup.info"
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/scripts/setup-icon.py" "${CMAKE_CURRENT_BINARY_DIR}/NvidiaSetup.info"
+    DEPENDS scripts/setup-icon.py VERBATIM)
+add_custom_target(NvidiaSetupIcon ALL DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/NvidiaSetup.info")
+install(TARGETS NvidiaSetup RUNTIME DESTINATION .)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/NvidiaSetup.info" DESTINATION .)
+
 configure_file(scripts/Download-GTX960.cmd Download-GTX960.cmd @ONLY NEWLINE_STYLE CRLF)
 install(FILES scripts/prepare-gm206.py scripts/Get-GM206.py "${CMAKE_CURRENT_BINARY_DIR}/Download-GTX960.cmd"
     DESTINATION Nvidia)
