@@ -573,9 +573,10 @@ static LONG queueRasterBatch(const struct NvidiaStreamBatchDraw* draws asm("a0")
     return drawGm206RasterBatch(&base->gm206_boards, draws, count, raster, fence);
 }
 
-static LONG collectStatus(struct NvidiaBase* base, APTR device, struct NvidiaStatus* status)
+static LONG collectStatus(struct NvidiaBase* base, APTR device, struct NvidiaDisplayCheck* sample, BOOL check_lut)
 {
     struct ExecBase* SysBase = base->card.ExecBase;
+    struct NvidiaStatus* status = &sample->status;
 
     Forbid();
     for (struct Node* node = base->boards.lh_Head; node->ln_Succ; node = node->ln_Succ) {
@@ -603,7 +604,7 @@ static LONG collectStatus(struct NvidiaBase* base, APTR device, struct NvidiaSta
         return NV_READY;
     }
     Permit();
-    return readGm206Status(&base->gm206_boards, device, status);
+    return readGm206Status(&base->gm206_boards, device, sample, check_lut);
 }
 
 static LONG readStatus(APTR device asm("a0"), struct NvidiaStatus* status asm("a1"), ULONG bytes asm("d0"),
@@ -615,10 +616,12 @@ static LONG readStatus(APTR device asm("a0"), struct NvidiaStatus* status asm("a
     }
 
     struct ExecBase* SysBase = base->card.ExecBase;
-    struct NvidiaStatus sample = {0};
-    LONG result = collectStatus(base, device, &sample);
+    struct NvidiaDisplayCheck sample = {.lut_matches = -1};
+    BOOL check_lut = bytes >= sizeof(sample);
+    LONG result = collectStatus(base, device, &sample, check_lut);
 
-    CopyMem(&sample, status, bytes < sizeof(sample) ? original_size : sizeof(sample));
+    ULONG length = bytes >= sizeof(sample.status) ? sizeof(sample.status) : original_size;
+    CopyMem(&sample, status, check_lut ? sizeof(sample) : length);
     return result;
 }
 

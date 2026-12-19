@@ -28,6 +28,8 @@ struct Gm206Output {
 };
 
 bool writeGm206LinearLut(volatile uint8_t* dst, unsigned bytes);
+// Number of matching entries before the first differing RGB triplet, or -1 if unavailable.
+int checkGm206LinearLut(const struct Gm206Output* output, uint16_t rgb[3]);
 bool setGm206Output(struct Gm206Output* output, const struct NvidiaMode* mode,
     const struct Gm206Surface* surface, struct Gm206Rect viewport, bool visible);
 bool displayGm206Output(struct Gm206Output* output, bool visible);

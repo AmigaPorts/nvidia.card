@@ -4,6 +4,12 @@
  * and nvkm/engine/disp/nv50.c at fe6ff8d5d675 and NVIDIA's NV957D class. */
 #include "gm206_output.h"
 
+static unsigned linearLevel(unsigned index)
+{
+    unsigned sample = index == 256 ? 255 : index;
+    return 0x6000 + (sample * 0x3fff + 127) / 255;
+}
+
 bool writeGm206LinearLut(volatile uint8_t* dst, unsigned bytes)
 {
     if (!dst || bytes < GM206_LINEAR_LUT_BYTES) {
@@ -12,8 +18,7 @@ bool writeGm206LinearLut(volatile uint8_t* dst, unsigned bytes)
 
     // The interpolator fetches a 257th entry, equal to the final white sample.
     for (unsigned i = 0; i <= 256; ++i) {
-        unsigned sample = i == 256 ? 255 : i;
-        unsigned level = 0x6000 + (sample * 0x3fff + 127) / 255;
+        unsigned level = linearLevel(i);
         for (unsigned c = 0; c < 3; ++c) {
             *dst++ = level;
             *dst++ = level >> 8;
@@ -22,6 +27,32 @@ bool writeGm206LinearLut(volatile uint8_t* dst, unsigned bytes)
         *dst++ = 0;
     }
     return true;
+}
+
+int checkGm206LinearLut(const struct Gm206Output* output, uint16_t rgb[3])
+{
+    const struct Gm206Channel* ch = output ? output->ch : NULL;
+    if (!ch || !ch->owned || !ch->bar1.read32 || !rgb || ch->pixels > ch->bar1.size ||
+        ch->dma_base >= ch->pixels || output->lut_offset < 4 || (output->lut_offset & 255) ||
+        output->lut_offset > ch->pixels - ch->dma_base ||
+        GM206_LINEAR_LUT_BYTES > ch->pixels - ch->dma_base - output->lut_offset) {
+        return -1;
+    }
+
+    uint32_t base = ch->dma_base + output->lut_offset;
+    for (unsigned i = 0; i <= 256; ++i) {
+        uint32_t offset = base + 8 * i;
+        uint32_t rg = ch->bar1.read32(ch->bar1.context, offset);
+        uint16_t b = ch->bar1.read32(ch->bar1.context, offset + 4);
+        uint32_t level = linearLevel(i);
+        if (rg != (level | (level << 16)) || b != level) {
+            rgb[0] = rg;
+            rgb[1] = rg >> 16;
+            rgb[2] = b;
+            return i;
+        }
+    }
+    return 257;
 }
 
 static void emitWord(uint8_t** buffer, uint32_t word)

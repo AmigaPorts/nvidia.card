@@ -172,6 +172,12 @@ bool submitGm206Channel(struct Gm206Channel* ch, const void* methods, unsigned b
     return !ch->failed;
 }
 
+static uint32_t readLut(void* context, uint32_t offset)
+{
+    assert(offset >= 512 && offset < 512 + GM206_LINEAR_LUT_BYTES && !(offset & 3));
+    return le32((const uint8_t*)context + offset - 512);
+}
+
 static void lutTest(void)
 {
     uint8_t lut[GM206_LINEAR_LUT_BYTES + 2];
@@ -185,6 +191,28 @@ static void lutTest(void)
         assert(le32(color) == (level << 16 | level));
         assert(le32(color + 4) == level);
     }
+
+    struct Gm206Channel channel = {.owned = true, .dma_base = 256, .pixels = 4096,
+        .bar1 = {lut + 1, 4096, readLut}};
+    struct Gm206Output output = {.ch = &channel, .lut_offset = 256};
+    uint16_t rgb[3];
+    assert(checkGm206LinearLut(&output, rgb) == 257);
+    lut[1 + 8 * 192 + 2] ^= 0x80;
+    assert(checkGm206LinearLut(&output, rgb) == 192);
+    assert(rgb[0] == rgb[2] && rgb[1] == (rgb[0] ^ 0x80));
+    lut[1 + 8 * 192 + 2] ^= 0x80;
+    lut[1 + 8 * 256 + 4] ^= 1;
+    assert(checkGm206LinearLut(&output, rgb) == 256);
+    assert(rgb[0] == rgb[1] && rgb[2] == (rgb[0] ^ 1));
+
+    channel.pixels = 512 + GM206_LINEAR_LUT_BYTES - 1;
+    assert(checkGm206LinearLut(&output, rgb) == -1);
+    channel.pixels = 4096;
+    output.lut_offset = UINT64_MAX - 255;
+    assert(checkGm206LinearLut(&output, rgb) == -1);
+    output.lut_offset = 256;
+    channel.owned = false;
+    assert(checkGm206LinearLut(&output, rgb) == -1);
 }
 
 static void syntheticRom(uint8_t* image)

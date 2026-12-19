@@ -273,10 +273,26 @@ static ULONG grayPen(unsigned level, RGBFTYPE format)
     return level * 0x01010100UL | 255;
 }
 
+static ULONG colorPen(unsigned row, RGBFTYPE format)
+{
+    // Test separate color channels, both JAM modes and non-opaque alpha.
+    static const ULONG colors[] = {
+        0xff0000ff, 0x00ff00ff, 0x0000ffff, 0xffff00ff,
+        0x00ffffff, 0xff00ffff, 0x234567ff, 0xf3ec12ff
+    };
+    ULONG color = colors[(row >> 1) & 7];
+    if (format == RGBFB_R5G6B5PC) {
+        UWORD word = (color & 0xf800) | ((color >> 13) & 0x07e0) | (color >> 27);
+        return __builtin_bswap16(word);
+    }
+
+    return row & 16 ? (color & 0xffffff00) | ((row & 2) ? 127 : 0) : color;
+}
+
 enum DrawingTest { RECTANGLE, TEMPLATE, PATTERN, INVERT, DRAWING_TESTS };
 
 // Use the same board and pens for both passes. Only the callbacks differ.
-static BOOL compare2D(struct BoardInfo* board, RGBFTYPE format, enum DrawingTest test)
+static BOOL compare2D(struct BoardInfo* board, RGBFTYPE format, enum DrawingTest test, BOOL color)
 {
     enum { WIDTH = 256, HEIGHT = 256, GUARD = 512 };
     static const char* const names[] = {"FillRect", "BlitTemplate", "BlitPattern", "InvertRect"};
@@ -301,19 +317,26 @@ static BOOL compare2D(struct BoardInfo* board, RGBFTYPE format, enum DrawingTest
         __typeof__(board->InvertRect) invert = pass ? board->InvertRect : board->InvertRectDefault;
 
         for (unsigned row = 0; row < 32; ++row) {
-            ULONG pen = grayPen((row << 3) | (row >> 2), format);
+            ULONG pen = color ? colorPen(row, format) : grayPen((row << 3) | (row >> 2), format);
+            ULONG background = color ? colorPen(row + 6, format) : grayPen(128, format);
+            WORD x = color ? 3 + (row & 7) : 3;
+            WORD width = color ? 224 + (row & 15) : 240;
             if (test == TEMPLATE) {
-                struct Template tm = {.Memory = source, .BytesPerRow = 32, .XOffset = 5, .DrawMode = row & 1,
-                    .FgPen = pen, .BgPen = grayPen(128, format)};
-                memset(source, 0x59 ^ row, sizeof(source));
-                blit(board, &ri, &tm, 3, row * 8, 240, 8, 255, format);
+                struct Template tm = {.Memory = source, .BytesPerRow = 32, .XOffset = color ? row & 15 : 5,
+                    .DrawMode = row & 1, .FgPen = pen, .BgPen = background};
+                for (unsigned y = 0; y < 8; ++y) {
+                    for (unsigned b = 0; b < 32; ++b) {
+                        source[y][b] = color ? y * 31 + b * 71 + row : 0x59 ^ row;
+                    }
+                }
+                blit(board, &ri, &tm, x, row * 8, width, 8, 255, format);
             } else if (test == PATTERN) {
                 struct Pattern pat = {.Memory = tile, .XOffset = row & 15, .YOffset = row & 3, .Size = 2,
                     .DrawMode = (row & 1) | ((row & 2) ? INVERSVID : 0),
-                    .FgPen = pen, .BgPen = grayPen(128, format)};
-                pattern(board, &ri, &pat, 3, row * 8, 240, 8, 255, format);
+                    .FgPen = pen, .BgPen = background};
+                pattern(board, &ri, &pat, x, row * 8, width, 8, 255, format);
             } else {
-                fill(board, &ri, 3, row * 8, 240, 8, pen, 255, format);
+                fill(board, &ri, x, row * 8, width, 8, pen, 255, format);
                 if (test == INVERT) {
                     invert(board, &ri, 7, row * 8, 222, 8, 255, format);
                 }
@@ -348,8 +371,8 @@ static BOOL compare2D(struct BoardInfo* board, RGBFTYPE format, enum DrawingTest
 
     const BOOL hooked[] = {board->FillRect != board->FillRectDefault, board->BlitTemplate != board->BlitTemplateDefault,
         board->BlitPattern != board->BlitPatternDefault, board->InvertRect != board->InvertRectDefault};
-    printf("%s %s (%s): ", format == RGBFB_R5G6B5PC ? "RGB565PC" : "BGRA32",
-        names[test], hooked[test] ? "card" : "P96 default");
+    printf("%s %s %s (%s): ", format == RGBFB_R5G6B5PC ? "RGB565PC" : "BGRA32",
+        color ? "color" : "gray", names[test], hooked[test] ? "card" : "P96 default");
     if (first < size) {
         printf("row %u byte %u expected %02x got %02x, ", first / pitch, first % pitch, reference[first], actual[first]);
     }
@@ -395,7 +418,10 @@ static BOOL check2D(void)
     BOOL ok = TRUE;
     for (unsigned i = 0; i < 2; ++i) {
         for (enum DrawingTest test = RECTANGLE; test < DRAWING_TESTS; ++test) {
-            if (!compare2D(board, formats[i], test)) {
+            if (!compare2D(board, formats[i], test, FALSE)) {
+                ok = FALSE;
+            }
+            if (!compare2D(board, formats[i], test, TRUE)) {
                 ok = FALSE;
             }
         }
@@ -674,6 +700,25 @@ static BOOL check3D(BPTR file, BOOL gm206)
     return ok;
 }
 
+static BOOL checkDisplay(BPTR file, const struct Board* board)
+{
+    if (board->id != 0x1401 || !NvidiaBase || NvidiaBase->lib_Version != 1 ||
+        NvidiaBase->lib_Revision < NV_DISPLAY_CHECK_REVISION || NvidiaBase->lib_NegSize < NV_STATUS_OFFSET) {
+        return TRUE;
+    }
+
+    struct NvidiaDisplayCheck check = {.lut_matches = -1};
+    LONG result = NvidiaReadStatus(board->device, &check.status, sizeof(check));
+    if (result != NV_READY || check.lut_matches < 0) {
+        return FPuts(file, "Display LUT   unavailable\n") >= 0;
+    }
+    if (check.lut_matches == NV_LUT_ENTRIES) {
+        return FPuts(file, "Display LUT   257 linear entries verified\n") >= 0;
+    }
+    return FPrintf(file, (CONST_STRPTR)"Display LUT   first mismatch at %ld, channels %04lx %04lx %04lx\n",
+        check.lut_matches, (ULONG)check.lut_rgb[0], (ULONG)check.lut_rgb[1], (ULONG)check.lut_rgb[2]) >= 0;
+}
+
 static BOOL writeLog(const struct Panel* p, BPTR file)
 {
     BOOL ok = FPrintf(file, (CONST_STRPTR)"NvidiaControl   %s\n", (ULONG)p->names[p->selected]) >= 0;
@@ -688,6 +733,9 @@ static BOOL writeLog(const struct Panel* p, BPTR file)
     }
     if (ok && (p->mask & (1u << ENGINES))) {
         ok = check3D(file, p->boards[p->selected].id == 0x1401);
+    }
+    if (ok && (p->mask & (1u << DISPLAY))) {
+        ok = checkDisplay(file, &p->boards[p->selected]);
     }
     for (unsigned i = 0; ok && i < p->samples; ++i) {
         const struct Sample* s = &p->history[(p->next + HISTORY - p->samples + i) % HISTORY];

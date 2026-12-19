@@ -6,8 +6,8 @@
 
 #define GM206_BOARD_NAME "GTX 960"
 
-struct NvidiaStatus;
-LONG readGm206Status(struct List* boards, APTR device, struct NvidiaStatus* status);
+struct NvidiaDisplayCheck;
+LONG readGm206Status(struct List* boards, APTR device, struct NvidiaDisplayCheck* sample, BOOL check_lut);
 
 struct Gm206Card;
 struct BoardInfo;

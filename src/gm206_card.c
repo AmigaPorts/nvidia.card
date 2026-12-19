@@ -7524,8 +7524,10 @@ static LONG submitRtgDraws(struct Gm206Binding* binding, const struct RTG3DComma
     return status;
 }
 
-LONG readGm206Status(struct List* boards, APTR device, struct NvidiaStatus* status)
+LONG readGm206Status(struct List* boards, APTR device, struct NvidiaDisplayCheck* sample, BOOL check_lut)
 {
+    struct NvidiaStatus* status = &sample->status;
+
     // An initialized card stays resident while the caller has the library open.
     for (struct Node* node = boards->lh_Head; node->ln_Succ; node = node->ln_Succ) {
         struct Gm206Card* card = (APTR)node;
@@ -7561,6 +7563,9 @@ LONG readGm206Status(struct List* boards, APTR device, struct NvidiaStatus* stat
         status->submitted = (ULONG)card->async.issued;
         status->queue_error = card->async.failed || card->async.lost;
         ReleaseSemaphore(&card->engine_lock);
+        if (check_lut) {
+            sample->lut_matches = checkGm206LinearLut(&card->output, sample->lut_rgb);
+        }
         ReleaseSemaphore(&card->display_lock);
 
         status->temperature = gm206Temperature(&card->output.display.registers);
