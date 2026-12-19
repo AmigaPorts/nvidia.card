@@ -571,6 +571,37 @@ static BOOL filePresent(const char* path)
     return TRUE;
 }
 
+static BOOL registryFile(BPTR file)
+{
+    const char* path = "LIBS:rtg3d.library";
+    BPTR lock = Lock((STRPTR)path, ACCESS_READ);
+    if (!lock) {
+        LONG error = IoErr();
+        return FPrintf(file, (CONST_STRPTR)"Cannot locate %s (DOS error %ld)\n", (ULONG)path, error) >= 0;
+    }
+
+    char name[256];
+    if (NameFromLock(lock, name, sizeof(name))) {
+        path = name;
+    }
+
+    struct FileInfoBlock* info = AllocDosObject(DOS_FIB, NULL);
+    BOOL ok;
+    if (!info) {
+        ok = FPrintf(file, (CONST_STRPTR)"Registry on disk   %s\n", (ULONG)path) >= 0;
+    } else if (Examine(lock, info)) {
+        ok = FPrintf(file, (CONST_STRPTR)"Registry on disk   %s (%ld bytes)\n", (ULONG)path, info->fib_Size) >= 0;
+    } else {
+        LONG error = IoErr();
+        ok = FPrintf(file, (CONST_STRPTR)"Cannot examine %s (DOS error %ld)\n", (ULONG)path, error) >= 0;
+    }
+    if (info) {
+        FreeDosObject(DOS_FIB, info);
+    }
+    UnLock(lock);
+    return ok;
+}
+
 static BOOL check3D(BPTR file, BOOL gm206)
 {
     char stage[80] = {0};
@@ -578,6 +609,10 @@ static BOOL check3D(BPTR file, BOOL gm206)
         strcpy(stage, "unavailable");
     }
     if (FPrintf(file, (CONST_STRPTR)"Last provider stage   %s\n", (ULONG)stage) < 0) {
+        return FALSE;
+    }
+
+    if (!registryFile(file)) {
         return FALSE;
     }
 
@@ -608,7 +643,7 @@ static BOOL check3D(BPTR file, BOOL gm206)
             ok = FPrintf(file, (CONST_STRPTR)"rtg3d.library %lu.%lu   Mode query requires 1.1 or later\n",
                 (ULONG)RTG3DBase->lib_Version, (ULONG)RTG3DBase->lib_Revision) >= 0;
         } else if (ok) {
-            ok = FPuts(file, "Cannot open rtg3d.library. Install 1.1 or later in LIBS: and reboot.\n") >= 0;
+            ok = FPuts(file, "Exec could not open rtg3d.library. Check the disk copy and reboot.\n") >= 0;
         }
     } else {
         ok = FPuts(file, "No public screen\n") >= 0;

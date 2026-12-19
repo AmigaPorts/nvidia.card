@@ -2666,7 +2666,7 @@ static BOOL startMonitor(struct Gm206Card* card)
     return TRUE;
 }
 
-static void registerGm206Provider(struct Gm206Card* card);
+static CONST_STRPTR registerGm206Provider(struct Gm206Card* card);
 
 BOOL initGm206Card(struct Gm206Card* card)
 {
@@ -2723,8 +2723,7 @@ BOOL initGm206Card(struct Gm206Card* card)
     publishEdid(card);
     ReleaseSemaphore(&card->display_lock);
     reportProviderStage(card, (CONST_STRPTR)"register");
-    registerGm206Provider(card);
-    reportProviderStage(card, (CONST_STRPTR)(card->registry ? "registered" : "display-only"));
+    reportProviderStage(card, registerGm206Provider(card));
     return TRUE;
 }
 
@@ -6146,26 +6145,50 @@ static const struct RTG3DShaderOperations gm206ProviderOps = {
     validateBindingShader
 };
 
-static void registerGm206Provider(struct Gm206Card* card)
+static CONST_STRPTR registerGm206Provider(struct Gm206Card* card)
 {
     struct BoardInfo* board = card->board;
-    if (!card->gr_ready || !card->ce_ready || !board->AllocCardMem || !board->FreeCardMem) {
-        return;
+    if (!card->gr_ready) {
+        if (!card->gr_config_valid) {
+            return (CONST_STRPTR)"display-only (VBIOS graphics configuration unavailable)";
+        }
+        if (!card->acr_size.vram) {
+            return (CONST_STRPTR)"display-only (graphics firmware unavailable at startup)";
+        }
+        if (!card->acr_range.size) {
+            return (CONST_STRPTR)"display-only (firmware VRAM reservation failed)";
+        }
+        if (!card->gr_range.size) {
+            return (CONST_STRPTR)"display-only (graphics context preparation failed)";
+        }
+        return (CONST_STRPTR)"display-only (graphics engine unavailable)";
+    }
+    if (!card->ce_ready) {
+        return (CONST_STRPTR)"display-only (copy engine unavailable)";
+    }
+    if (!board->AllocCardMem || !board->FreeCardMem) {
+        return (CONST_STRPTR)"display-only (P96 memory callbacks unavailable)";
     }
 
     struct ExecBase* SysBase = card->exec;
     struct Library* RTG3DBase = OpenLibrary("rtg3d.library", 1);
     if (!RTG3DBase) {
-        return;
+        return (CONST_STRPTR)"display-only (cannot open rtg3d.library at startup)";
     }
 
     card->provider = (struct RTG3DProvider){sizeof(card->provider), RTG3D_ABI_VERSION,
         (CONST_STRPTR)"nvidia.card", board->MemoryBase, card, &gm206ProviderOps.base, board->BoardNum};
-    if (RTG3DRegisterProvider(&card->provider) == RTG3D_OK) {
+    LONG result = RTG3DRegisterProvider(&card->provider);
+    if (result == RTG3D_OK) {
         card->registry = RTG3DBase;
-    } else {
-        CloseLibrary(RTG3DBase);
+        return (CONST_STRPTR)"registered";
     }
+
+    CloseLibrary(RTG3DBase);
+    if (result == RTG3D_NO_MEMORY) {
+        return (CONST_STRPTR)"display-only (RTG3D registration out of memory)";
+    }
+    return (CONST_STRPTR)"display-only (RTG3D registration rejected)";
 }
 /* SPDX-License-Identifier: MPL-2.0 */
 
