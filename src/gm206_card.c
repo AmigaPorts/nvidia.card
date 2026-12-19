@@ -4424,7 +4424,7 @@ LONG drawGm206RasterBatch(struct List* boards, const struct NvidiaStreamBatchDra
 enum { MAX_SHADER_BYTES = 16 * 1024 * 1024, MAX_COMPILER_PATH = 512 };
 
 struct Gm206CompilerIdentity {
-    ULONG key, bytes, days, minutes, ticks;
+    ULONG volume, key, bytes, days, minutes, ticks;
 };
 
 struct Gm206Compiler {
@@ -4469,8 +4469,10 @@ static BOOL compilerPath(struct DosLibrary* DOSBase, char* escaped, struct Gm206
         BOOL valid = NameFromLock(lock, (STRPTR)path, sizeof(path));
         struct FileInfoBlock* file = AllocDosObject(DOS_FIB, NULL);
         if (valid && file && Examine(lock, file) && file->fib_DirEntryType < 0) {
-            *identity = (struct Gm206CompilerIdentity){file->fib_DiskKey, file->fib_Size, file->fib_Date.ds_Days,
-                file->fib_Date.ds_Minute, file->fib_Date.ds_Tick};
+            // PFS3's fib_DiskKey changes between locks on the same file.
+            const struct FileLock* object = BADDR(lock);
+            *identity = (struct Gm206CompilerIdentity){object->fl_Volume, object->fl_Key, file->fib_Size,
+                file->fib_Date.ds_Days, file->fib_Date.ds_Minute, file->fib_Date.ds_Tick};
         }
         if (file) {
             FreeDosObject(DOS_FIB, file);
@@ -4591,7 +4593,7 @@ static BOOL startRtgCompiler(struct ExecBase* SysBase, struct DosLibrary* DOSBas
 
 static BOOL sameCompilerFile(const struct Gm206CompilerIdentity* a, const struct Gm206CompilerIdentity* b)
 {
-    return a->key == b->key && a->bytes == b->bytes && a->days == b->days &&
+    return a->volume == b->volume && a->key == b->key && a->bytes == b->bytes && a->days == b->days &&
         a->minutes == b->minutes && a->ticks == b->ticks;
 }
 
@@ -4743,6 +4745,7 @@ struct CachedShader {
     ULONG bytes, keyBytes;
     struct Gm206CompilerIdentity compiler;
     ULONG version, vertexBytes, fragmentBytes;
+    BOOL statusOnly;
     UBYTE key[];
 };
 
@@ -4804,6 +4807,7 @@ static struct CachedShader* shaderKey(struct Gm206Card* card, const struct Gm206
     entry->version = version;
     entry->vertexBytes = vertexBytes;
     entry->fragmentBytes = fragmentBytes;
+    entry->statusOnly = FALSE;
 
     UBYTE* next = entry->key;
     CopyMem((APTR)path, next, pathBytes);
@@ -4825,7 +4829,8 @@ static struct CachedShader* shaderKey(struct Gm206Card* card, const struct Gm206
 
 static BOOL sameShader(const struct CachedShader* a, const struct CachedShader* b)
 {
-    if (a->keyBytes != b->keyBytes || a->version != b->version || a->vertexBytes != b->vertexBytes ||
+    if (a->statusOnly != b->statusOnly || a->keyBytes != b->keyBytes ||
+        a->version != b->version || a->vertexBytes != b->vertexBytes ||
         a->fragmentBytes != b->fragmentBytes || !sameCompilerFile(&a->compiler, &b->compiler)) {
         return FALSE;
     }
@@ -4943,6 +4948,12 @@ static LONG validateSharedGlsl(struct Gm206Card* card, struct Gm206Compiler** wo
     struct CachedShader* key = shaderKey(card, &identity, command, version,
         source->stage == RTG3D_VERTEX_SHADER ? source : NULL,
         source->stage == RTG3D_FRAGMENT_SHADER ? source : NULL, NULL, 0);
+    // The capability probe needs only the result. Never reuse that result
+    // when the application requests diagnostics, even for identical source.
+    if (key) {
+        key->statusOnly = logSize <= 1;
+    }
+
     if (findShader(card, key, NULL, NULL)) {
         FreeVec(key);
         CloseLibrary((APTR)DOSBase);
@@ -4976,7 +4987,10 @@ static LONG validateSharedGlsl(struct Gm206Card* card, struct Gm206Compiler** wo
             status = RTG3D_INVALID;
         }
 
-        if (logSize > 1) {
+        if (logSize <= 1 && status == RTG3D_OK) {
+            rememberShader(card, key, NULL, 0);
+            key = NULL;
+        } else if (logSize > 1) {
             BPTR file = Open((STRPTR)paths[4], MODE_OLDFILE);
             if (file) {
                 ULONG available = logSize - 1;
@@ -5119,7 +5133,7 @@ static LONG compileSharedGlsl(struct Gm206Card* card, struct Gm206Compiler** wor
     }
 
     struct CachedShader* key = shaderKey(card, &identity, command, info->glslVersion, stages[0], stages[1],
-        info->attribBindings, count);
+        count ? info->attribBindings : NULL, count);
     if (findShader(card, key, data, bytes)) {
         FreeVec(key);
         CloseLibrary((APTR)DOSBase);
