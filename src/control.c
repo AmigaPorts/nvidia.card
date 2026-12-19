@@ -1,0 +1,664 @@
+// SPDX-License-Identifier: MPL-2.0
+#include "pci.h"
+#include "gm206_gr_firmware.h"
+#include <exec/memory.h>
+#include <proto/rtg3d.h>
+#include <devices/timer.h>
+#include <dos/var.h>
+#include <graphics/gfxbase.h>
+#include <intuition/intuitionbase.h>
+#include <libraries/gadtools.h>
+#include <libraries/pcitags.h>
+#include <proto/dos.h>
+#include <proto/exec.h>
+#include <proto/gadtools.h>
+#include <proto/graphics.h>
+#include <proto/intuition.h>
+#include <proto/nvidia.h>
+#include <proto/pcie.h>
+#include <proto/Picasso96.h>
+#include <stdio.h>
+#include <string.h>
+
+struct IntuitionBase* IntuitionBase;
+struct GfxBase* GfxBase;
+struct Library *GadToolsBase, *PCIEBase, *P96Base, *NvidiaBase;
+
+static const char version[] __attribute__((used)) = VERSION_STRING;
+
+enum { PCI, MEMORY, THERMAL, DISPLAY, ENGINES, QUEUE, GROUPS };
+enum { BOARD = GROUPS, INTERVAL, SAVE, USE, EXPORT, QUIT };
+enum { MAX_BOARDS = 16, HISTORY = 60, LINE = 96 };
+static const char* const groups[] = {"PCIe", "VRAM", "Temperature", "Display", "2D / 3D", "Queue"};
+static const char* const actions[] = {"Save", "Use", "Export Log", "Quit"};
+static const char* const intervals[] = {"1 second", "2 seconds", "5 seconds", "Paused", NULL};
+static const unsigned seconds[] = {1, 2, 5, 0};
+
+struct Board {
+    struct pci_dev* device;
+    ULONG id, bus, slot, function;
+    char name[44];
+};
+
+struct Sample {
+    struct DateStamp time;
+    char line[GROUPS][LINE];
+    char bars[LINE];
+    ULONG used, total, temperature, queued, slots;
+};
+
+struct Panel {
+    struct Window* window;
+    struct DrawInfo* draw;
+    struct Gadget* gadgets;
+    APTR visual;
+    WORD x, y, width, row;
+    struct Board boards[MAX_BOARDS];
+    const char* names[MAX_BOARDS + 1];
+    unsigned count, selected, interval, mask;
+    struct Sample history[HISTORY];
+    unsigned next, samples;
+    const char* message;
+};
+
+static struct Panel panel;
+
+static void enumerate(struct Panel* p)
+{
+    struct TagItem filter[] = {{PRM_Vendor, 0x10de}, {PRM_Class, 3}, {TAG_DONE, 0}};
+    struct pci_dev* device = NULL;
+
+    while (PCIEBase && p->count < MAX_BOARDS && (device = FindBoardA(device, filter))) {
+        struct Board* board = &p->boards[p->count];
+        struct TagItem tags[] = {{PRM_Device, (ULONG)&board->id}, {PRM_BusNumber, (ULONG)&board->bus},
+            {PRM_SlotNumber, (ULONG)&board->slot}, {PRM_FunctionNumber, (ULONG)&board->function}, {TAG_DONE, 0}};
+
+        if (GetBoardAttrsA(device, tags) != 4) {
+            continue;
+        }
+        board->device = device;
+        const char* model = board->id == 0x1401 ? "GTX 960" : board->id == 0x402 ? "8600 GT" : "NVIDIA";
+
+        snprintf(board->name, sizeof(board->name), "%s   %lu:%lu.%lu", model, board->bus, board->slot, board->function);
+        p->names[p->count++] = board->name;
+    }
+    if (!p->count) {
+        p->names[0] = "No NVIDIA display";
+    }
+}
+
+static void readPci(struct Sample* s, const struct Board* board)
+{
+    ULONG bar0 = 0, bar1 = 0, size = 0;
+    struct TagItem tags[] = {{PRM_MemoryAddr0, (ULONG)&bar0}, {PRM_MemoryAddr1, (ULONG)&bar1},
+        {PRM_MemorySize1, (ULONG)&size}, {TAG_DONE, 0}};
+    ULONG cap = FindCapability(board->device, 0x10);
+    char link[24] = "link unknown";
+
+    if (cap >= 0x40 && cap <= 0xec && !(cap & 3)) {
+        ULONG status = ReadExtConfigWord(cap + 18, board->device);
+        ULONG speed = status & 15, lanes = (status >> 4) & 63;
+
+        if (speed && speed <= 6 && lanes && lanes <= 32) {
+            snprintf(link, sizeof(link), "Gen%lu x%lu", speed, lanes);
+        }
+    }
+    snprintf(s->line[PCI], LINE, "PCIe  %s  |  10de:%04lx  |  %s %u.%u", link, board->id,
+        PCIEBase->lib_Node.ln_Name, (unsigned)PCIEBase->lib_Version, (unsigned)PCIEBase->lib_Revision);
+
+    if (GetBoardAttrsA(board->device, tags) != 3) {
+        strcpy(s->line[MEMORY], "BAR mappings unavailable");
+    } else if (!bar0 || !bar1 || !size) {
+        snprintf(s->line[MEMORY], LINE, "BAR0 %08lx   BAR1 %08lx   Missing %s mapping", bar0, bar1,
+            !bar0 ? "register" : "framebuffer");
+    } else {
+        snprintf(s->line[MEMORY], LINE, "BAR0 %08lx   BAR1 %08lx (%lu MiB)", bar0, bar1, size >> 20);
+    }
+    strcpy(s->bars, s->line[MEMORY]);
+}
+
+static void memoryUsage(struct Sample* s, const struct NvidiaStatus* status)
+{
+    ULONG total = 0, available = ~0UL;
+    struct TagItem tags[] = {{P96BD_TotalMemory, (ULONG)&total}, {P96BD_FreeMemory, (ULONG)&available}, {TAG_DONE, 0}};
+
+    if (P96Base && p96GetBoardDataTagList(status->board, tags) > 0 && total && available <= total) {
+        s->total = total;
+        s->used = total - available;
+        snprintf(s->line[MEMORY], LINE, "VRAM  %lu MiB   |   P96  %lu / %lu KiB used",
+            status->vram_mib, s->used >> 10, total >> 10);
+    } else {
+        snprintf(s->line[MEMORY], LINE, "VRAM  %lu MiB   |   P96 pool  %lu KiB",
+            status->vram_mib, status->p96_bytes >> 10);
+    }
+}
+
+static const char* enabled(BOOL value)
+{
+    return value ? "on" : "off";
+}
+
+static void readCard(struct Sample* s, struct Board* board)
+{
+    struct NvidiaStatus status;
+    if (!NvidiaBase || NvidiaBase->lib_Version != 1 || NvidiaBase->lib_Revision < NV_STATUS_REVISION ||
+        NvidiaBase->lib_NegSize < NV_STATUS_OFFSET) {
+        strcpy(s->line[DISPLAY], "Live driver readings require nvidia.card 1.15 or later.");
+        return;
+    }
+    LONG result = NvidiaReadStatus(board->device, &status, sizeof(status));
+
+    if (result != NV_READY) {
+        strcpy(s->line[DISPLAY], result == NV_BUSY ? "Driver busy" : "No active driver for this board");
+        return;
+    }
+    memoryUsage(s, &status);
+    s->temperature = status.temperature;
+    if (s->temperature) {
+        snprintf(s->line[THERMAL], LINE, "GPU temperature  %lu C", s->temperature);
+    } else {
+        strcpy(s->line[THERMAL], "GPU sensor unavailable");
+    }
+
+    const char* output = status.output == NV_DP ? "DisplayPort" : status.output == NV_DVI ? "DVI" : "HDMI/DVI";
+    if (status.active) {
+        snprintf(s->line[DISPLAY], LINE, "%s  %lux%lu  |  Pixel %lu kHz  |  ELD %s", output,
+            status.width, status.height, status.pixel_hz / 1000, enabled(status.audio));
+    } else {
+        strcpy(s->line[DISPLAY], "Display inactive");
+    }
+    snprintf(s->line[ENGINES], LINE, "Copy %s   |   Fill %s   |   3D %s   |   RTG3D %s", enabled(status.copy),
+        enabled(status.fill), enabled(status.graphics), enabled(status.registry));
+
+    if (status.queue_error) {
+        strcpy(s->line[QUEUE], "GPU queue fault");
+    } else if (status.slots) {
+        s->queued = status.queued;
+        s->slots = status.slots;
+        snprintf(s->line[QUEUE], LINE, "Queue  %lu / %lu slots   |   %lu submissions", s->queued, s->slots,
+            status.submitted);
+    } else {
+        strcpy(s->line[QUEUE], "Asynchronous queue inactive");
+    }
+}
+
+static void sample(struct Panel* p)
+{
+    struct Sample* s = &p->history[p->next];
+
+    memset(s, 0, sizeof(*s));
+    DateStamp(&s->time);
+    if (p->count) {
+        struct Board* board = &p->boards[p->selected];
+
+        readPci(s, board);
+        readCard(s, board);
+    } else {
+        strcpy(s->line[PCI], PCIEBase ? "No NVIDIA display controller found" : "PCI library unavailable");
+        strcpy(s->line[DISPLAY], PCIEBase ? "Check that the PCI bus lists an NVIDIA display controller."
+                                         : "Install pcie.library or bcmpcie.library version 2 or later.");
+    }
+    p->next = (p->next + 1) % HISTORY;
+    if (p->samples < HISTORY) {
+        ++p->samples;
+    }
+}
+
+static BOOL checkFirmware(BPTR file)
+{
+    struct Gm206Blob files[GM206_GR_FILE_COUNT] = {0};
+    struct Gm206GrFirmware parsed;
+    BOOL ok = TRUE;
+
+    for (unsigned i = 0; i < GM206_GR_FILE_COUNT; ++i) {
+        char path[96] = "DEVS:Firmware/nvidia/gm206";
+        if (!AddPart(path, (STRPTR)gm206GrFileNames[i], sizeof(path))) {
+            break;
+        }
+        BPTR input = Open(path, MODE_OLDFILE);
+        if (!input) {
+            ok = FPrintf(file, (CONST_STRPTR)"Missing or unreadable   %s\n", (ULONG)path) >= 0;
+            if (!ok) {
+                break;
+            }
+            continue;
+        }
+        LONG bytes = Seek(input, 0, OFFSET_END) < 0 ? -1 : Seek(input, 0, OFFSET_BEGINNING);
+        UBYTE* data = bytes > 0 && bytes <= 1024 * 1024 ? AllocVec(bytes, MEMF_PUBLIC) : NULL;
+
+        if (data && Read(input, data, bytes) == bytes) {
+            files[i] = (struct Gm206Blob){data, bytes};
+        } else {
+            FreeVec(data);
+        }
+        Close(input);
+    }
+
+    unsigned bad = inspectGm206GrFirmware(files, &parsed);
+    if (ok) {
+        if (bad == GM206_GR_FILE_COUNT) {
+            ok = FPuts(file, "GM206 firmware   All 15 file formats checked\n") >= 0;
+        } else {
+            ok = FPrintf(file, (CONST_STRPTR)"First firmware check failure   %s\n", (ULONG)gm206GrFileNames[bad]) >= 0;
+        }
+    }
+    for (unsigned i = 0; i < GM206_GR_FILE_COUNT; ++i) {
+        FreeVec((APTR)files[i].bytes);
+    }
+    return ok;
+}
+
+static BOOL check3D(BPTR file, BOOL gm206)
+{
+    char stage[80] = {0};
+    if (GetVar("NvidiaProviderTrial", stage, sizeof(stage), GVF_GLOBAL_ONLY) <= 0) {
+        strcpy(stage, "unavailable");
+    }
+    if (FPrintf(file, (CONST_STRPTR)"Last provider stage   %s\n", (ULONG)stage) < 0) {
+        return FALSE;
+    }
+
+    struct Library* RTG3DBase = OpenLibrary("rtg3d.library", 1);
+    struct Screen* screen = LockPubScreen(NULL);
+    BOOL ok = TRUE;
+
+    if (screen) {
+        ULONG mode = GetVPModeID(&screen->ViewPort);
+        ULONG width = screen->Width;
+        ULONG height = screen->Height;
+        struct BitMap* bitmap = screen->RastPort.BitMap;
+        ULONG depth = GetBitMapAttr(bitmap, BMA_DEPTH);
+        ULONG format = P96Base ? p96GetBitMapAttr(bitmap, P96BMA_RGBFORMAT) : 0;
+        UnlockPubScreen(NULL, screen);
+
+        const char* name = format == RGBFB_R5G6B5PC ? "RGB565PC" : format == RGBFB_B8G8R8A8 ? "BGRA32" : "other";
+        ok = FPrintf(file, (CONST_STRPTR)"Public screen mode   %08lx   %lux%lux%lu\n", mode, width, height, depth) >= 0;
+        if (ok && P96Base) {
+            ok = FPrintf(file, (CONST_STRPTR)"P96 pixel format     %s (%lu)\n", (ULONG)name, format) >= 0;
+        }
+        if (ok && RTG3DBase && RTG3DBase->lib_NegSize >= 54 &&
+            (RTG3DBase->lib_Version > 1 || RTG3DBase->lib_Revision >= 1)) {
+            LONG result = RTG3DQueryMode(mode);
+            ok = FPrintf(file, (CONST_STRPTR)"rtg3d.library %lu.%lu   %s (%ld)\n", (ULONG)RTG3DBase->lib_Version,
+                (ULONG)RTG3DBase->lib_Revision, (ULONG)(result ? "No unique provider" : "Provider found"), result) >= 0;
+        } else if (ok) {
+            ok = FPuts(file, "Mode query requires rtg3d.library 1.1 or later\n") >= 0;
+        }
+    } else {
+        ok = FPuts(file, "No public screen\n") >= 0;
+    }
+    if (RTG3DBase) {
+        CloseLibrary(RTG3DBase);
+    }
+
+    if (ok && gm206) {
+        static const char* const paths[] = {"LIBS:gm206glslc", "C:gm206glslc", "LIBS:minigl.library",
+            "LIBS:ogles2.library", "LIBS:ogles3.library"};
+        for (unsigned i = 0; i < sizeof(paths) / sizeof(*paths); ++i) {
+            BPTR lock = Lock((STRPTR)paths[i], ACCESS_READ);
+            if (lock) {
+                UnLock(lock);
+            }
+            if (FPrintf(file, (CONST_STRPTR)"%-24s %s\n", (ULONG)paths[i],
+                    (ULONG)(lock ? "present" : "not found")) < 0) {
+                return FALSE;
+            }
+        }
+        ok = checkFirmware(file);
+    }
+    return ok;
+}
+
+static BOOL writeLog(const struct Panel* p, BPTR file)
+{
+    BOOL ok = FPrintf(file, (CONST_STRPTR)"NvidiaControl   %s\n", (ULONG)p->names[p->selected]) >= 0;
+
+    if (ok && NvidiaBase && (p->mask & (1u << PCI))) {
+        ok = FPrintf(file, (CONST_STRPTR)"nvidia.card %lu.%lu\n", (ULONG)NvidiaBase->lib_Version,
+            (ULONG)NvidiaBase->lib_Revision) >= 0;
+    }
+    const struct Sample* last = &p->history[(p->next + HISTORY - 1) % HISTORY];
+    if (ok && (p->mask & (1u << PCI)) && last->bars[0] && strcmp(last->bars, last->line[MEMORY])) {
+        ok = FPrintf(file, (CONST_STRPTR)"%s\n", (ULONG)last->bars) >= 0;
+    }
+    if (ok && (p->mask & (1u << ENGINES))) {
+        ok = check3D(file, p->boards[p->selected].id == 0x1401);
+    }
+    for (unsigned i = 0; ok && i < p->samples; ++i) {
+        const struct Sample* s = &p->history[(p->next + HISTORY - p->samples + i) % HISTORY];
+        ULONG minutes = s->time.ds_Minute;
+        ok = FPrintf(file, (CONST_STRPTR)"\n%02ld:%02ld:%02ld\n", minutes / 60, minutes % 60,
+            s->time.ds_Tick / TICKS_PER_SECOND) >= 0;
+
+        for (unsigned j = 0; ok && j < GROUPS; ++j) {
+            if ((p->mask & (1u << j)) && s->line[j][0]) {
+                ok = FPrintf(file, (CONST_STRPTR)"%s\n", (ULONG)s->line[j]) >= 0;
+            }
+        }
+    }
+    return ok;
+}
+
+static BOOL exportLog(const struct Panel* p)
+{
+    BPTR file = Open("RAM:NvidiaControl.log", MODE_NEWFILE);
+    if (!file) {
+        return FALSE;
+    }
+
+    BOOL ok = writeLog(p, file);
+    return Close(file) && ok;
+}
+
+// Keep the on-disk preferences independent of C structure layout.
+static void loadPrefs(struct Panel* p)
+{
+    UBYTE prefs[4];
+
+    p->mask = (1u << GROUPS) - 1;
+    if (GetVar("NvidiaControl.prefs", (STRPTR)prefs, sizeof(prefs), GVF_GLOBAL_ONLY | GVF_BINARY_VAR) == 3 &&
+        prefs[0] == 1 && prefs[1] < 4 && prefs[2] <= p->mask) {
+        p->interval = prefs[1];
+        p->mask = prefs[2];
+    }
+}
+
+static BOOL storePrefs(const struct Panel* p, BOOL permanent)
+{
+    UBYTE prefs[] = {1, p->interval, p->mask};
+    return SetVar("NvidiaControl.prefs", (STRPTR)prefs, sizeof(prefs),
+        GVF_GLOBAL_ONLY | GVF_BINARY_VAR | (permanent ? GVF_SAVE_VAR : 0));
+}
+
+static void label(struct Panel* p, WORD y, const char* text)
+{
+    struct RastPort* rp = p->window->RPort;
+    struct TextExtent extent;
+    ULONG length = TextFit(rp, text, strlen(text), &extent, NULL, 1, p->width, rp->TxHeight);
+
+    SetABPenDrMd(rp, p->draw->dri_Pens[TEXTPEN], p->draw->dri_Pens[BACKGROUNDPEN], JAM2);
+    Move(rp, p->x, y + rp->TxBaseline);
+    Text(rp, text, length);
+    if (rp->cp_x < p->x + p->width) {
+        SetAPen(rp, p->draw->dri_Pens[BACKGROUNDPEN]);
+        RectFill(rp, rp->cp_x, y, p->x + p->width - 1, y + rp->TxHeight - 1);
+    }
+}
+
+static void meter(struct Panel* p, WORD x, WORD y, WORD width, ULONG value, ULONG total)
+{
+    struct RastPort* rp = p->window->RPort;
+    UWORD* pens = p->draw->dri_Pens;
+    WORD inner = width - 2;
+    WORD fill = total && value <= total ? (uint64_t)value * inner / total : 0;
+
+    SetAPen(rp, pens[SHADOWPEN]);
+    Move(rp, x, y + 5);
+    Draw(rp, x, y);
+    Draw(rp, x + width - 1, y);
+    SetAPen(rp, pens[SHINEPEN]);
+    Draw(rp, x + width - 1, y + 5);
+    Draw(rp, x, y + 5);
+    if (fill) {
+        SetAPen(rp, pens[FILLPEN]);
+        RectFill(rp, x + 1, y + 1, x + fill, y + 4);
+    }
+    if (fill < inner) {
+        SetAPen(rp, pens[BACKGROUNDPEN]);
+        RectFill(rp, x + fill + 1, y + 1, x + inner, y + 4);
+    }
+}
+
+static void paint(struct Panel* p)
+{
+    const struct Sample* s = &p->history[(p->next + HISTORY - 1) % HISTORY];
+    WORD y = p->y + p->row + 6;
+
+    for (unsigned i = 0; i < GROUPS; ++i) {
+        label(p, y, s->line[i]);
+        y += p->row;
+        if (i == MEMORY || i == QUEUE) {
+            meter(p, p->x, y, p->width, i == MEMORY ? s->used : s->queued, i == MEMORY ? s->total : s->slots);
+            y += 9;
+        }
+    }
+    label(p, y + 2, p->message);
+}
+
+static BOOL gadgets(struct Panel* p, struct Screen* screen)
+{
+    struct Gadget* last = CreateContext(&p->gadgets);
+    WORD half = p->width / 2;
+    struct NewGadget g = {.ng_LeftEdge = p->x, .ng_TopEdge = p->y, .ng_Width = half - 3,
+        .ng_Height = p->row + 3, .ng_TextAttr = screen->Font, .ng_VisualInfo = p->visual, .ng_GadgetID = BOARD};
+
+    if (!last) {
+        return FALSE;
+    }
+    if (p->count > 1) {
+        last = CreateGadget(CYCLE_KIND, last, &g, GTCY_Labels, p->names, TAG_DONE);
+    } else {
+        last = CreateGadget(TEXT_KIND, last, &g, GTTX_Text, p->names[0], GTTX_Border, TRUE, TAG_DONE);
+    }
+    g.ng_GadgetID = INTERVAL;
+    g.ng_LeftEdge += half + 3;
+    last = CreateGadget(CYCLE_KIND, last, &g, GTCY_Labels, intervals, GTCY_Active, p->interval, TAG_DONE);
+
+    WORD top = p->y + 8 * p->row + 28;
+    g.ng_Flags = PLACETEXT_RIGHT;
+    g.ng_Width = 26;
+    for (unsigned i = 0; i < GROUPS; ++i) {
+        g.ng_LeftEdge = p->x + (i % 3) * p->width / 3;
+        g.ng_TopEdge = top + (i / 3) * (p->row + 4);
+        g.ng_GadgetID = i;
+        g.ng_GadgetText = (STRPTR)groups[i];
+        last = CreateGadget(CHECKBOX_KIND, last, &g, GTCB_Checked, !!(p->mask & (1u << i)), TAG_DONE);
+    }
+    g.ng_Flags = PLACETEXT_IN;
+    g.ng_TopEdge = top + 2 * p->row + 11;
+    g.ng_Width = (p->width - 18) / 4;
+    g.ng_Height = p->row + 5;
+    for (unsigned i = 0; i < 4; ++i) {
+        g.ng_LeftEdge = p->x + i * (g.ng_Width + 6);
+        g.ng_GadgetID = SAVE + i;
+        g.ng_GadgetText = (STRPTR)actions[i];
+        last = CreateGadget(BUTTON_KIND, last, &g, TAG_DONE);
+    }
+    return last != NULL;
+}
+
+static void action(struct Panel* p, unsigned id, unsigned code)
+{
+    p->message = "Include in log";
+    if (id < GROUPS) {
+        p->mask ^= 1u << id;
+    } else if (id == BOARD && code < p->count) {
+        p->selected = code;
+        p->next = p->samples = 0;
+        sample(p);
+    } else if (id == INTERVAL && code < 4) {
+        p->interval = code;
+        sample(p);
+    } else if (id == SAVE || id == USE) {
+        p->message = storePrefs(p, id == SAVE) ? (id == SAVE ? "Preferences saved" : "Preferences set for this boot")
+                                               : "Could not write preferences";
+    } else if (id == EXPORT) {
+        p->message = !p->mask ? "Select at least one log group" :
+            exportLog(p) ? "Saved RAM:NvidiaControl.log" : "Log export failed";
+    }
+    paint(p);
+}
+
+static void startTimer(struct timerequest* timer)
+{
+    timer->tr_node.io_Command = TR_ADDREQUEST;
+    timer->tr_time.tv_secs = 1;
+    timer->tr_time.tv_micro = 0;
+    SendIO((struct IORequest*)timer);
+}
+
+static void runPanel(struct Panel* p, struct timerequest* timer)
+{
+    struct Window* window = p->window;
+    ULONG timerBit = 1UL << timer->tr_node.io_Message.mn_ReplyPort->mp_SigBit;
+    ULONG windowBit = 1UL << window->UserPort->mp_SigBit;
+    unsigned elapsed = 0;
+    BOOL running = TRUE;
+
+    GT_RefreshWindow(window, NULL);
+    p->message = "Include in log";
+    sample(p);
+    paint(p);
+    startTimer(timer);
+    while (running) {
+        ULONG signals = Wait(timerBit | windowBit | SIGBREAKF_CTRL_C);
+        struct IntuiMessage* message;
+
+        if (signals & SIGBREAKF_CTRL_C) {
+            break;
+        }
+        while ((message = GT_GetIMsg(window->UserPort))) {
+            ULONG event = message->Class;
+            unsigned code = message->Code;
+            unsigned id = event == IDCMP_GADGETUP ? ((struct Gadget*)message->IAddress)->GadgetID : 0;
+            GT_ReplyIMsg(message);
+
+            if (event == IDCMP_CLOSEWINDOW || (event == IDCMP_GADGETUP && id == QUIT)) {
+                running = FALSE;
+                break;
+            }
+            if (event == IDCMP_REFRESHWINDOW) {
+                GT_BeginRefresh(window);
+                paint(p);
+                GT_EndRefresh(window, TRUE);
+            } else if (event == IDCMP_GADGETUP) {
+                action(p, id, code);
+                if (id == INTERVAL) {
+                    elapsed = 0;
+                }
+            }
+        }
+        if ((signals & timerBit) && CheckIO((struct IORequest*)timer)) {
+            WaitIO((struct IORequest*)timer);
+            if (seconds[p->interval] && ++elapsed >= seconds[p->interval]) {
+                elapsed = 0;
+                sample(p);
+                paint(p);
+            }
+            startTimer(timer);
+        }
+    }
+    AbortIO((struct IORequest*)timer);
+    WaitIO((struct IORequest*)timer);
+}
+
+static BOOL openPanel(struct Panel* p, struct Screen* screen, struct timerequest* timer)
+{
+    p->x = screen->WBorLeft + 8;
+    p->y = screen->WBorTop + screen->Font->ta_YSize + 6;
+    p->row = screen->Font->ta_YSize + 3;
+    WORD width = 72 * screen->RastPort.TxWidth + 24;
+    WORD height = p->y + 11 * p->row + 50 + screen->WBorBottom;
+
+    if (width < 520) {
+        width = 520;
+    }
+    if (width > screen->Width) {
+        width = screen->Width;
+    }
+    if (width < 420 || height > screen->Height) {
+        return FALSE;
+    }
+    p->width = width - p->x - screen->WBorRight - 8;
+    p->draw = GetScreenDrawInfo(screen);
+    p->visual = GetVisualInfo(screen, TAG_DONE);
+    if (p->visual && p->draw && gadgets(p, screen)) {
+        ULONG mask = BUTTONIDCMP | CYCLEIDCMP | CHECKBOXIDCMP | IDCMP_CLOSEWINDOW | IDCMP_REFRESHWINDOW;
+        p->window = OpenWindowTags(NULL, WA_PubScreen, screen, WA_Title, "NvidiaControl", WA_Gadgets, p->gadgets,
+            WA_Left, (screen->Width - width) / 2, WA_Top, (screen->Height - height) / 2, WA_Width, width,
+            WA_Height, height, WA_Flags, WFLG_DRAGBAR | WFLG_CLOSEGADGET | WFLG_DEPTHGADGET | WFLG_ACTIVATE |
+                WFLG_SIMPLE_REFRESH, WA_IDCMP, mask, TAG_DONE);
+        if (p->window) {
+            runPanel(p, timer);
+            CloseWindow(p->window);
+        }
+    }
+    FreeGadgets(p->gadgets);
+    if (p->visual) {
+        FreeVisualInfo(p->visual);
+    }
+    if (p->draw) {
+        FreeScreenDrawInfo(screen, p->draw);
+    }
+    return p->window != NULL;
+}
+
+static BOOL monitor(struct Panel* p)
+{
+    struct MsgPort* port = CreateMsgPort();
+    BOOL ok = FALSE;
+
+    if (port) {
+        struct timerequest* timer = (APTR)CreateIORequest(port, sizeof(*timer));
+
+        if (timer) {
+            if (!OpenDevice(TIMERNAME, UNIT_VBLANK, (struct IORequest*)timer, 0)) {
+                struct Screen* screen = LockPubScreen(NULL);
+                if (screen) {
+                    ok = openPanel(p, screen, timer);
+                    UnlockPubScreen(NULL, screen);
+                }
+                CloseDevice((struct IORequest*)timer);
+            }
+            DeleteIORequest((struct IORequest*)timer);
+        }
+        DeleteMsgPort(port);
+    }
+    return ok;
+}
+
+static void closeBase(struct Library* base)
+{
+    if (base) {
+        CloseLibrary(base);
+    }
+}
+
+int main(int argc, char** argv)
+{
+    IntuitionBase = (APTR)OpenLibrary("intuition.library", 37);
+    GfxBase = (APTR)OpenLibrary("graphics.library", 37);
+    GadToolsBase = OpenLibrary("gadtools.library", 37);
+    PCIEBase = openNvidiaPci(SysBase);
+
+    enumerate(&panel);
+    if (panel.count) {
+        NvidiaBase = OpenLibrary("nvidia.card", 1);
+        if (NvidiaBase) {
+            P96Base = OpenLibrary("Picasso96API.library", 2);
+        }
+    }
+    BOOL ok = IntuitionBase && GfxBase;
+    if (ok && argc == 2 && !stricmp(argv[1], "CHECK")) {
+        panel.mask = (1u << GROUPS) - 1;
+        do {
+            panel.next = panel.samples = 0;
+            sample(&panel);
+            ok = writeLog(&panel, Output());
+        } while (ok && ++panel.selected < panel.count);
+    } else if (argc > 1) {
+        PutStr("Usage: NvidiaControl [CHECK]\n");
+        ok = FALSE;
+    } else if (ok) {
+        loadPrefs(&panel);
+        ok = GadToolsBase && monitor(&panel);
+    }
+
+    closeBase(P96Base);
+    closeBase(NvidiaBase);
+    closeBase(PCIEBase);
+    closeBase(GadToolsBase);
+    closeBase((APTR)GfxBase);
+    closeBase((APTR)IntuitionBase);
+    return ok ? RETURN_OK : RETURN_FAIL;
+}

@@ -13,6 +13,9 @@ struct Mock {
     uint32_t method[0x800 / 4];
     uint8_t seen[0x800 / 4];
     bool armed, pending, timeout;
+    unsigned aux, request, status_aux, address, sent, lanes;
+    uint8_t pattern;
+    bool unplugged, bad_link;
 };
 
 static uint32_t le32(const uint8_t* p)
@@ -33,6 +36,23 @@ static uint32_t readReg(void* context, uint32_t reg)
     if (reg == 0) {
         return 0x12600001;
     }
+    if (reg == mock->aux + 0x24) {
+        return mock->request;
+    }
+    if (reg == mock->aux + 0x28) {
+        return mock->unplugged ? 0 : 0x10000000 | mock->status_aux;
+    }
+    if (reg == mock->aux + 0x10) {
+        if (mock->address == 0) {
+            return 0x00841412;
+        }
+        if (mock->address == 0x202 && !mock->bad_link) {
+            return mock->pattern == 1 ? 0x1111 : 0x17777;
+        }
+    }
+    if (reg == 0x61c130 + mock->sor * 0x800) {
+        return mock->lanes;
+    }
     if (reg == 0x08a15c) {
         return 0x40000000 | 1u << mock->sor;
     }
@@ -44,6 +64,9 @@ static uint32_t readReg(void* context, uint32_t reg)
     }
     if (reg == mock->pad_route) {
         return mock->sor + 1;
+    }
+    if (reg == mock->pad_route + 0x80) {
+        return 0x10 | (mock->sor + 1);
     }
     if (reg == 0x61c004 + mock->sor * 0x800) {
         return mock->control;
@@ -57,6 +80,24 @@ static uint32_t readReg(void* context, uint32_t reg)
 static void writeReg(void* context, uint32_t reg, uint32_t value)
 {
     struct Mock* mock = context;
+    if (reg == mock->aux) {
+        mock->sent = value;
+    }
+    if (reg == mock->aux + 0x20) {
+        mock->address = value;
+    }
+    if (reg == mock->aux + 0x24) {
+        mock->request = (value & 0x100000) ? 0x1100000 : 0;
+        if (value & 0x10000) {
+            mock->status_aux = (value & 15) + 1;
+            if (mock->address == 0x102 && !(value & 0x1000)) {
+                mock->pattern = mock->sent & 3;
+            }
+        }
+    }
+    if (reg == 0x61c130 + mock->sor * 0x800) {
+        mock->lanes = value & 15;
+    }
     if (reg == 0x10ec00 + mock->sor * 0x30) {
         assert((mock->hda & 3) == 1);
         ++mock->eld_writes;
@@ -184,6 +225,7 @@ static void syntheticRom(uint8_t* image)
 static void exercise(const uint8_t* rom, unsigned size, struct Gm206Hdmi port, bool hdmi)
 {
     struct Mock mock = {.sor = 1, .control = 0x1000};
+    mock.aux = 0xd930 + 0x50 * port.aux;
     mock.pad_route = 0x612308 + __builtin_ctz((unsigned)port.pads) * 0x100 + (port.links == 2 ? 0x80 : 0);
     struct Gm206Channel ch = {.io = {.registers = {&mock, 0x700000, readReg}, .write32 = writeReg,
         .timer = &mock, .delay = delay}, .dma_base = 0x20000, .pixels = 0x21000, .pixel_bytes = 16u << 20,
@@ -202,10 +244,24 @@ static void exercise(const uint8_t* rom, unsigned size, struct Gm206Hdmi port, b
     assert(!setGm206Output(&out, &mode, &surface, viewport, true));
     out.lut_offset = 512;
     assert(!mock.submissions && !mock.enables);
+    if (port.native_dp) {
+        mock.unplugged = true;
+        assert(!setGm206Output(&out, &mode, &surface, viewport, false));
+        assert(!mock.request && !mock.enables && !mock.submissions);
+        mock.unplugged = false;
+        mock.bad_link = true;
+        assert(!setGm206Output(&out, &mode, &surface, viewport, false));
+        assert(!out.powered && !mock.lanes && !mock.pattern && !mock.request && !mock.submissions);
+        mock.bad_link = false;
+        mock.disables = mock.enables = 0;
+    }
     assert(setGm206Output(&out, &mode, &surface, viewport, false));
     assert(!mock.armed && mock.pending && out.attached && !out.visible && !out.cold_init);
     assert(mock.method[0x474 / 4] == 0 && mock.method[0x45c / 4] == 0 && !mock.seen[0x460 / 4]);
-    assert(mock.method[0x220 / 4] == 0x101 && mock.enables == 1);
+    assert(mock.method[0x220 / 4] == (port.native_dp ? 0x801 : 0x101) && mock.enables == 1);
+    if (port.native_dp) {
+        assert(mock.lanes == 15 && !mock.pattern && !mock.request);
+    }
     assert(out.audio.present == hdmi && mock.publications == hdmi);
     assert(mock.eld_writes == (hdmi ? 96u : 0u));
     uint32_t procamp = mock.method[0x498 / 4];
@@ -230,6 +286,7 @@ static void exercise(const uint8_t* rom, unsigned size, struct Gm206Hdmi port, b
     assert(displayGm206Output(&out, false));
     assert(out.attached && !out.visible && !mock.disables && !mock.seen[0x220 / 4]);
     assert(blankGm206Output(&out));
+    assert(!mock.lanes);
     assert(mock.armed && !mock.pending && !out.attached && !out.powered && mock.method[0x220 / 4] == 0);
     assert(mock.submissions == 5 && mock.disables == 1 && out.binding.links == port.links);
     assert(!out.audio.present && !out.audio.enabled && mock.withdrawals == hdmi);
@@ -249,6 +306,21 @@ int main(int argc, char** argv)
     syntheticRom(synthetic);
     exercise(synthetic, sizeof(synthetic), (struct Gm206Hdmi){.heads = 1, .pads = 1, .links = 1}, false);
     exercise(synthetic, sizeof(synthetic), (struct Gm206Hdmi){.heads = 1, .pads = 1, .links = 1}, true);
+    // Give the same synthetic output a native DP route, link scripts and
+    // a ten-entry drive table. No board firmware is required for CI.
+    synthetic[0x6a] = 3;
+    --synthetic[0x6b];
+    const uint8_t bit_dp[] = {'d', 1, 2, 0, 0xb0, 0};
+    memcpy(synthetic + 0x78, bit_dp, sizeof(bit_dp));
+    put32(synthetic + 0xb0, 0x140);
+    synthetic[0xd0] = 6;
+    synthetic[0xdc] = 8;
+    const uint8_t dp[] = {0x41, 9, 2, 1, 19, 1, 4, 10, 0, 0x80, 1};
+    memcpy(synthetic + 0x140, dp, sizeof(dp));
+    put32(synthetic + 0x180, 0x01410006);
+    exercise(synthetic, sizeof(synthetic), (struct Gm206Hdmi){.heads = 1, .pads = 1, .links = 1,
+        .aux = 3, .native_dp = true, .lanes = 4, .rate = 20}, false);
+
     if (argc == 2) {
         FILE* file = fopen(argv[1], "rb");
         assert(file);
@@ -261,6 +333,9 @@ int main(int argc, char** argv)
         assert(findGm206Hdmi(image, size, 0, &port));
         exercise(image, size, port, false);
         exercise(image, size, port, true);
+        for (unsigned i = 0; findGm206Port(image, size, i, &port); ++i) {
+            exercise(image, size, port, false);
+        }
         free(image);
     }
     return 0;

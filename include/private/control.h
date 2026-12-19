@@ -1,0 +1,17 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+#pragma once
+
+#include <exec/types.h>
+
+enum { NV_STATUS_REVISION = 15, NV_STATUS_OFFSET = 174 };
+enum { NV_OFFLINE, NV_READY, NV_BUSY };
+enum { NV_DVI, NV_TMDS, NV_DP };
+
+// Copy values only. No driver-owned pointers may escape the query.
+struct NvidiaStatus {
+    ULONG board, vram_mib, p96_bytes;
+    ULONG width, height, pixel_hz, output;
+    ULONG queued, slots, submitted;
+    ULONG temperature;
+    BOOL active, audio, copy, fill, graphics, registry, queue_error;
+};

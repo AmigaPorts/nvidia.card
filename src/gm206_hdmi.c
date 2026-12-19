@@ -185,7 +185,40 @@ static const uint8_t* table(const uint8_t* image, unsigned size, unsigned offset
     return t;
 }
 
-bool findGm206Hdmi(const uint8_t* image, unsigned size, unsigned index, struct Gm206Hdmi* output)
+// GPIO tags from NVIDIA DCB 4.1. Observe changes on the board's assigned
+// lines without assuming a pin number or polarity for any connector.
+unsigned gm206HotplugLines(const uint8_t* image, unsigned size)
+{
+    if (!image || size < 0x38 || word(image) != 0xaa55) {
+        return 0;
+    }
+    const uint8_t* dcb = table(image, size, word(image + 0x36), 0x41, 0x16, 8);
+    if (!dcb || dword(dcb + 6) != 0x4edcbdcb) {
+        return 0;
+    }
+    const uint8_t* gpio = table(image, size, word(dcb + 10), 0x41, 4, 5);
+    if (!gpio) {
+        return 0;
+    }
+
+    unsigned mask = 0;
+    for (unsigned i = 0; i < gpio[2]; ++i) {
+        const uint8_t* pin = gpio + gpio[1] + i * gpio[3];
+        unsigned tag = pin[1];
+        if (tag == 7 || tag == 8 || tag == 81 || tag == 82 || (tag >= 94 && tag <= 96)) {
+            mask |= 1u << (pin[0] & 31);
+        }
+    }
+    return mask;
+}
+
+bool gm206DviConnector(unsigned type)
+{
+    return type == 0x30 || type == 0x31 || type == 0x38 || type == 0x39 ||
+        (type >= 0x52 && type <= 0x55);
+}
+
+bool findGm206Port(const uint8_t* image, unsigned size, unsigned index, struct Gm206Hdmi* output)
 {
     if (!image || !output || size < 0x38 || word(image) != 0xaa55) {
         return false;
@@ -208,20 +241,37 @@ bool findGm206Hdmi(const uint8_t* image, unsigned size, unsigned index, struct G
         // The DCB identifies the physical connector and its communication channel.
         unsigned bus = (path >> 4) & 15;
         unsigned conn = (path >> 12) & 15;
-        if ((path & 0x0030000f) != 2 || bus == 15 || bus >= ccb[2] || conn >= connectors[2]) {
+        bool dp = (path & 15) == 6;
+        if ((path & 0x00300000) || (!dp && (path & 15) != 2) ||
+            bus == 15 || bus >= ccb[2] || conn >= connectors[2]) {
             continue;
         }
         unsigned type = connectors[connectors[1] + conn * connectors[3]];
-        if ((type != 0x61 && type != 0x63) || (entry[4] & 3)) {
+        bool external_dp = type == 0x46 || type == 0x48 || (type >= 0x56 && type <= 0x59) ||
+            type == 0x64 || type == 0x65;
+        bool dvi = gm206DviConnector(type);
+        if ((!external_dp && (dp || (!dvi && type != 0x61 && type != 0x63))) || (entry[4] & 3)) {
             continue;
         }
         // GM20x encodes output pads in the resource mask. The SOR is routed separately.
         unsigned wiring = word(ccb + ccb[1] + bus * ccb[3]);
         struct Gm206Hdmi route = {.connector = conn, .heads = (path >> 8) & 15,
             .pads = (path >> 24) & 15, .links = (entry[4] >> 4) & 3,
-            .drive = wiring & 31, .aux = (wiring >> 5) & 31};
-        if (!route.heads || !route.pads || !route.links || route.drive == 31 ||
-            (route.aux != GM206_NO_AUX && route.aux >= 8) || (dword(entry + 4) & (1u << 20))) {
+            .drive = wiring & 31, .aux = (wiring >> 5) & 31, .type = type, .native_dp = dp};
+        if (dp) {
+            unsigned rate = entry[6] >> 5;
+            route.rate = rate == 0 ? 6 : rate == 1 ? 10 : rate == 2 ? 20 : 0;
+            route.lanes = entry[7] & 15;
+            if (route.lanes == 3 || route.lanes == 15) {
+                route.lanes = route.lanes == 3 ? 2 : 4;
+            }
+            if (route.aux >= 8 || !route.rate || (route.lanes != 1 && route.lanes != 2 && route.lanes != 4)) {
+                continue;
+            }
+        } else if (route.drive == 31 || (dword(entry + 4) & (1u << 20))) {
+            continue;
+        }
+        if (!route.heads || !route.pads || !route.links || (route.aux != GM206_NO_AUX && route.aux >= 8)) {
             continue;
         }
         if (index == 0) {
@@ -229,6 +279,21 @@ bool findGm206Hdmi(const uint8_t* image, unsigned size, unsigned index, struct G
             return true;
         }
         --index;
+    }
+    return false;
+}
+
+bool findGm206Hdmi(const uint8_t* image, unsigned size, unsigned index, struct Gm206Hdmi* output)
+{
+    struct Gm206Hdmi port;
+    for (unsigned i = 0; output && findGm206Port(image, size, i, &port); ++i) {
+        if (port.type == 0x61 || port.type == 0x63) {
+            if (!index) {
+                *output = port;
+                return true;
+            }
+            --index;
+        }
     }
     return false;
 }

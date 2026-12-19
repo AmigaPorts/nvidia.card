@@ -1,0 +1,12 @@
+* SPDX-License-Identifier: MPL-2.0
+* Private query shared with NvidiaControl. Existing card vectors end at -168.
+==id $Id: nvidia_lib.sfd $
+==base _NvidiaBase
+==basetype struct Library *
+==libname nvidia.card
+==include <exec/types.h>
+==include <control.h>
+==bias 174
+==public
+LONG NvidiaReadStatus(APTR device,struct NvidiaStatus *status,ULONG bytes) (a0,a1,d0)
+==end

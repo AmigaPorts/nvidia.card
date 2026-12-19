@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MPL-2.0
 cmake_minimum_required(VERSION 3.14.0)
-project(nvidia.card LANGUAGES C VERSION 1.13)
+project(nvidia.card LANGUAGES C VERSION 1.15)
 
 set(CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
 
@@ -28,6 +28,7 @@ add_library(nvidia_hardware OBJECT
     src/gm206_firmware.c
     src/gm206_post.c
     src/gm206_hdmi.c
+    src/gm206_dp.c
     src/g84.c
     src/coldstart.c
     src/devinit.c
@@ -118,3 +119,14 @@ set_property(TARGET NvidiaInfo APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOU
 target_link_options(NvidiaInfo PRIVATE -nostdlib -nostartfiles "-Wl,-T${CMAKE_CURRENT_SOURCE_DIR}/nvidiainfo.lds")
 target_link_libraries(NvidiaInfo PRIVATE nvidia_hardware nvidia_program pcie gcc)
 install(PROGRAMS ${CMAKE_CURRENT_BINARY_DIR}/NvidiaInfo DESTINATION Nvidia/)
+
+sfdc(sfd/nvidia_lib.sfd)
+string(REPLACE "${PROJECT_NAME}" "NvidiaControl" CONTROL_VERSION "${VERSTRING}")
+add_executable(NvidiaControl src/control.c src/pci.c src/gm206_gr_firmware.c)
+target_include_directories(NvidiaControl PRIVATE include/private)
+target_compile_definitions(NvidiaControl PRIVATE VERSION_STRING="${CONTROL_VERSION}")
+target_compile_options(NvidiaControl PRIVATE -mcrt=nix20 -m68020 -Os -Wall -Wextra -Werror)
+target_link_options(NvidiaControl PRIVATE -mcrt=nix20 -m68020 -s)
+target_link_libraries(NvidiaControl PRIVATE nvidia pcie rtg3d)
+install(TARGETS NvidiaControl RUNTIME DESTINATION Nvidia)
+install(FILES scripts/prepare-gm206.py DESTINATION Nvidia)

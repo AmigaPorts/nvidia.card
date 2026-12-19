@@ -239,8 +239,10 @@ bool readGm206DisplayDirectory(const uint8_t* image, unsigned size, struct Gm206
         entry = bitData(&layout, bit, 'C', 2, 4);
         pll = entry ? read32(entry) : 0;
     }
+    entry = bitData(&layout, bit, 'd', 1, 2);
+    unsigned dp = entry ? read16(entry) : 0;
     *directory = (struct Gm206DisplayDirectory){.table = offset, .legacy_size = part.size,
-        .conditions = conditions, .pll_table = pll};
+        .conditions = conditions, .pll_table = pll, .dp_table = dp};
     return true;
 }
 

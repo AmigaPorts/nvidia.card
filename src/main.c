@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 // NVIDIA Picasso96 driver. Library organization follows VideoCore.card
 // by Michal Schulz (MPL-2.0). Both PCI libraries expose the same 68k API.
+#include "control.h"
 #include "render.h"
 #include "gm206_card.h"
 
@@ -571,10 +572,50 @@ static LONG queueRasterBatch(const struct NvidiaStreamBatchDraw* draws asm("a0")
     return drawGm206RasterBatch(&base->gm206_boards, draws, count, raster, fence);
 }
 
+static LONG readStatus(APTR device asm("a0"), struct NvidiaStatus* status asm("a1"), ULONG bytes asm("d0"),
+    struct NvidiaBase* base asm("a6"))
+{
+    if (!device || !status || bytes < sizeof(*status)) {
+        return NV_OFFLINE;
+    }
+    struct ExecBase* SysBase = base->card.ExecBase;
+
+    *status = (struct NvidiaStatus){0};
+    Forbid();
+    for (struct Node* node = base->boards.lh_Head; node->ln_Succ; node = node->ln_Succ) {
+        struct G84Card* card = (APTR)node;
+
+        if (!card->initialized || card->pci.board != device) {
+            continue;
+        }
+        struct BoardInfo* board = card->board;
+        const struct ModeInfo* mode = board->ModeInfo;
+
+        status->board = board->BoardNum;
+        status->vram_mib = card->vram_mib;
+        status->p96_bytes = board->MemorySize;
+        status->output = NV_DVI;
+        status->active = card->visible && card->clock && (!(board->Flags & BIF_INDISPLAYCHAIN) || board->MoniSwitch);
+        status->copy = status->fill = card->drawing && !card->failed;
+        status->graphics = card->triangles && !card->failed;
+        if (mode && card->clock) {
+            status->width = mode->Width;
+            status->height = mode->Height;
+            status->pixel_hz = card->clock->hz;
+        }
+        Permit();
+        return NV_READY;
+    }
+    Permit();
+    return readGm206Status(&base->gm206_boards, device, status);
+}
+
 static const APTR functions[] = {
     openLib, closeLib, expungeLib, reserved, findCard, initCard, drawTriangles, drawingBoard, render,
     programTarget, createProgram, deleteProgram, drawProgram, drawSampledProgram, drawStencilProgram, renderStencil,
     createMipImage, uploadMipLevel, deleteMipImage, drawProgramBatch, createVertexStream, deleteVertexStream,
-    drawStreamBatch, queueStreamBatch, pollFence, waitFence, queueClear, queueRasterBatch, (APTR)-1
+    drawStreamBatch, queueStreamBatch, pollFence, waitFence, queueClear, queueRasterBatch, readStatus, (APTR)-1
 };
+_Static_assert((sizeof(functions) / sizeof(*functions) - 1) * 6 == NV_STATUS_OFFSET, "Check nvidia_lib.sfd");
+_Static_assert(LIBRARY_REVISION >= NV_STATUS_REVISION, "Update the NvidiaControl version check");
 static const ULONG init_table[] = {sizeof(struct NvidiaBase), (ULONG)functions, 0, (ULONG)initLib};

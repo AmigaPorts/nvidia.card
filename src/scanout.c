@@ -217,19 +217,14 @@ BOOL acquireG84(struct G84Card* card)
         aperture - 1 > ~address) {
         return FALSE;
     }
+    card->vram_mib = firmware.vram >> 20;
     card->size = firmware.vram - 0x100000 < aperture ? (ULONG)(firmware.vram - 0x100000) : aperture;
     card->size &= ~4095UL;
     if (card->size < 0x200000) {
         return FALSE;
     }
-    APTR bus = pci_logic_to_physic_addr((APTR)address, card->pci.board);
-    if (!bus) {
-        return FALSE;
-    }
-    card->memory = ObtainPCIRegion(card->pci.board, (ULONG)bus, aperture);
-    if (card->memory != (UBYTE*)address) {
-        return FALSE;
-    }
+
+    card->memory = (UBYTE*)address;
     card->lut = card->size - 4096;
     card->timer.tr_node.io_Message.mn_Length = sizeof(card->timer);
     if (OpenDevice(TIMERNAME, UNIT_MICROHZ, &card->timer.tr_node, 0)) {
@@ -254,7 +249,6 @@ BOOL acquireG84(struct G84Card* card)
 
 BOOL releaseG84(struct G84Card* card)
 {
-    struct Library* PCIEBase = card->pci.library;
     struct ExecBase* SysBase = card->exec;
 
     if (card->bios) {
@@ -265,10 +259,7 @@ BOOL releaseG84(struct G84Card* card)
         CloseDevice(&card->timer.tr_node);
         card->timer.tr_node.io_Device = NULL;
     }
-    if (card->memory) {
-        ReleasePCIRegion(card->pci.board, card->memory);
-        card->memory = NULL;
-    }
+    card->memory = NULL;
     return !card->pci.board || releaseNvidiaRegisters(&card->pci);
 }
 

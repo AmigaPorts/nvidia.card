@@ -6,14 +6,21 @@ display modes, hardware rectangle fills and copies, and textured 3D rendering.
 | Card | PCI ID | Supported output |
 |---|---|---|
 | GeForce 8600 GT (G84) | `10de:0402` | Digital DVI |
-| GeForce GTX 960 (GM206) | `10de:1401` | HDMI, including 1920×1080 |
+| GeForce GTX 960 (GM206) | `10de:1401` | HDMI, digital DVI and DisplayPort (SST) |
+
+GTX 960 hotplug, DVI and native DisplayPort are experimental. The card can
+register without a monitor. It drives one display at a time and keeps the
+current output until disconnected. Reconnect a monitor that supports the
+selected screen mode. HDMI at 1920×1080 was verified with the previous driver.
 
 Install `nvidia.card` in `LIBS:Picasso96/` and set `BOARDTYPE=nvidia` in the
 Picasso96 monitor tooltypes. The driver and `NvidiaInfo` open `pcie.library`
 or [`bcmpcie.library`](https://github.com/rondoval/emu68-pcie-library) version 2 or later.
 On PiStorm, keep the Pi PCI stack. Run `NvidiaInfo PCI` to check the library,
 device ID and BAR assignments without claiming the GPU or reading its registers.
-PiStorm hardware testing is pending.
+Run `NvidiaInfo PORTS` before starting the monitor to inspect digital connectors
+and EDID. An A1200 PiStorm user reported working GTX 960 video with 1.13,
+pink artifacts in Workbench and lockups in games using GL.
 
 When the monitor supplies EDID, the driver publishes it as
 `ENV:P96-<board>-<unit>.edid`. `P96Modes` reads it automatically and adds
@@ -39,9 +46,25 @@ masked clears with completion fences, and front- and back-face culling.
 
 For GTX 960 3D, copy `acr/` and `gr/` from the `linux-firmware`
 package's `nvidia/gm206/` directory into `DEVS:Firmware/nvidia/gm206/`.
+Use all 15 uncompressed files. A source checkout has six files under GM206
+and nine links to GM200 listed in `WHENCE`. On the host, run
+`python3 prepare-gm206.py /path/to/linux-firmware gm206` to resolve the links.
 
 On the GTX 960, activating an HDMI mode publishes the monitor's audio capabilities
-to the NVIDIA HD Audio codec. The separate `hdaudio.audio` AHI driver provides stereo playback.
+to the NVIDIA HD Audio codec. The separate [hdaudio.audio](https://github.com/AmigaPorts/hdaudio.audio/releases)
+AHI driver provides stereo playback.
+
+## NvidiaControl
+
+Run `NvidiaControl` for PCIe, Picasso96 memory, display and engine status.
+Live driver readings require 1.15 or later. Temperature requires an enabled
+GTX 960 sensor. Save and Use set the sampling interval and log groups.
+Export Log writes up to 60 samples to `RAM:NvidiaControl.log`. The pixel clock
+describes the display timing. GPU core and memory clocks are unavailable.
+
+`NvidiaControl CHECK > RAM:NvidiaCheck.txt` checks the public screen's
+RTG3D provider and the GTX 960 installation without starting a 3D context.
+It also works with older drivers.
 
 ## Building
 

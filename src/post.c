@@ -40,6 +40,10 @@ static uint32_t dword(const uint8_t* p)
 static unsigned length(const uint8_t* p, unsigned available, unsigned groups)
 {
     switch (*p) {
+        case 0x98: // AUXCH
+            return available < 6 ? 0 : 6 + 2 * p[5];
+        case 0x3a: // GENERIC_CONDITION
+            return 3;
         case 0x32: // IO_RESTRICT_PROG
         case 0x4a: // IO_RESTRICT_PLL2
             return available < 11 ? 0 : 11 + p[6] * 4;
@@ -215,6 +219,13 @@ static bool scriptRegister(const struct Post* post, uint32_t* reg, unsigned span
                 offset += 0x80;
             }
         }
+        // External DP link scripts also select the VBIOS spread-spectrum PLL.
+        if (post->gm206->dp_io && !span &&
+            (offset == 0xe800 || offset == 0xe820 || offset == 0xea80 || offset == 0xe804 ||
+                (!post->enabled && offset >= 0xd600 && offset < 0xd700))) {
+            *reg = offset;
+            return true;
+        }
         // TMDS scripts address display MMIO. VGA indexed I/O is handled by CR.
         if ((offset & 3) || offset < 0x610000 || offset > 0x61fffc || span > 0x61fffc - offset) {
             return false;
@@ -240,6 +251,38 @@ static bool operation(struct Post* post, const uint8_t* p)
     bool active = io && post->enabled;
 
     switch (*p) {
+        case 0x3a:
+            // Only external DisplayPort routes reach this interpreter.
+            if (!post->gm206 || !post->gm206->dp_io || (p[1] != 0 && p[1] != 5)) {
+                return false;
+            }
+            if (active && p[1] == 5) {
+                uint8_t caps;
+                if (!gm206Aux(post->gm206->dp_io, post->gm206->aux, 9, 0x0d, &caps, 1)) {
+                    return false;
+                }
+                post->enabled = (caps & 1) != 0;
+            } else {
+                post->enabled = false;
+            }
+            break;
+        case 0x98: {
+            unsigned address = dword(p + 1);
+            if (!post->gm206 || !post->gm206->dp_io || (address != 0x107 && address != 0x102 && address != 0x10a)) {
+                return false;
+            }
+            for (unsigned i = 0; active && i < p[5]; ++i) {
+                uint8_t value;
+                if (!gm206Aux(post->gm206->dp_io, post->gm206->aux, 9, address, &value, 1)) {
+                    return false;
+                }
+                value = (value & p[6 + i * 2]) | p[7 + i * 2];
+                if (!gm206Aux(post->gm206->dp_io, post->gm206->aux, 8, address, &value, 1)) {
+                    return false;
+                }
+            }
+            break;
+        }
         case 0x38: // NOT
             post->enabled = !post->enabled;
             break;
@@ -473,6 +516,8 @@ static bool walk(struct Post* post, unsigned* pc, unsigned depth, bool repeat)
 
         if (post->gm206) {
             switch (*p) {
+                case 0x3a:
+                case 0x98:
                 case 0x47:
                 case 0x48:
                 case 0x52:
@@ -609,11 +654,11 @@ bool runGm206TmdsScript(const uint8_t* image, unsigned size, unsigned script,
     return runTmdsScript(&post, script, io);
 }
 
-bool findNvidiaTmdsScripts(const uint8_t* image, unsigned size, unsigned table, unsigned pads,
+static bool findOutputScripts(const uint8_t* image, unsigned size, unsigned table, unsigned type, unsigned pads,
     unsigned pad_links, unsigned tx_link, unsigned head, uint32_t hz, struct NvidiaTmdsScripts* scripts)
 {
     if (!image || !table || table > size || size - table < 5 || !scripts || head >= 4 ||
-        !pads || pads > 15 || !pad_links || pad_links > 3 || (tx_link != 1 && tx_link != 2)) {
+        !pads || pads > 15 || !pad_links || pad_links > 3 || (type == 2 && tx_link != 1 && tx_link != 2)) {
         return false;
     }
     const uint8_t* dir = image + table;
@@ -634,7 +679,7 @@ bool findNvidiaTmdsScripts(const uint8_t* image, unsigned size, unsigned table, 
         }
         const uint8_t* out = image + offset;
         unsigned wiring = word(out + 2) | (dir[0] == 0x20 ? 0xc0 : 0);
-        if (word(out) != 2 || (wiring & mask) != mask) {
+        if (word(out) != type || (wiring & mask) != mask) {
             continue;
         }
         if (dir[4] + 6u * out[5] > size - offset) {
@@ -669,6 +714,45 @@ bool findNvidiaTmdsScripts(const uint8_t* image, unsigned size, unsigned table, 
         }
     }
     return false;
+}
+
+bool findNvidiaTmdsScripts(const uint8_t* image, unsigned size, unsigned table, unsigned pads,
+    unsigned pad_links, unsigned tx_link, unsigned head, uint32_t hz, struct NvidiaTmdsScripts* scripts)
+{
+    return findOutputScripts(image, size, table, 2, pads, pad_links, tx_link, head, hz, scripts);
+}
+
+bool prepareGm206DpMode(const uint8_t* image, const struct Gm206DisplayDirectory* directory,
+    const struct Gm206Hdmi* port, unsigned head, unsigned sor, unsigned hz, unsigned width, unsigned total,
+    const struct Gm206HdmiIo* io, struct Gm206TmdsMode* mode)
+{
+    uint8_t caps[16];
+    if (!port || !port->native_dp || !directory || !mode || head >= NVIDIA_MAX_HEADS ||
+        !(port->heads & (1u << head)) || sor >= GM206_MAX_SORS || !gm206Aux(io, port->aux, 9, 0, caps, 16)) {
+        return false;
+    }
+
+    // The crossbar routes either physical pad link to SOR link A.
+    unsigned size = directory->legacy_size;
+    struct Gm206TmdsMode result = {.target = {.head = head, .sor = sor, .link = 1,
+        .conditions = directory->conditions, .dp_io = io, .aux = port->aux}};
+    if (!calculateGm206PixelClock(image, size, directory->pll_table, head, hz, &result.clock) ||
+        !planGm206Dp(image, size, directory->dp_table, port, caps, result.clock.hz, width, total, &result.dp) ||
+        !findOutputScripts(image, size, directory->table, 6, port->pads, port->links, 8, head, hz, &result.scripts)) {
+        return false;
+    }
+
+    const unsigned steps[] = {result.scripts.init, result.scripts.off[0], result.scripts.off[1],
+        result.scripts.on[0], result.scripts.on[1], result.dp.before, result.dp.after, result.dp.configure,
+        result.dp.spread, result.dp.disable};
+    for (unsigned i = 0; i < sizeof(steps) / sizeof(*steps); ++i) {
+        if (!runGm206TmdsScript(image, size, steps[i], &result.target, NULL)) {
+            return false;
+        }
+    }
+
+    *mode = result;
+    return true;
 }
 
 bool prepareGm206TmdsMode(const uint8_t* image, const struct Gm206DisplayDirectory* directory,
@@ -749,6 +833,14 @@ bool runGm206TmdsPhase(const uint8_t* image, unsigned size, const struct NvidiaP
     }
 
     unsigned sor_clock = 0x612300 + pending->target.sor * 0x800;
+    if (pending->dp.rate) {
+        unsigned offset = head * 0x800;
+        return setDisplayClockBits(display_io, 0x612200 + offset, 0xf, 0) &&
+            setDisplayClockBits(display_io, 0x616620 + offset, 0xffff, pending->dp.horizontal) &&
+            setDisplayClockBits(display_io, 0x616624 + offset, 0xffffff, pending->dp.vertical) &&
+            setDisplayClockBits(display_io, 0x616610 + offset, 0x0800003f, 0x08000000 | pending->dp.watermark) &&
+            setDisplayClockBits(display_io, sor_clock, 0x707, 0);
+    }
     return setDisplayClockBits(display_io, 0x612200 + head * 0x800, 0xf, 0) &&
         setDisplayClockBits(display_io, sor_clock, 0x7c0000, 0x0a << 18) &&
         setDisplayClockBits(display_io, sor_clock, 0x707, 0);

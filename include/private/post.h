@@ -2,6 +2,7 @@
 #pragma once
 #include "g84.h"
 #include "gm206.h"
+#include "gm206_dp.h"
 #include "gm206_firmware.h"
 
 /* Operations on the owned GPU. VGA ports refer to its local VGA aperture. */
@@ -33,6 +34,8 @@ bool runG84TmdsScript(const uint8_t* image, unsigned size, unsigned script, unsi
 struct Gm206ScriptTarget {
     unsigned head, sor, link;
     unsigned conditions;
+    const struct Gm206HdmiIo* dp_io;
+    unsigned aux;
 };
 
 // Validate the full call tree before doing I/O. Pass NULL for a read-only
@@ -44,7 +47,12 @@ struct Gm206TmdsMode {
     struct Gm206ScriptTarget target;
     struct NvidiaTmdsScripts scripts;
     struct Gm206PixelClock clock;
+    struct Gm206DpLink dp;
 };
+
+bool prepareGm206DpMode(const uint8_t* image, const struct Gm206DisplayDirectory* directory,
+    const struct Gm206Hdmi* port, unsigned head, unsigned sor, unsigned hz, unsigned width, unsigned total,
+    const struct Gm206HdmiIo* io, struct Gm206TmdsMode* mode);
 
 // Resolve one single-link HDMI mode before submitting it to the core channel.
 bool prepareGm206TmdsMode(const uint8_t* image, const struct Gm206DisplayDirectory* directory,

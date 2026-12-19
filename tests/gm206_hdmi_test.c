@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "gm206.h"
+#include "gm206_dp.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -156,6 +157,98 @@ static void testEdid(void)
     }
 }
 
+struct AuxMonitor {
+    uint32_t regs[20];
+    uint8_t data[128];
+    unsigned offset, retries, stops, failure;
+};
+
+static uint32_t readAux(void* context, uint32_t reg)
+{
+    struct AuxMonitor* m = context;
+    assert(reg >= 0xd930 && reg < 0xd980 && !(reg & 3));
+    return m->regs[(reg - 0xd930) / 4];
+}
+
+static void writeAux(void* context, uint32_t reg, uint32_t value)
+{
+    struct AuxMonitor* m = context;
+    assert(reg >= 0xd930 && reg < 0xd980 && !(reg & 3));
+    if (reg != 0xd954) {
+        m->regs[(reg - 0xd930) / 4] = value;
+        return;
+    }
+
+    m->regs[9] = value & 0x100000 ? 0x1100000 : 0;
+    if (!(value & 0x10000)) {
+        return;
+    }
+
+    assert(m->regs[8] == 0x50 && m->regs[16] == 2 && m->regs[19] == 2 && !m->regs[14]);
+    unsigned command = (value >> 12) & 15;
+    m->regs[10] = 0x10000000;
+    if (!command) {
+        assert(value & 0x100);
+        ++m->stops;
+        return;
+    }
+    if (command == 4) {
+        assert(!m->regs[0]);
+        m->offset = 0;
+        return;
+    }
+
+    assert(command == (m->offset == 112 ? 1u : 5u) && (value & 15) == 15);
+    if (!m->offset && !m->retries++) {
+        m->regs[10] |= 0x20000; // AUX DEFER
+        return;
+    }
+    if (m->failure && m->offset == 64) {
+        m->regs[10] |= m->failure;
+        return;
+    }
+    m->regs[10] |= 16;
+    for (unsigned i = 0; i < 4; ++i) {
+        const uint8_t* p = m->data + m->offset;
+        m->regs[i + 4] = p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
+        m->offset += 4;
+    }
+}
+
+static void auxDelay(void* context, unsigned us)
+{
+    (void)context;
+    assert(us == 400);
+}
+
+static void testAuxEdid(void)
+{
+    struct AuxMonitor m = {.regs = {[10] = 0x10000000, [14] = 0x10000, [16] = 0xc001, [19] = 3}};
+    struct Gm206Hdmi port = {.native_dp = true};
+    struct Gm206HdmiIo io = {{&m, 0x1000000, readAux}, writeAux, &m, auxDelay};
+    memset(m.data + 1, 0xff, 6);
+    m.data[18] = 1;
+    m.data[20] = 0x80;
+    checksum(m.data);
+
+    uint8_t out[128] = {0};
+    const unsigned errors[] = {0, 0x40000, 15, 0};
+    for (unsigned i = 0; i < sizeof(errors) / sizeof(*errors); ++i) {
+        m.failure = errors[i];
+        m.retries = m.stops = 0;
+        m.data[12] = i;
+        checksum(m.data);
+        assert(readGm206DpEdid(&io, &port, 0, out) == !m.failure);
+        assert(!m.regs[9] && m.regs[14] == 0x10000 && m.regs[16] == 0xc001 && m.regs[19] == 3);
+        assert(m.retries == 2 && m.stops == !!m.failure);
+        if (m.failure) {
+            assert(!out[12]);
+        } else {
+            assert(!memcmp(out, m.data, sizeof(out)));
+        }
+    }
+}
+
 struct Rom {
     uint8_t bytes[1536];
     uint32_t selector, window, boot0;
@@ -282,8 +375,24 @@ static void testRoute(void)
     assert(port.drive == 8 && port.aux == 2);
     assert(!findGm206Hdmi(rom, sizeof(rom), 1, &port));
     assert(!findGm206Hdmi(rom, 0xeb, 0, &port));
+    assert(findGm206Port(rom, sizeof(rom), 0, &port) && port.type == 0x31 && !port.native_dp);
+    assert(findGm206Port(rom, sizeof(rom), 1, &port) && port.type == 0x61 && !port.native_dp);
     rom[0xe8] = 0x46;
     assert(!findGm206Hdmi(rom, sizeof(rom), 0, &port));
+    assert(findGm206Port(rom, sizeof(rom), 1, &port) && !port.native_dp);
+    rom[0x9e] = 0x16;
+    rom[0xa4] = 0x40;
+    rom[0xa5] = 4;
+    assert(findGm206Port(rom, sizeof(rom), 1, &port) && port.native_dp && port.aux == 2);
+    assert(port.lanes == 4 && port.rate == 20);
+    rom[0xc8] = 0xe8;
+    rom[0xc9] = 3;
+    assert(!findGm206Port(rom, sizeof(rom), 1, &port));
+    rom[0x8a] = 0xf0;
+    const uint8_t gpio[] = {0x41, 4, 2, 5, 0x88, 7, 0, 0, 0, 0x13, 94, 0, 0, 0};
+    memcpy(rom + 0xf0, gpio, sizeof(gpio));
+    assert(gm206HotplugLines(rom, sizeof(rom)) == ((1u << 8) | (1u << 19)));
+    assert(!gm206HotplugLines(rom, 0xfc));
 }
 
 int main(void)
@@ -291,6 +400,7 @@ int main(void)
     testRom();
     testRoute();
     testEdid();
+    testAuxEdid();
     puts("GM206 HDMI routing, E-DDC reads, timeout and pin restoration passed");
     return 0;
 }

@@ -27,3 +27,5 @@ enum Gm206ColdResult {
 
 enum Gm206ColdResult postGm206(const struct Gm206HdmiIo* io,
     uint8_t (*read8)(void*, uint32_t), void (*write8)(void*, uint32_t, uint8_t), const uint8_t* image, unsigned size);
+
+const char* gm206ColdMessage(enum Gm206ColdResult result);

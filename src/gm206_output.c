@@ -143,6 +143,29 @@ static bool updateScanout(struct Gm206Output* output, const struct Gm206Surface*
     return true;
 }
 
+static bool startDp(struct Gm206Output* output, const struct Gm206TmdsMode* mode)
+{
+    const struct Gm206DpLink* dp = &mode->dp;
+    const struct Gm206HdmiIo* io = &output->display;
+    if (dp->power_control) {
+        uint8_t power = 1;
+        if (!gm206Aux(io, dp->aux, 8, 0x600, &power, 1)) {
+            return false;
+        }
+        io->delay(io->timer, 1000);
+    }
+
+    const unsigned steps[] = {dp->spread, dp->before, dp->configure};
+    for (unsigned i = 0; i < sizeof(steps) / sizeof(*steps); ++i) {
+        if (!runGm206TmdsScript(output->rom, output->rom_size, steps[i], &mode->target, &output->firmware_io)) {
+            return false;
+        }
+    }
+
+    bool trained = trainGm206Dp(io, output->rom, output->rom_size, mode->target.sor, dp);
+    return runGm206TmdsScript(output->rom, output->rom_size, dp->after, &mode->target, &output->firmware_io) && trained;
+}
+
 bool setGm206Output(struct Gm206Output* output, const struct NvidiaMode* mode,
     const struct Gm206Surface* surface, struct Gm206Rect viewport, bool visible)
 {
@@ -159,9 +182,17 @@ bool setGm206Output(struct Gm206Output* output, const struct NvidiaMode* mode,
     struct Gm206TmdsMode pending;
     if (!readGm206DisplayDirectory(output->rom, output->rom_size, &directory) ||
         readGm206SorRoute(&output->display.registers, &output->port, &route) != GM206_ROUTE_ASSIGNED ||
-        route.sor != output->binding.sor ||
-        !prepareGm206TmdsMode(output->rom, &directory, &output->port, output->head, route.sor,
-            route.links & 1 ? 1 : 2, mode->pixel_clock_hz, &pending)) {
+        route.sor != output->binding.sor) {
+        return false;
+    }
+
+    if (output->port.native_dp) {
+        if (route.links != 1 || !prepareGm206DpMode(output->rom, &directory, &output->port, output->head,
+                route.sor, mode->pixel_clock_hz, mode->width, mode->htotal, &output->display, &pending)) {
+            return false;
+        }
+    } else if (!prepareGm206TmdsMode(output->rom, &directory, &output->port, output->head, route.sor,
+                   route.links & 1 ? 1 : 2, mode->pixel_clock_hz, &pending)) {
         return false;
     }
 
@@ -186,10 +217,16 @@ bool setGm206Output(struct Gm206Output* output, const struct NvidiaMode* mode,
     headMethod(&p, output->head, 0x498, 0x400u << 8);
     headMethod(&p, output->head, 0x4a0, 0); // Unmodified 8-bit RGB output.
 
-    if (!encodeGm206TmdsOutput(route.sor, output->head, pending.target.link, true, p, GM206_SOR_COMMAND_BYTES)) {
-        return false;
+    if (output->port.native_dp) {
+        // NV957D SET_CONTROL_OUTPUT_RESOURCE, single-stream DisplayPort A.
+        emitWord(&p, (1u << 18) | (0x0200 + 0x20 * route.sor));
+        emitWord(&p, (8u << 8) | (1u << output->head));
+    } else {
+        if (!encodeGm206TmdsOutput(route.sor, output->head, pending.target.link, true, p, GM206_SOR_COMMAND_BYTES)) {
+            return false;
+        }
+        p += GM206_SOR_COMMAND_BYTES;
     }
-    p += GM206_SOR_COMMAND_BYTES;
 
     if (output->cold_init) {
         struct Gm206ScriptTarget pad = pending.target;
@@ -200,7 +237,16 @@ bool setGm206Output(struct Gm206Output* output, const struct NvidiaMode* mode,
         }
         output->cold_init = false;
     }
+    if (pending.dp.rate && output->attached && !blankGm206Output(output)) {
+        return false;
+    }
     if (!output->powered && !powerSor(output, true)) {
+        return false;
+    }
+    if (pending.dp.rate && !startDp(output, &pending)) {
+        stopGm206Dp(&output->display, route.sor);
+        runGm206TmdsScript(output->rom, output->rom_size, pending.dp.disable, &pending.target, &output->firmware_io);
+        powerSor(output, false);
         return false;
     }
     if (!disableGm206Audio(&output->display, output->head, output->binding.sor, &output->audio) ||
@@ -247,6 +293,14 @@ bool blankGm206Output(struct Gm206Output* output)
         }
         output->attached = false;
         output->visible = false;
+    }
+    if (output->armed.dp.rate) {
+        if (!stopGm206Dp(&output->display, output->binding.sor) ||
+            !runGm206TmdsScript(output->rom, output->rom_size, output->armed.dp.disable,
+                &output->armed.target, &output->firmware_io)) {
+            return false;
+        }
+        output->armed.dp.rate = 0;
     }
     return !output->powered || powerSor(output, false);
 }

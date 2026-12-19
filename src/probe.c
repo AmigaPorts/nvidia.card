@@ -210,27 +210,41 @@ static void reportTmdsScripts(struct DosLibrary* DOSBase, struct Gm206HdmiIo* io
 static LONG probeMonitor(struct ExecBase* SysBase, struct DosLibrary* DOSBase, struct Gm206HdmiIo* io,
     const struct Gm206Hdmi* port, const uint8_t* image, unsigned image_size, CONST_STRPTR* path)
 {
-    Printf((CONST_STRPTR) "  HDMI connector %lu heads %lx pads %lx links %lx DDC %lu AUX %lu\n",
-        (ULONG)port->connector, (ULONG)port->heads, (ULONG)port->pads, (ULONG)port->links,
+    const char* type = port->native_dp ? "DisplayPort" :
+        (port->type == 0x61 || port->type == 0x63) ? "HDMI" :
+        gm206DviConnector(port->type) ? "DVI" : "DisplayPort (TMDS)";
+    Printf((CONST_STRPTR) "  %s connector %lu heads %lx pads %lx links %lx DDC %lu AUX %lu\n",
+        (ULONG)type, (ULONG)port->connector, (ULONG)port->heads, (ULONG)port->pads, (ULONG)port->links,
         (ULONG)port->drive, (ULONG)port->aux);
 
     struct Gm206SorRoute route;
     enum Gm206RouteState routing = readGm206SorRoute(&io->registers, port, &route);
     switch (routing) {
         case GM206_ROUTE_ASSIGNED:
-            Printf((CONST_STRPTR) "  HDMI pad routed to SOR %lu, transmitter link mask %lx.\n",
+            Printf((CONST_STRPTR) "  Output pad routed to SOR %lu, transmitter link mask %lx.\n",
                 (ULONG)route.sor, (ULONG)route.links);
             break;
         case GM206_ROUTE_OFF:
-            PutStr("  HDMI pad has no transmitter assigned.\n");
+            PutStr("  Output pad has no transmitter assigned.\n");
             break;
         case GM206_ROUTE_INVALID:
-            PutStr("  HDMI transmitter routing unavailable or inconsistent.\n");
+            PutStr("  Transmitter routing unavailable or inconsistent.\n");
             break;
     }
 
     uint8_t base[128];
-    if (!readGm206HdmiEdid(io, port, 0, base)) {
+    if (port->native_dp) {
+        uint8_t caps[16];
+        if (!gm206Aux(io, port->aux, 9, 0, caps, sizeof(caps))) {
+            PutStr("  No DisplayPort receiver on AUX.\n");
+            return RETURN_WARN;
+        }
+        Printf((CONST_STRPTR)"  DPCD %02lx, rate code %02lx, %lu lanes.\n",
+            (ULONG)caps[0], (ULONG)caps[1], (ULONG)(caps[2] & 31));
+    }
+    bool (*readBlock)(const struct Gm206HdmiIo*, const struct Gm206Hdmi*, unsigned, uint8_t*) =
+        port->native_dp ? readGm206DpEdid : readGm206HdmiEdid;
+    if (!readBlock(io, port, 0, base)) {
         PutStr("  No valid digital monitor EDID on this connector.\n");
         return RETURN_WARN;
     }
@@ -243,7 +257,7 @@ static LONG probeMonitor(struct ExecBase* SysBase, struct DosLibrary* DOSBase, s
         Printf((CONST_STRPTR) "  First detailed timing %lux%lu at %lu kHz.\n",
             base[56] | ((ULONG)(base[58] & 0xf0) << 4), base[59] | ((ULONG)(base[61] & 0xf0) << 4), clock_khz);
 
-        if (routing != GM206_ROUTE_INVALID) {
+        if (!port->native_dp && routing != GM206_ROUTE_INVALID) {
             // An unassigned pad uses transmitter A for a single-link mode.
             unsigned tx_link = routing == GM206_ROUTE_ASSIGNED && route.links == 2 ? 2 : 1;
             reportTmdsScripts(DOSBase, io, port, image, image_size, clock_khz * 1000, tx_link);
@@ -261,7 +275,7 @@ static LONG probeMonitor(struct ExecBase* SysBase, struct DosLibrary* DOSBase, s
     LONG result = RETURN_OK;
     for (unsigned i = 1; i <= base[126]; ++i) {
         uint8_t* block = edid + i * sizeof(base);
-        if (readGm206HdmiEdid(io, port, i, block)) {
+        if (readBlock(io, port, i, block)) {
             Printf((CONST_STRPTR) "  EDID block %lu tag %02lx checksum valid.\n", (ULONG)i, (ULONG)block[0]);
         } else {
             Printf((CONST_STRPTR) "  Cannot read a checksum-valid EDID block %lu.\n", (ULONG)i);
@@ -284,7 +298,7 @@ static LONG probeMonitor(struct ExecBase* SysBase, struct DosLibrary* DOSBase, s
 }
 
 static LONG probeHdmi(struct ExecBase* SysBase, struct DosLibrary* DOSBase, struct NvidiaRegisters registers,
-    ULONG device, CONST_STRPTR* path, CONST_STRPTR rom_path, BOOL post)
+    ULONG device, CONST_STRPTR* path, CONST_STRPTR rom_path, BOOL post, BOOL all_ports)
 {
     unsigned capacity = (rom_path || post) ? GM206_PROM_SIZE : GM206_LEGACY_ROM_MAX;
     uint8_t* image = AllocMem(capacity, MEMF_PUBLIC);
@@ -338,17 +352,8 @@ static LONG probeHdmi(struct ExecBase* SysBase, struct DosLibrary* DOSBase, stru
     }
     if (post) {
         enum Gm206ColdResult cold = postGm206(&io, readNvidiaByte, writeNvidiaByte, image, size);
-        static const char* const messages[] = {
-            [GM206_COLD_READY] = "completed",
-            [GM206_COLD_ALREADY] = "already initialized",
-            [GM206_COLD_UNKNOWN] = "cannot establish POST state",
-            [GM206_COLD_FIRMWARE] = "invalid initialization firmware",
-            [GM206_COLD_PMU] = "PMU setup failed",
-            [GM206_COLD_TIMEOUT] = "DEVINIT timed out",
-            [GM206_COLD_PREOS] = "PRE_OS setup failed"
-        };
         Printf((CONST_STRPTR) "  PMU startup %s, mailbox %08lx, firmware scratch %08lx.\n",
-            (ULONG)messages[cold], registers.read32(registers.context, 0x10a040), registers.read32(registers.context, 0x02240c));
+            (ULONG)gm206ColdMessage(cold), registers.read32(registers.context, 0x10a040), registers.read32(registers.context, 0x02240c));
         if (cold != GM206_COLD_READY && cold != GM206_COLD_ALREADY) {
             goto close_timer;
         }
@@ -369,8 +374,10 @@ static LONG probeHdmi(struct ExecBase* SysBase, struct DosLibrary* DOSBase, stru
         }
     }
 
-    if (!findGm206Hdmi(image, size, 0, &port)) {
-        PutStr("  No onboard HDMI connector with a DDC route in the VBIOS.\n");
+    bool (*findPort)(const uint8_t*, unsigned, unsigned, struct Gm206Hdmi*) =
+        all_ports ? findGm206Port : findGm206Hdmi;
+    if (!findPort(image, size, 0, &port)) {
+        PutStr("  No matching digital connector in the VBIOS.\n");
     } else {
         unsigned index = 0;
         BOOL connected = FALSE;
@@ -382,7 +389,7 @@ static LONG probeHdmi(struct ExecBase* SysBase, struct DosLibrary* DOSBase, stru
             } else if (status >= RETURN_ERROR && status > result) {
                 result = status;
             }
-        } while (findGm206Hdmi(image, size, ++index, &port));
+        } while (findPort(image, size, ++index, &port));
 
         if (!connected && result == RETURN_OK) {
             result = RETURN_WARN;
@@ -402,8 +409,8 @@ static LONG probe(struct ExecBase* SysBase)
     if (!DOSBase) {
         return RETURN_FAIL;
     }
-    LONG options[6] = {0};
-    struct RDArgs* args = ReadArgs("ENABLE/S,ROM/K,POST/S,HDMI/S,EDID/K,PCI/S", options, NULL);
+    LONG options[7] = {0};
+    struct RDArgs* args = ReadArgs("ENABLE/S,ROM/K,POST/S,HDMI/S,EDID/K,PCI/S,PORTS/S", options, NULL);
     if (!args) {
         PrintFault(IoErr(), "NvidiaInfo");
         CloseLibrary((struct Library*)DOSBase);
@@ -414,7 +421,8 @@ static LONG probe(struct ExecBase* SysBase)
     BOOL enable_decode = options[0] || post;
     CONST_STRPTR output_path = (CONST_STRPTR)options[1];
     BOOL requested_rom = output_path != NULL;
-    BOOL hdmi = options[3] != 0;
+    BOOL all_ports = options[6] != 0;
+    BOOL hdmi = options[3] || all_ports;
     CONST_STRPTR edid = (CONST_STRPTR)options[4];
     BOOL pci_only = options[5] != 0;
 
@@ -426,7 +434,7 @@ static LONG probe(struct ExecBase* SysBase)
     }
 
     if (edid && !hdmi) {
-        PutStr("EDID requires HDMI.\n");
+        PutStr("EDID requires HDMI or PORTS.\n");
         FreeArgs(args);
         CloseLibrary((struct Library*)DOSBase);
         return RETURN_ERROR;
@@ -460,16 +468,39 @@ static LONG probe(struct ExecBase* SysBase)
         }
         Printf((CONST_STRPTR) "PCI %lu:%lu.%lu NVIDIA %04lx\n", bus, slot, function, device);
         if (pci_only) {
+            ULONG low = 0, high = 0;
+            struct TagItem window[] = {
+                {PRM_PCIMemWindowLow, (ULONG)&low},
+                {PRM_PCIMemWindowHigh, (ULONG)&high},
+                {TAG_DONE, 0}
+            };
+
+            if (GetBoardAttrsA(board, window) == 2 && low != high) {
+                Printf((CONST_STRPTR)"  PCI memory window base %08lx size %08lx\n", low, high - low);
+            }
+
+            // Print the original slot numbers, including high words of 64-bit
+            // BARs. Never size a live BAR by writing to PCI configuration space.
             for (ULONG index = 0; index < 6; ++index) {
                 ULONG address = 0, bytes = 0, flags = 0;
                 struct TagItem bar[] = {{PRM_MemoryAddr0 + index, (ULONG)&address},
                     {PRM_MemorySize0 + index, (ULONG)&bytes}, {PRM_MemoryFlags0 + index, (ULONG)&flags}, {TAG_DONE, 0}};
 
+                ULONG raw = pci_read_config_long(0x10 + index * 4, board);
                 if (GetBoardAttrsA(board, bar) != 3) {
-                    Printf((CONST_STRPTR) "  BAR%lu attributes unavailable\n", index);
+                    Printf((CONST_STRPTR)"  BAR%lu config %08lx attributes unavailable\n", index, raw);
                     result = RETURN_WARN;
-                } else if (bytes || index < 2) {
-                    Printf((CONST_STRPTR) "  BAR%lu logical %08lx size %08lx flags %lx\n", index, address, bytes, flags);
+                } else {
+                    Printf((CONST_STRPTR)"  BAR%lu config %08lx logical %08lx size %08lx flags %lx\n",
+                        index, raw, address, bytes, flags);
+                }
+            }
+
+            struct NvidiaAperture framebuffer;
+            if (device == 0x1401 && !getNvidiaAperture(PCIEBase, board, &framebuffer)) {
+                PutStr("  GTX 960 framebuffer BAR1 unavailable. Check PCI memory allocation before loading the monitor.\n");
+                if (result == RETURN_OK) {
+                    result = RETURN_WARN;
                 }
             }
             continue;
@@ -549,7 +580,7 @@ static LONG probe(struct ExecBase* SysBase)
                         if (info.crtc_read) {
                             Printf((CONST_STRPTR) "  VGA CR00 %02lx CR1A %02lx.\n", (ULONG)info.cr00, (ULONG)info.cr1a);
                         }
-                        LONG status = probeHdmi(SysBase, DOSBase, registers, device, &edid, output_path, post);
+                        LONG status = probeHdmi(SysBase, DOSBase, registers, device, &edid, output_path, post, all_ports);
                         if (output_path && status == RETURN_OK) {
                             saved_rom = TRUE;
                         }

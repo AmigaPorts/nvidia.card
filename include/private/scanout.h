@@ -16,7 +16,7 @@ struct G84Card {
     struct ExecBase* exec;
     struct timerequest timer;
     UBYTE* memory;
-    ULONG size, lut;
+    ULONG size, lut, vram_mib;
     struct G84Output output;
     ULONG head, frequency;
     struct G84Clock clocks[G84_PIXEL_CLOCK_COUNT];

@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "gm206.h"
+#include "temperature.h"
 
 struct Fixture {
     uint32_t boot0;
@@ -218,8 +219,47 @@ static void testHdmiRouting(void)
     assert(!bindGm206Hdmi(&io, &output, &binding));
 }
 
+static uint32_t sensorRead(void* context, uint32_t offset)
+{
+    const uint32_t* values = context;
+
+    switch (offset) {
+        case 0x0212a8:
+            return values[0];
+        case 0x020008:
+            return values[1];
+        case 0x02000c:
+            return values[2];
+        case 0x020400:
+            return values[3];
+        default:
+            assert(0);
+            return UINT32_MAX;
+    }
+}
+
+static void testTemperature(void)
+{
+    uint32_t values[] = {1, 0x80000000, 0, 49};
+    struct NvidiaRegisters registers = {values, 0x1000000, sensorRead};
+
+    assert(gm206Temperature(&registers) == 49);
+    values[0] = 0;
+    assert(!gm206Temperature(&registers));
+    values[0] = 1;
+    values[1] |= 0x8000;
+    assert(!gm206Temperature(&registers));
+    values[1] = 0x80000000;
+    values[2] = 3;
+    assert(!gm206Temperature(&registers));
+    values[2] = 0;
+    values[3] = UINT32_MAX;
+    assert(!gm206Temperature(&registers));
+}
+
 int main(void)
 {
+    testTemperature();
     testPostState();
     testHdmiRouting();
     struct Fixture fixture = {.boot0 = 0x126000a1, .count = 4, .mask = 15};

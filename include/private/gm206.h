@@ -72,6 +72,8 @@ enum Gm206PostState readGm206PostState(const struct NvidiaRegisters* registers,
 struct Gm206Hdmi {
     uint8_t connector, heads, pads, links;
     uint8_t drive, aux;
+    uint8_t type, lanes, rate;
+    bool native_dp;
 };
 
 enum Gm206RouteState { GM206_ROUTE_INVALID, GM206_ROUTE_OFF, GM206_ROUTE_ASSIGNED };
@@ -119,5 +121,8 @@ bool unbindGm206Hdmi(const struct Gm206HdmiIo* io, struct Gm206PadBinding* bindi
 
 unsigned copyGm206FirmwareRom(const struct Gm206HdmiIo* io, uint8_t* image, unsigned capacity);
 unsigned copyGm206LegacyRom(const struct Gm206HdmiIo* io, uint8_t* image, unsigned capacity);
+unsigned gm206HotplugLines(const uint8_t* image, unsigned size);
+bool gm206DviConnector(unsigned type);
+bool findGm206Port(const uint8_t* image, unsigned size, unsigned index, struct Gm206Hdmi* output);
 bool findGm206Hdmi(const uint8_t* image, unsigned size, unsigned index, struct Gm206Hdmi* output);
 bool readGm206HdmiEdid(const struct Gm206HdmiIo* io, const struct Gm206Hdmi* output, unsigned block, uint8_t* data);

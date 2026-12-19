@@ -199,3 +199,17 @@ enum Gm206ColdResult postGm206(const struct Gm206HdmiIo* io,
     }
     return GM206_COLD_READY;
 }
+
+const char* gm206ColdMessage(enum Gm206ColdResult result)
+{
+    static const char* const messages[] = {
+        [GM206_COLD_READY] = "completed",
+        [GM206_COLD_ALREADY] = "already initialized",
+        [GM206_COLD_UNKNOWN] = "cannot establish POST state",
+        [GM206_COLD_FIRMWARE] = "invalid initialization firmware",
+        [GM206_COLD_PMU] = "PMU setup failed",
+        [GM206_COLD_TIMEOUT] = "DEVINIT timed out",
+        [GM206_COLD_PREOS] = "PRE_OS setup failed"
+    };
+    return messages[result];
+}

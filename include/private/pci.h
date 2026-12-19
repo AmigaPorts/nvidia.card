@@ -11,6 +11,13 @@ struct Library;
 
 struct Library* openNvidiaPci(struct ExecBase* SysBase);
 
+struct NvidiaAperture {
+    ULONG address;
+    ULONG size;
+};
+
+BOOL getNvidiaAperture(struct Library* library, struct pci_dev* board, struct NvidiaAperture* aperture);
+
 struct NvidiaPci {
     struct Library* library;
     struct pci_dev* board;

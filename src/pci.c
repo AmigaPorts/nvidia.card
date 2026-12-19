@@ -18,6 +18,25 @@ struct Library* openNvidiaPci(struct ExecBase* SysBase)
     return library;
 }
 
+BOOL getNvidiaAperture(struct Library* PCIEBase, struct pci_dev* board, struct NvidiaAperture* aperture)
+{
+    ULONG address = 0, size = 0, flags = 0;
+    struct TagItem tags[] = {
+        {PRM_MemoryAddr1, (ULONG)(uintptr_t)&address},
+        {PRM_MemorySize1, (ULONG)(uintptr_t)&size},
+        {PRM_MemoryFlags1, (ULONG)(uintptr_t)&flags},
+        {TAG_DONE, 0}
+    };
+
+    if (!PCIEBase || !board || !aperture || GetBoardAttrsA(board, tags) != 3 ||
+        !address || !size || (address & 3) || (flags & 1) || size - 1 > UINT32_MAX - address) {
+        return FALSE;
+    }
+
+    *aperture = (struct NvidiaAperture){address, size};
+    return TRUE;
+}
+
 enum NvidiaPciResult claimNvidiaRegisters(
     struct Library* PCIEBase, struct pci_dev* board, struct NvidiaPci* state, BOOL enable_decode)
 {
@@ -45,13 +64,11 @@ enum NvidiaPciResult claimNvidiaRegisters(
     }
     state->library = PCIEBase;
     state->board = board;
-    APTR bus = pci_logic_to_physic_addr((APTR)(uintptr_t)address, board);
-    APTR memory = bus ? ObtainPCIRegion(board, (ULONG)(uintptr_t)bus, size) : NULL;
-    state->registers = memory;
-    if (memory != (APTR)(uintptr_t)address) {
-        releaseNvidiaRegisters(state);
-        return NVIDIA_PCI_UNMAPPED;
-    }
+
+    // PRM_MemoryAddr0 returns the CPU mapping. A PCI bus address may be
+    // wider than a 68k pointer even when the entire BAR is accessible.
+    state->registers = (APTR)(uintptr_t)address;
+
     if (!(command & 2)) {
         state->enabled_decode = TRUE;
         pci_write_config_word(4, command | 2, board);
@@ -87,10 +104,8 @@ BOOL releaseNvidiaRegisters(struct NvidiaPci* state)
         }
         state->enabled_decode = FALSE;
     }
-    if (state->registers) {
-        ReleasePCIRegion(state->board, state->registers);
-        state->registers = NULL;
-    }
+
+    state->registers = NULL;
     ownership[0].ti_Data = 0;
     if (!SetBoardAttrsA(state->board, ownership)) {
         return FALSE;

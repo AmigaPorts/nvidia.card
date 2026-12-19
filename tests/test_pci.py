@@ -40,9 +40,6 @@ struct TagItem { ULONG ti_Tag, ti_Data; };
 ULONG mockGet(struct Library*, struct pci_dev*, struct TagItem*);
 BOOL mockSet(struct Library*, struct pci_dev*, struct TagItem*);
 UWORD mockConfig(struct Library*, UBYTE, struct pci_dev*);
-APTR mockTranslate(struct Library*, APTR, struct pci_dev*);
-APTR mockObtain(struct Library*, struct pci_dev*, ULONG, ULONG);
-void mockRelease(struct Library*, struct pci_dev*, APTR);
 ULONG mockRead(struct Library*, APTR);
 void mockMmioWrite(struct Library*, APTR, ULONG);
 #define GetBoardAttrsA(d,t) mockGet(PCIEBase,d,t)
@@ -50,9 +47,6 @@ void mockMmioWrite(struct Library*, APTR, ULONG);
 void mockWriteConfig(struct Library*, UBYTE, UWORD, struct pci_dev*);
 #define pci_write_config_word(r,v,d) mockWriteConfig(PCIEBase,r,v,d)
 #define pci_read_config_word(r,d) mockConfig(PCIEBase,r,d)
-#define pci_logic_to_physic_addr(a,d) mockTranslate(PCIEBase,a,d)
-#define ObtainPCIRegion(d,a,n) mockObtain(PCIEBase,d,a,n)
-#define ReleasePCIRegion(d,a) mockRelease(PCIEBase,d,a)
 UBYTE mockByteRead(struct Library*, APTR);
 void mockByteWrite(struct Library*, APTR, UBYTE);
 #define pci_inb(a) mockByteRead(PCIEBase,a)

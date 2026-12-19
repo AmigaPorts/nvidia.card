@@ -11,6 +11,7 @@ The project uses the public `pcie.library` SDK.
 | GM206 HDMI discovery and DDC | [NVIDIA DCB 4.x](https://download.nvidia.com/open-gpu-doc/DCB/2/DCB-4.x-Specification.html) and Nouveau `busgf119.c`, `padgm200.c`, `shadowrom.c` and `shadowramin.c` at [fe6ff8d](https://github.com/torvalds/linux/tree/fe6ff8d5d675c01793b9f051d16055dd4aa75244/drivers/gpu/drm/nouveau/nvkm/subdev) | [Red Hat MIT](COPYING.MIT) |
 | GM206 firmware images and PMU startup | Nouveau [BIOS parser](https://github.com/torvalds/linux/tree/fe6ff8d5d675c01793b9f051d16055dd4aa75244/drivers/gpu/drm/nouveau/nvkm/subdev/bios), [DEVINIT](https://github.com/torvalds/linux/blob/fe6ff8d5d675c01793b9f051d16055dd4aa75244/drivers/gpu/drm/nouveau/nvkm/subdev/devinit/gm200.c) and [Falcon](https://github.com/torvalds/linux/blob/fe6ff8d5d675c01793b9f051d16055dd4aa75244/drivers/gpu/drm/nouveau/nvkm/falcon/gm200.c) | [Red Hat MIT](COPYING.MIT) |
 | GM206 copy engine, FIFO and GPU page tables | NVIDIA [Maxwell copy engine](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/515.43.04/kernel-open/nvidia-uvm/uvm_maxwell_ce.c) and [B0B5 methods](https://github.com/NVIDIA/open-gpu-doc/blob/master/classes/dma-copy/clb0b5.h), Nouveau [FIFO and MMU](https://github.com/aros-development-team/AROS/tree/3793aefc6f2d8498b9629eec852e1613cf69f21f/workbench/hidds/nouveau/drm/nouveau/nvkm) and `nouveau_copya0b5.c` in [xf86-video-nouveau 1.0.18](https://www.x.org/releases/individual/driver/xf86-video-nouveau-1.0.18.tar.xz) | [NVIDIA MIT](COPYING.NVIDIA) and [Red Hat MIT](COPYING.MIT) |
+| GM206 sensor readback | Nouveau [therm/g84.c, therm/gm200.c and fuse/gm107.c](https://github.com/torvalds/linux/tree/fe6ff8d5d675c01793b9f051d16055dd4aa75244/drivers/gpu/drm/nouveau/nvkm/subdev) | [MIT](COPYING.MIT) |
 | GM206 VRAM topology | Nouveau [ramgf100.c, ramgm107.c and ramgm200.c](https://github.com/aros-development-team/AROS/tree/3793aefc6f2d8498b9629eec852e1613cf69f21f/workbench/hidds/nouveau/drm/nouveau/nvkm/subdev/fb) | [Red Hat MIT](COPYING.MIT) |
 | GM206 2D, shaders and graphics firmware | NVIDIA [2D class 902D](https://github.com/NVIDIA/open-gpu-doc/blob/master/classes/twod/cl902d.h) and [Maxwell texture descriptors](https://github.com/NVIDIA/open-gpu-doc/blob/master/classes/3d/clb197tex.h), Nouveau `nvc0_exa.c` and NV110 shader headers in [xf86-video-nouveau 1.0.18](https://www.x.org/releases/individual/driver/xf86-video-nouveau-1.0.18.tar.xz), and [GM200 graphics engine](https://github.com/torvalds/linux/blob/fe6ff8d5d675c01793b9f051d16055dd4aa75244/drivers/gpu/drm/nouveau/nvkm/engine/gr/gm200.c) | [NVIDIA MIT](COPYING.NVIDIA), [Nouveau MIT](COPYING.NOUVEAU) and per-file MIT notices |
 | G84 and GM206 display readback, GM206 timing encoder | `headnv50.c`, `headgf119.c`, `dispnv50/head.c` and `head907d.c` in [AROS Nouveau at 3793aef](https://github.com/aros-development-team/AROS/tree/3793aefc6f2d8498b9629eec852e1613cf69f21f/workbench/hidds/nouveau) | [Red Hat MIT](COPYING.MIT) |
@@ -35,6 +36,14 @@ The legacy vertex-array flush method is deliberately absent: Mesa's
 [nvc0_vbo.c](https://github.com/chaotic-cx/mesa-mirror/blob/main/src/gallium/drivers/nouveau/nvc0/nvc0_vbo.c)
 restricts it to classes older than GM107. This MIT reference was checked on
 2026-12-01; its Christoph Bumiller notice is retained in [COPYING.NOUVEAU](COPYING.NOUVEAU).
+
+## GM206 display hotplug and DisplayPort
+
+The GPIO, AUX, link training, firmware scripts and display supervisor use the
+individually MIT-licensed [Nouveau nvkm sources at fe6ff8d](https://github.com/torvalds/linux/tree/fe6ff8d5d675c01793b9f051d16055dd4aa75244/drivers/gpu/drm/nouveau/nvkm).
+See `subdev/gpio/gf119.c`, `subdev/i2c/{auxgm200,gm200,padgm200}.c`,
+`subdev/bios/{dp,init}.c` and `engine/disp/{dp,g94,gf119,gm107,gm200,nv50}.c`.
+Red Hat Inc. copyright and permission notices are in [COPYING.MIT](COPYING.MIT).
 
 ## GM206 HDMI audio handoff
 
