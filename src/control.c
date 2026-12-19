@@ -271,10 +271,14 @@ static ULONG grayPen(unsigned level, RGBFTYPE format)
     return level * 0x01010100UL | 255;
 }
 
+enum DrawingTest { RECTANGLE, TEMPLATE, PATTERN, INVERT, DRAWING_TESTS };
+
 // Use the same board and pens for both passes. Only the callbacks differ.
-static BOOL compare2D(struct BoardInfo* board, RGBFTYPE format, BOOL text)
+static BOOL compare2D(struct BoardInfo* board, RGBFTYPE format, enum DrawingTest test)
 {
     enum { WIDTH = 256, HEIGHT = 256, GUARD = 512 };
+    static const char* const names[] = {"FillRect", "BlitTemplate", "BlitPattern", "InvertRect"};
+    static UWORD tile[] = {0xaaaa, 0x5555, 0x8888, 0x2222};
     static UBYTE source[8][32];
     unsigned pitch = WIDTH * (format == RGBFB_R5G6B5PC ? 2 : 4);
     unsigned size = HEIGHT * pitch;
@@ -291,16 +295,26 @@ static BOOL compare2D(struct BoardInfo* board, RGBFTYPE format, BOOL text)
         struct RenderInfo ri = {.Memory = storage + pass * span + GUARD, .BytesPerRow = pitch, .RGBFormat = format};
         __typeof__(board->FillRect) fill = pass ? board->FillRect : board->FillRectDefault;
         __typeof__(board->BlitTemplate) blit = pass ? board->BlitTemplate : board->BlitTemplateDefault;
+        __typeof__(board->BlitPattern) pattern = pass ? board->BlitPattern : board->BlitPatternDefault;
+        __typeof__(board->InvertRect) invert = pass ? board->InvertRect : board->InvertRectDefault;
 
         for (unsigned row = 0; row < 32; ++row) {
             ULONG pen = grayPen((row << 3) | (row >> 2), format);
-            if (text) {
+            if (test == TEMPLATE) {
                 struct Template tm = {.Memory = source, .BytesPerRow = 32, .XOffset = 5, .DrawMode = row & 1,
                     .FgPen = pen, .BgPen = grayPen(128, format)};
                 memset(source, 0x59 ^ row, sizeof(source));
                 blit(board, &ri, &tm, 3, row * 8, 240, 8, 255, format);
+            } else if (test == PATTERN) {
+                struct Pattern pat = {.Memory = tile, .XOffset = row & 15, .YOffset = row & 3, .Size = 2,
+                    .DrawMode = (row & 1) | ((row & 2) ? INVERSVID : 0),
+                    .FgPen = pen, .BgPen = grayPen(128, format)};
+                pattern(board, &ri, &pat, 3, row * 8, 240, 8, 255, format);
             } else {
                 fill(board, &ri, 3, row * 8, 240, 8, pen, 255, format);
+                if (test == INVERT) {
+                    invert(board, &ri, 7, row * 8, 222, 8, 255, format);
+                }
             }
         }
         board->WaitBlitter(board);
@@ -330,9 +344,10 @@ static BOOL compare2D(struct BoardInfo* board, RGBFTYPE format, BOOL text)
         ++first;
     }
 
-    BOOL hooked = text ? board->BlitTemplate != board->BlitTemplateDefault : board->FillRect != board->FillRectDefault;
+    const BOOL hooked[] = {board->FillRect != board->FillRectDefault, board->BlitTemplate != board->BlitTemplateDefault,
+        board->BlitPattern != board->BlitPatternDefault, board->InvertRect != board->InvertRectDefault};
     printf("%s %s (%s): ", format == RGBFB_R5G6B5PC ? "RGB565PC" : "BGRA32",
-        text ? "BlitTemplate" : "FillRect", hooked ? "card" : "P96 default");
+        names[test], hooked[test] ? "card" : "P96 default");
     if (first < size) {
         printf("row %u byte %u expected %02x got %02x, ", first / pitch, first % pitch, reference[first], actual[first]);
     }
@@ -342,24 +357,32 @@ static BOOL compare2D(struct BoardInfo* board, RGBFTYPE format, BOOL text)
     return ok;
 }
 
-static BOOL check2D(void)
+static struct BoardInfo* drawingBoard(struct Screen* screen)
 {
     struct BoardInfo* board = NULL;
-    struct Screen* screen = LockPubScreen(NULL);
-    if (screen) {
-        if (P96Base && nvidiaHasDrawingInterface(NvidiaBase)) {
-            struct RenderInfo info = {0};
-            struct BitMap* bitmap = screen->RastPort.BitMap;
-            LONG lock = p96LockBitMap(bitmap, (UBYTE*)&info, sizeof(info));
-            if (lock) {
-                board = nvidiaDrawingBoard(NvidiaBase, &info);
-                p96UnlockBitMap(bitmap, lock);
-            }
+    if (screen && P96Base && NvidiaBase && nvidiaHasDrawingInterface(NvidiaBase)) {
+        struct RenderInfo info = {0};
+        struct BitMap* bitmap = screen->RastPort.BitMap;
+        LONG lock = p96LockBitMap(bitmap, (UBYTE*)&info, sizeof(info));
+        if (lock) {
+            board = nvidiaDrawingBoard(NvidiaBase, &info);
+            p96UnlockBitMap(bitmap, lock);
         }
+    }
+
+    return board;
+}
+
+static BOOL check2D(void)
+{
+    struct Screen* screen = LockPubScreen(NULL);
+    struct BoardInfo* board = drawingBoard(screen);
+    if (screen) {
         UnlockPubScreen(NULL, screen);
     }
     if (!board || !board->AllocCardMem || !board->FreeCardMem || !board->WaitBlitter ||
-        !board->FillRect || !board->FillRectDefault || !board->BlitTemplate || !board->BlitTemplateDefault) {
+        !board->FillRect || !board->FillRectDefault || !board->BlitTemplate || !board->BlitTemplateDefault ||
+        !board->BlitPattern || !board->BlitPatternDefault || !board->InvertRect || !board->InvertRectDefault) {
         PutStr("The public screen has no available NVIDIA drawing interface.\n");
         return FALSE;
     }
@@ -369,13 +392,171 @@ static BOOL check2D(void)
     const RGBFTYPE formats[] = {RGBFB_R5G6B5PC, RGBFB_B8G8R8A8};
     BOOL ok = TRUE;
     for (unsigned i = 0; i < 2; ++i) {
-        for (unsigned text = 0; text < 2; ++text) {
-            if (!compare2D(board, formats[i], text)) {
+        for (enum DrawingTest test = RECTANGLE; test < DRAWING_TESTS; ++test) {
+            if (!compare2D(board, formats[i], test)) {
                 ok = FALSE;
             }
         }
     }
     return ok;
+}
+
+// Leave the last attempted operation visible even if the machine locks up.
+static void reportStage(const char* stage)
+{
+    printf("RTG3D: %s\n", stage);
+    fflush(stdout);
+}
+
+enum { TEST_WIDTH = 32, TEST_HEIGHT = 16 };
+
+static LONG drawTestFrame(const struct RTG3DBinding* binding, RTG3DHandle program, RTG3DHandle buffer)
+{
+    const struct RTG3DOperations* ops = binding->operations;
+    APTR context = binding->context;
+    const struct RTG3DVertexAttrib position = {
+        .buffer = buffer, .stride = 16, .components = 4, .type = 0x1406
+    };
+    const struct RTG3DBindings inputs = {.size = sizeof(inputs), .attribCount = 1, .attribs = &position};
+    const struct RTG3DRasterState raster = {
+        .size = sizeof(raster), .viewport = {0, 0, TEST_WIDTH, TEST_HEIGHT},
+        .depthFar = 1, .frontFace = 0x901, .colorWriteMask = 15
+    };
+    const struct RTG3DCommand commands[] = {
+        {.size = sizeof(*commands), .kind = RTG3D_CLEAR, .data.clear = {
+            .rect = {0, 0, TEST_WIDTH, TEST_HEIGHT}, .mask = 0x4000, .color = {0, 0, 1, 1}, .colorWriteMask = 15}},
+        {.size = sizeof(*commands), .kind = RTG3D_DRAW, .data.draw = {
+            .program = program, .bindings = &inputs, .raster = &raster, .primitive = 4, .count = 6, .instanceCount = 1}}
+    };
+
+    reportStage("submit clear and draw");
+    RTG3DFence fence = 0;
+    LONG status = ops->submit(context, commands, 2, &fence);
+    if (status != RTG3D_OK) {
+        return status;
+    }
+
+    reportStage("wait for completion");
+    status = ops->wait(context, fence);
+    if (status != RTG3D_OK) {
+        return status;
+    }
+
+    // Read the private drawable. Never present it to the Workbench bitmap.
+    static UBYTE pixels[TEST_HEIGHT][TEST_WIDTH][4];
+    struct RTG3DTransfer transfer = {
+        .size = sizeof(transfer), .resource = RTG3D_DEFAULT_DRAWABLE, .width = TEST_WIDTH, .height = TEST_HEIGHT,
+        .rowBytes = sizeof(pixels[0]), .byteCount = sizeof(pixels), .data = pixels
+    };
+    memset(pixels, 0, sizeof(pixels));
+    reportStage("read back RGBA8");
+    status = ops->readback(context, &transfer);
+    if (status != RTG3D_OK) {
+        return status;
+    }
+
+    unsigned errors = 0;
+    for (unsigned y = 0; y < TEST_HEIGHT; ++y) {
+        for (unsigned x = 0; x < TEST_WIDTH; ++x) {
+            const UBYTE* p = pixels[y][x];
+            unsigned green = x < TEST_WIDTH / 2 ? 255 : 0;
+            if (p[0] || p[1] != green || p[2] != 255 - green || p[3] != 255) {
+                if (!errors) {
+                    printf("First mismatch at %u,%u: %02x %02x %02x %02x\n", x, y, p[0], p[1], p[2], p[3]);
+                }
+                ++errors;
+            }
+        }
+    }
+    printf("%u offscreen pixels, %u mismatches\n", TEST_WIDTH * TEST_HEIGHT, errors);
+    return errors ? RTG3D_INVALID : RTG3D_OK;
+}
+
+static LONG testProgram(const struct RTG3DBinding* binding)
+{
+    const struct RTG3DOperations* ops = binding->operations;
+    APTR context = binding->context;
+    struct RTG3DCaps caps = {.size = sizeof(caps)};
+    LONG status = ops->getCaps(context, &caps);
+    if (status != RTG3D_OK) {
+        return status;
+    }
+    if (!(caps.features & RTG3D_CAP_DRAWABLE_READBACK)) {
+        return RTG3D_UNSUPPORTED;
+    }
+
+    static const char vs[] = "attribute vec4 position; void main() { gl_Position = position; }";
+    static const char fs[] = "precision mediump float; void main() { gl_FragColor = vec4(0.,1.,0.,1.); }";
+    const struct RTG3DShaderSource sources[] = {
+        {RTG3D_VERTEX_SHADER, sizeof(vs) - 1, vs}, {RTG3D_FRAGMENT_SHADER, sizeof(fs) - 1, fs}
+    };
+    const struct RTG3DAttribBinding attrib = {"position", 0};
+    const struct RTG3DProgramInfo info = {sizeof(info), 2, sources, 100, 1, &attrib};
+    RTG3DHandle program, buffer;
+
+    reportStage("compile and link GLSL ES 1.00");
+    status = ops->createProgram(context, &info, &program);
+    if (status != RTG3D_OK) {
+        return status;
+    }
+
+    // Two triangles cover the left half, leaving the blue clear on the right.
+    static const FLOAT vertices[][4] = {
+        {-1, -1, 0, 1}, {0, -1, 0, 1}, {0, 1, 0, 1},
+        {-1, -1, 0, 1}, {0, 1, 0, 1}, {-1, 1, 0, 1}
+    };
+    const struct RTG3DResourceInfo resource = {
+        .size = sizeof(resource), .kind = RTG3D_BUFFER, .byteSize = sizeof(vertices)
+    };
+    reportStage("create vertex buffer");
+    status = ops->createResource(context, &resource, &buffer);
+    if (status == RTG3D_OK) {
+        const struct RTG3DTransfer transfer = {
+            .size = sizeof(transfer), .resource = buffer, .byteCount = sizeof(vertices), .data = (APTR)vertices
+        };
+        reportStage("upload vertices");
+        status = ops->upload(context, &transfer);
+        if (status == RTG3D_OK) {
+            status = drawTestFrame(binding, program, buffer);
+        }
+        ops->destroyResource(context, buffer);
+    }
+
+    ops->destroyProgram(context, program);
+    return status;
+}
+
+static BOOL test3D(void)
+{
+    struct Library* RTG3DBase = OpenLibrary("rtg3d.library", 1);
+    if (!RTG3DBase) {
+        PutStr("Cannot open rtg3d.library.\n");
+        return FALSE;
+    }
+
+    struct Screen* screen = LockPubScreen(NULL);
+    LONG status = RTG3D_NO_PROVIDER;
+    if (drawingBoard(screen)) {
+        const struct RTG3DOpenInfo info = {
+            sizeof(info), RTG3D_ABI_VERSION, screen->RastPort.BitMap, GetVPModeID(&screen->ViewPort),
+            TEST_WIDTH, TEST_HEIGHT
+        };
+        struct RTG3DBinding binding = {.size = sizeof(binding), .abiVersion = RTG3D_ABI_VERSION};
+        reportStage("open private drawable");
+        status = RTG3DOpen(&info, &binding);
+        if (status == RTG3D_OK) {
+            status = testProgram(&binding);
+            reportStage("close drawable");
+            RTG3DClose(&binding);
+        }
+    }
+
+    if (screen) {
+        UnlockPubScreen(NULL, screen);
+    }
+    CloseLibrary(RTG3DBase);
+    printf("RTG3D result %ld\n", status);
+    return status == RTG3D_OK;
 }
 
 static BOOL check3D(BPTR file, BOOL gm206)
@@ -778,8 +959,10 @@ int main(int argc, char** argv)
         } while (ok && ++panel.selected < panel.count);
     } else if (ok && argc == 2 && !stricmp(argv[1], "CHECK2D")) {
         ok = check2D();
+    } else if (ok && argc == 2 && !stricmp(argv[1], "CHECK3D")) {
+        ok = test3D();
     } else if (argc > 1) {
-        PutStr("Usage: NvidiaControl [CHECK|CHECK2D]\n");
+        PutStr("Usage: NvidiaControl [CHECK|CHECK2D|CHECK3D]\n");
         ok = FALSE;
     } else if (ok) {
         loadPrefs(&panel);
