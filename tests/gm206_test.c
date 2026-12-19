@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "gm206.h"
+#include "gm206_link.h"
 #include "temperature.h"
 
 struct Fixture {
@@ -257,8 +258,40 @@ static void testTemperature(void)
     assert(!gm206Temperature(&registers));
 }
 
+static void testLinkSelection(void)
+{
+    unsigned limit = gm206LinkLimit(0x00030036, 0x81);
+    assert(limit == 3);
+    assert(gm206LinkLimit(0x00130036, 0x81) == 2);
+    assert(gm206LinkLimit(0x00020036, 0x81) == 2);
+    assert(gm206LinkLimit(0x00030036, 0x80) == 1);
+    assert(gm206LinkLimit(UINT32_MAX, 0x81) == 1);
+    assert(gm206LinkLimit(0x00030036, UINT32_MAX) == 1);
+
+    // Both ends can advertise Gen3 even when the legacy maximum says Gen1.
+    unsigned gpu = gm206LinkSpeeds(0x0e, 3, 3);
+    unsigned port = gm206LinkSpeeds(0x0e, 1, 3);
+    assert(gm206FasterLink(gpu & port, 1, limit) == 3);
+    assert(gm206FasterLink(gpu & port, 2, limit) == 3);
+    assert(gm206FasterLink(gpu & port, 3, limit) == 0);
+
+    // Retry below a failed Gen3 attempt without downgrading an existing Gen2 link.
+    assert(gm206FasterLink(gpu & port, 1, 2) == 2);
+    assert(gm206FasterLink(gpu & port, 2, 2) == 0);
+    assert(gm206FasterLink(gpu & 0x0a, 1, 2) == 0);
+    assert(gm206LinkSpeeds(0x0e, 3, 2) == 6);
+    assert(gm206LinkSpeeds(0, 2, 3) == 6);
+    assert(gm206LinkSpeeds(0, 0, 3) == 0);
+    assert(gm206LinkSpeeds(UINT32_MAX, 3, 3) == 0);
+    assert(gm206LinkSpeeds(0x0e, 3, 15) == 0);
+    assert(gm206LinkRequest(3) == 0);
+    assert(gm206LinkRequest(2) == 0x40000);
+    assert(gm206LinkRequest(1) == 0x80000);
+}
+
 int main(void)
 {
+    testLinkSelection();
     testTemperature();
     testPostState();
     testHdmiRouting();

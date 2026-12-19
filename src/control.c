@@ -95,14 +95,21 @@ static void readPci(struct Sample* s, const struct Board* board)
     struct TagItem tags[] = {{PRM_MemoryAddr0, (ULONG)&bar0}, {PRM_MemoryAddr1, (ULONG)&bar1},
         {PRM_MemorySize1, (ULONG)&size}, {TAG_DONE, 0}};
     ULONG cap = FindCapability(board->device, 0x10);
-    char link[24] = "link unknown";
+    char link[32] = "link unknown";
 
     if (cap >= 0x40 && cap <= 0xec && !(cap & 3)) {
         ULONG status = ReadExtConfigWord(cap + 18, board->device);
         ULONG speed = status & 15, lanes = (status >> 4) & 63;
 
-        if (speed && speed <= 6 && lanes && lanes <= 32) {
-            snprintf(link, sizeof(link), "Gen%lu x%lu", speed, lanes);
+        if (status & 0x800) {
+            strcpy(link, "training");
+        } else if (speed && speed <= 7 && lanes && lanes <= 32) {
+            ULONG maximum = ReadExtConfigLong(cap + 12, board->device) & 15;
+            if (maximum >= speed && maximum <= 7) {
+                snprintf(link, sizeof(link), "Gen%lu x%lu (GPU max Gen%lu)", speed, lanes, maximum);
+            } else {
+                snprintf(link, sizeof(link), "Gen%lu x%lu", speed, lanes);
+            }
         }
     }
     snprintf(s->line[PCI], LINE, "PCIe  %s  |  10de:%04lx  |  %s %u.%u", link, board->id,
@@ -559,6 +566,16 @@ static BOOL test3D(void)
     return status == RTG3D_OK;
 }
 
+static BOOL filePresent(const char* path)
+{
+    BPTR lock = Lock((STRPTR)path, ACCESS_READ);
+    if (!lock) {
+        return FALSE;
+    }
+    UnLock(lock);
+    return TRUE;
+}
+
 static BOOL check3D(BPTR file, BOOL gm206)
 {
     char stage[80] = {0};
@@ -592,8 +609,11 @@ static BOOL check3D(BPTR file, BOOL gm206)
             LONG result = RTG3DQueryMode(mode);
             ok = FPrintf(file, (CONST_STRPTR)"rtg3d.library %lu.%lu   %s (%ld)\n", (ULONG)RTG3DBase->lib_Version,
                 (ULONG)RTG3DBase->lib_Revision, (ULONG)(result ? "No unique provider" : "Provider found"), result) >= 0;
+        } else if (ok && RTG3DBase) {
+            ok = FPrintf(file, (CONST_STRPTR)"rtg3d.library %lu.%lu   Mode query requires 1.1 or later\n",
+                (ULONG)RTG3DBase->lib_Version, (ULONG)RTG3DBase->lib_Revision) >= 0;
         } else if (ok) {
-            ok = FPuts(file, "Mode query requires rtg3d.library 1.1 or later\n") >= 0;
+            ok = FPuts(file, "Cannot open rtg3d.library. Install 1.1 or later in LIBS: and reboot.\n") >= 0;
         }
     } else {
         ok = FPuts(file, "No public screen\n") >= 0;
@@ -603,15 +623,19 @@ static BOOL check3D(BPTR file, BOOL gm206)
     }
 
     if (ok && gm206) {
-        static const char* const paths[] = {"LIBS:gm206glslc", "C:gm206glslc", "LIBS:minigl.library",
-            "LIBS:ogles2.library", "LIBS:ogles3.library"};
+        const char* compiler = "LIBS:gm206glslc";
+        if (!filePresent(compiler)) {
+            compiler = filePresent("C:gm206glslc") ? "C:gm206glslc" : NULL;
+        }
+        if (FPrintf(file, (CONST_STRPTR)"Shader compiler          %s\n",
+                (ULONG)(compiler ? compiler : "not found in LIBS: or C:")) < 0) {
+            return FALSE;
+        }
+
+        static const char* const paths[] = {"LIBS:minigl.library", "LIBS:ogles2.library", "LIBS:ogles3.library"};
         for (unsigned i = 0; i < sizeof(paths) / sizeof(*paths); ++i) {
-            BPTR lock = Lock((STRPTR)paths[i], ACCESS_READ);
-            if (lock) {
-                UnLock(lock);
-            }
             if (FPrintf(file, (CONST_STRPTR)"%-24s %s\n", (ULONG)paths[i],
-                    (ULONG)(lock ? "present" : "not found")) < 0) {
+                    (ULONG)(filePresent(paths[i]) ? "present" : "not found")) < 0) {
                 return FALSE;
             }
         }
