@@ -14,4 +14,6 @@ struct NvidiaStatus {
     ULONG queued, slots, submitted;
     ULONG temperature;
     BOOL active, audio, copy, fill, graphics, registry, queue_error;
+    // Appended in 1.16. Older callers pass the size of the original prefix.
+    ULONG core_khz, memory_khz;
 };

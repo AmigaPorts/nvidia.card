@@ -26,10 +26,10 @@ struct Library *GadToolsBase, *PCIEBase, *P96Base, *NvidiaBase;
 
 static const char version[] __attribute__((used)) = VERSION_STRING;
 
-enum { PCI, MEMORY, THERMAL, DISPLAY, ENGINES, QUEUE, GROUPS };
+enum { PCI, MEMORY, SENSORS, DISPLAY, ENGINES, QUEUE, GROUPS };
 enum { BOARD = GROUPS, INTERVAL, SAVE, USE, EXPORT, QUIT };
 enum { MAX_BOARDS = 16, HISTORY = 60, LINE = 96 };
-static const char* const groups[] = {"PCIe", "VRAM", "Temperature", "Display", "2D / 3D", "Queue"};
+static const char* const groups[] = {"PCIe", "VRAM", "Sensors", "Display", "2D / 3D", "Queue"};
 static const char* const actions[] = {"Save", "Use", "Export Log", "Quit"};
 static const char* const intervals[] = {"1 second", "2 seconds", "5 seconds", "Paused", NULL};
 static const unsigned seconds[] = {1, 2, 5, 0};
@@ -44,7 +44,7 @@ struct Sample {
     struct DateStamp time;
     char line[GROUPS][LINE];
     char bars[LINE];
-    ULONG used, total, temperature, queued, slots;
+    ULONG used, total, queued, slots;
 };
 
 struct Panel {
@@ -138,9 +138,26 @@ static const char* enabled(BOOL value)
     return value ? "on" : "off";
 }
 
+static void readSensors(struct Sample* s, const struct NvidiaStatus* status)
+{
+    char core[16] = "--", memory[16] = "--", temperature[16] = "--";
+
+    if (status->core_khz) {
+        snprintf(core, sizeof(core), "%lu", (status->core_khz + 500) / 1000);
+    }
+    if (status->memory_khz) {
+        snprintf(memory, sizeof(memory), "%lu", (status->memory_khz + 500) / 1000);
+    }
+    if (status->temperature) {
+        snprintf(temperature, sizeof(temperature), "%lu", status->temperature);
+    }
+    snprintf(s->line[SENSORS], LINE, "GPU %s C  |  Core %s MHz  |  MCLK %s MHz", temperature, core, memory);
+}
+
 static void readCard(struct Sample* s, struct Board* board)
 {
-    struct NvidiaStatus status;
+    // Version 1.15 returns only the initial fields.
+    struct NvidiaStatus status = {0};
     if (!NvidiaBase || NvidiaBase->lib_Version != 1 || NvidiaBase->lib_Revision < NV_STATUS_REVISION ||
         NvidiaBase->lib_NegSize < NV_STATUS_OFFSET) {
         strcpy(s->line[DISPLAY], "Live driver readings require nvidia.card 1.15 or later.");
@@ -153,12 +170,7 @@ static void readCard(struct Sample* s, struct Board* board)
         return;
     }
     memoryUsage(s, &status);
-    s->temperature = status.temperature;
-    if (s->temperature) {
-        snprintf(s->line[THERMAL], LINE, "GPU temperature  %lu C", s->temperature);
-    } else {
-        strcpy(s->line[THERMAL], "GPU sensor unavailable");
-    }
+    readSensors(s, &status);
 
     const char* output = status.output == NV_DP ? "DisplayPort" : status.output == NV_DVI ? "DVI" : "HDMI/DVI";
     if (status.active) {

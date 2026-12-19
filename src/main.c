@@ -5,6 +5,7 @@
 #include "render.h"
 #include "gm206_card.h"
 
+#include <stddef.h>
 #include <exec/memory.h>
 #include <exec/resident.h>
 #include <boardinfo.h>
@@ -572,15 +573,10 @@ static LONG queueRasterBatch(const struct NvidiaStreamBatchDraw* draws asm("a0")
     return drawGm206RasterBatch(&base->gm206_boards, draws, count, raster, fence);
 }
 
-static LONG readStatus(APTR device asm("a0"), struct NvidiaStatus* status asm("a1"), ULONG bytes asm("d0"),
-    struct NvidiaBase* base asm("a6"))
+static LONG collectStatus(struct NvidiaBase* base, APTR device, struct NvidiaStatus* status)
 {
-    if (!device || !status || bytes < sizeof(*status)) {
-        return NV_OFFLINE;
-    }
     struct ExecBase* SysBase = base->card.ExecBase;
 
-    *status = (struct NvidiaStatus){0};
     Forbid();
     for (struct Node* node = base->boards.lh_Head; node->ln_Succ; node = node->ln_Succ) {
         struct G84Card* card = (APTR)node;
@@ -608,6 +604,22 @@ static LONG readStatus(APTR device asm("a0"), struct NvidiaStatus* status asm("a
     }
     Permit();
     return readGm206Status(&base->gm206_boards, device, status);
+}
+
+static LONG readStatus(APTR device asm("a0"), struct NvidiaStatus* status asm("a1"), ULONG bytes asm("d0"),
+    struct NvidiaBase* base asm("a6"))
+{
+    const ULONG original_size = offsetof(struct NvidiaStatus, core_khz);
+    if (!device || !status || bytes < original_size) {
+        return NV_OFFLINE;
+    }
+
+    struct ExecBase* SysBase = base->card.ExecBase;
+    struct NvidiaStatus sample = {0};
+    LONG result = collectStatus(base, device, &sample);
+
+    CopyMem(&sample, status, bytes < sizeof(sample) ? original_size : sizeof(sample));
+    return result;
 }
 
 static const APTR functions[] = {

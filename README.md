@@ -59,8 +59,10 @@ AHI driver provides stereo playback.
 Run `NvidiaControl` for PCIe, Picasso96 memory, display and engine status.
 Live driver readings require 1.15 or later. Temperature requires an enabled
 GTX 960 sensor. Save and Use set the sampling interval and log groups.
-Export Log writes up to 60 samples to `RAM:NvidiaControl.log`. The pixel clock
-describes the display timing. GPU core and memory clocks are unavailable.
+Export Log writes up to 60 samples to `RAM:NvidiaControl.log`.
+Version 1.16 reads GTX 960 core and memory clocks from the clock registers.
+`--` indicates an unavailable or unstable reading. The driver does not change
+power profiles.
 
 `NvidiaControl CHECK > RAM:NvidiaCheck.txt` checks the public screen's
 RTG3D provider and the GTX 960 installation without starting a 3D context.

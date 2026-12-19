@@ -2,6 +2,7 @@
 #include "gm206_card.h"
 #include "control.h"
 #include "temperature.h"
+#include "gm206_clock.h"
 #include "gm206_program_layout.h"
 #include <nvidia/programmable.h>
 #include <nvidia/program.h>
@@ -7216,6 +7217,9 @@ LONG readGm206Status(struct List* boards, APTR device, struct NvidiaStatus* stat
         ReleaseSemaphore(&card->display_lock);
 
         status->temperature = gm206Temperature(&card->output.display.registers);
+        struct Gm206Clocks clocks = readGm206Clocks(&card->output.display.registers);
+        status->core_khz = clocks.core_khz;
+        status->memory_khz = clocks.memory_khz;
         return NV_READY;
     }
     return NV_OFFLINE;

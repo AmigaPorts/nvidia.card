@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MPL-2.0
 cmake_minimum_required(VERSION 3.14.0)
-project(nvidia.card LANGUAGES C VERSION 1.15)
+project(nvidia.card LANGUAGES C VERSION 1.16)
 
 set(CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
 
@@ -51,6 +51,7 @@ add_executable(nvidia.card
     src/main.c
     src/scanout.c
     src/gm206_card.c
+    src/gm206_clock.c
     src/gm206_channel.c
     src/gm206_output.c
     src/gm206_audio.c
