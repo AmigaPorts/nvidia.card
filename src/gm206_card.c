@@ -168,6 +168,14 @@ struct ProgramBatch {
     ULONG used;
 };
 
+struct ShaderCache {
+    struct SignalSemaphore lock;
+    struct List entries;
+    ULONG bytes, limit, count;
+};
+
+static void trimShaderCache(struct ExecBase* SysBase, struct ShaderCache* cache, ULONG limit);
+
 struct Gm206Card {
     struct Node node;
     struct ExecBase* exec;
@@ -189,6 +197,7 @@ struct Gm206Card {
     struct Gm206Blob gr_files[GM206_GR_FILE_COUNT];
     struct SignalSemaphore engine_lock;
     struct SignalSemaphore display_lock;
+    struct ShaderCache shaders;
     struct Message monitor_start;
     struct DosLibrary* monitor_dos;
     unsigned heads, hotplug_lines, initialized_ports;
@@ -1405,6 +1414,7 @@ static BOOL releaseCard(struct Gm206Card* card)
     FreeVec(card->clocks);
     FreeVec(card->edid);
     FreeVec(card->bios);
+    trimShaderCache(SysBase, &card->shaders, 0);
     freeGrFiles(card);
     card->clocks = NULL;
     card->edid = NULL;
@@ -1434,6 +1444,13 @@ BOOL findGm206Card(struct List* boards, struct BoardInfo* board, struct ExecBase
             break;
         }
         card->exec = SysBase;
+        InitSemaphore(&card->shaders.lock);
+        card->shaders.entries.lh_Head = (APTR)&card->shaders.entries.lh_Tail;
+        card->shaders.entries.lh_TailPred = (APTR)&card->shaders.entries.lh_Head;
+        card->shaders.limit = AvailMem(MEMF_FAST) / 32;
+        if (card->shaders.limit > 8 * 1024 * 1024) {
+            card->shaders.limit = 8 * 1024 * 1024;
+        }
         // The display channel and P96 both need BAR1. Check the PCI catalog
         // before enabling memory decoding or starting the GPU firmware.
         struct NvidiaAperture framebuffer;
@@ -4572,12 +4589,16 @@ static BOOL startRtgCompiler(struct ExecBase* SysBase, struct DosLibrary* DOSBas
     return ready;
 }
 
+static BOOL sameCompilerFile(const struct Gm206CompilerIdentity* a, const struct Gm206CompilerIdentity* b)
+{
+    return a->key == b->key && a->bytes == b->bytes && a->days == b->days &&
+        a->minutes == b->minutes && a->ticks == b->ticks;
+}
+
 static BOOL sameCompiler(const struct Gm206Compiler* compiler, const struct Gm206CompilerIdentity* identity,
     const char* path)
 {
-    if (compiler->identity.key != identity->key || compiler->identity.bytes != identity->bytes ||
-        compiler->identity.days != identity->days || compiler->identity.minutes != identity->minutes ||
-        compiler->identity.ticks != identity->ticks) {
+    if (!sameCompilerFile(&compiler->identity, identity)) {
         return FALSE;
     }
     const char* actual = compiler->executable;
@@ -4714,9 +4735,175 @@ static BOOL createShaderDirectory(struct ExecBase* SysBase, struct DosLibrary* D
     return TRUE;
 }
 
-static LONG validateSharedGlsl(struct ExecBase* SysBase, struct Gm206Compiler** worker,
+// Retain compiler output across context recreation. Never share GPU handles,
+// uniforms or any other mutable program state between clients.
+struct CachedShader {
+    struct Node node;
+    UBYTE* binary;
+    ULONG bytes, keyBytes;
+    struct Gm206CompilerIdentity compiler;
+    ULONG version, vertexBytes, fragmentBytes;
+    UBYTE key[];
+};
+
+static void trimShaderCache(struct ExecBase* SysBase, struct ShaderCache* cache, ULONG limit)
+{
+    while (cache->bytes > limit || cache->count > 512) {
+        struct CachedShader* entry = (APTR)RemTail(&cache->entries);
+        cache->bytes -= sizeof(*entry) + entry->keyBytes + entry->bytes;
+        --cache->count;
+        FreeVec(entry->binary);
+        FreeVec(entry);
+    }
+}
+
+// Use the compiler's existing file identity and the complete inputs. Stage
+// lengths distinguish a validation request from a link and delimit the text.
+static struct CachedShader* shaderKey(struct Gm206Card* card, const struct Gm206CompilerIdentity* compiler,
+    const char* path, ULONG version, const struct RTG3DShaderSource* vertex, const struct RTG3DShaderSource* fragment,
+    const struct RTG3DAttribBinding* bindings, ULONG count)
+{
+    struct ExecBase* SysBase = card->exec;
+    ULONG vertexBytes = vertex ? vertex->length : 0;
+    ULONG fragmentBytes = fragment ? fragment->length : 0;
+    ULONG pathBytes = 1;
+    while (path[pathBytes - 1]) {
+        ++pathBytes;
+    }
+
+    // Leave unusually large inputs on the normal compiler path.
+    enum { MAX_KEY = 256 * 1024 };
+    ULONG size = pathBytes + vertexBytes + fragmentBytes;
+    if (!compiler->bytes || size > MAX_KEY || count > 256) {
+        return NULL;
+    }
+    for (ULONG i = 0; i < count; ++i) {
+        if (size > MAX_KEY - 2) {
+            return NULL;
+        }
+        size += 2;
+        for (const char* name = bindings[i].name; *name; ++name) {
+            if (++size > MAX_KEY) {
+                return NULL;
+            }
+        }
+    }
+
+    ULONG total = sizeof(struct CachedShader) + size;
+    if (total > card->shaders.limit) {
+        return NULL;
+    }
+    struct CachedShader* entry = AllocVec(total, MEMF_PUBLIC | MEMF_FAST);
+    if (!entry) {
+        return NULL;
+    }
+    entry->binary = NULL;
+    entry->bytes = 0;
+    entry->keyBytes = size;
+    entry->compiler = *compiler;
+    entry->version = version;
+    entry->vertexBytes = vertexBytes;
+    entry->fragmentBytes = fragmentBytes;
+
+    UBYTE* next = entry->key;
+    CopyMem((APTR)path, next, pathBytes);
+    next += pathBytes;
+    if (vertex) {
+        CopyMem((APTR)vertex->source, next, vertexBytes);
+        next += vertexBytes;
+    }
+    if (fragment) {
+        CopyMem((APTR)fragment->source, next, fragmentBytes);
+        next += fragmentBytes;
+    }
+    for (ULONG i = 0; i < count; ++i) {
+        *next++ = bindings[i].location;
+        next = (UBYTE*)shaderText((char*)next, bindings[i].name) + 1;
+    }
+    return entry;
+}
+
+static BOOL sameShader(const struct CachedShader* a, const struct CachedShader* b)
+{
+    if (a->keyBytes != b->keyBytes || a->version != b->version || a->vertexBytes != b->vertexBytes ||
+        a->fragmentBytes != b->fragmentBytes || !sameCompilerFile(&a->compiler, &b->compiler)) {
+        return FALSE;
+    }
+    for (ULONG i = 0; i < a->keyBytes; ++i) {
+        if (a->key[i] != b->key[i]) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+static BOOL findShader(struct Gm206Card* card, const struct CachedShader* key, UBYTE** data, ULONG* bytes)
+{
+    if (!key) {
+        return FALSE;
+    }
+
+    struct ExecBase* SysBase = card->exec;
+    struct ShaderCache* cache = &card->shaders;
+    BOOL found = FALSE;
+    ObtainSemaphore(&cache->lock);
+    for (struct Node* node = cache->entries.lh_Head; node->ln_Succ; node = node->ln_Succ) {
+        struct CachedShader* entry = (APTR)node;
+        if (!sameShader(entry, key)) {
+            continue;
+        }
+
+        if (entry->bytes) {
+            *data = AllocVec(entry->bytes, MEMF_PUBLIC);
+            if (!*data) {
+                break;
+            }
+            CopyMem(entry->binary, *data, entry->bytes);
+            *bytes = entry->bytes;
+        }
+        Remove(node);
+        AddHead(&cache->entries, node);
+        found = TRUE;
+        break;
+    }
+    ReleaseSemaphore(&cache->lock);
+    return found;
+}
+
+static void rememberShader(struct Gm206Card* card, struct CachedShader* entry, const UBYTE* data, ULONG bytes)
+{
+    if (!entry) {
+        return;
+    }
+    struct ExecBase* SysBase = card->exec;
+    struct ShaderCache* cache = &card->shaders;
+    ULONG total = sizeof(*entry) + entry->keyBytes + bytes;
+    if (total > cache->limit) {
+        FreeVec(entry);
+        return;
+    }
+    if (bytes) {
+        entry->binary = AllocVec(bytes, MEMF_PUBLIC | MEMF_FAST);
+        if (!entry->binary) {
+            FreeVec(entry);
+            return;
+        }
+        CopyMem((APTR)data, entry->binary, bytes);
+        entry->bytes = bytes;
+    }
+
+    ObtainSemaphore(&cache->lock);
+    AddHead(&cache->entries, &entry->node);
+    cache->bytes += total;
+    ++cache->count;
+    trimShaderCache(SysBase, cache, cache->limit);
+    ReleaseSemaphore(&cache->lock);
+}
+
+static LONG validateSharedGlsl(struct Gm206Card* card, struct Gm206Compiler** worker,
     const struct RTG3DShaderSource* source, ULONG version, char* log, ULONG logSize)
 {
+    struct ExecBase* SysBase = card->exec;
     if (logSize && !log) {
         return RTG3D_INVALID;
     }
@@ -4749,7 +4936,20 @@ static LONG validateSharedGlsl(struct ExecBase* SysBase, struct Gm206Compiler** 
     char command[2 * MAX_COMPILER_PATH + 260];
     struct Gm206CompilerIdentity identity = {0};
     char directory[32];
-    if (!compilerPath(DOSBase, command, &identity) || !createShaderDirectory(SysBase, DOSBase, directory)) {
+    if (!compilerPath(DOSBase, command, &identity)) {
+        CloseLibrary((APTR)DOSBase);
+        return RTG3D_UNSUPPORTED;
+    }
+    struct CachedShader* key = shaderKey(card, &identity, command, version,
+        source->stage == RTG3D_VERTEX_SHADER ? source : NULL,
+        source->stage == RTG3D_FRAGMENT_SHADER ? source : NULL, NULL, 0);
+    if (findShader(card, key, NULL, NULL)) {
+        FreeVec(key);
+        CloseLibrary((APTR)DOSBase);
+        return RTG3D_OK;
+    }
+    if (!createShaderDirectory(SysBase, DOSBase, directory)) {
+        FreeVec(key);
         CloseLibrary((APTR)DOSBase);
         return RTG3D_UNSUPPORTED;
     }
@@ -4783,10 +4983,16 @@ static LONG validateSharedGlsl(struct ExecBase* SysBase, struct Gm206Compiler** 
                 LONG bytes = Read(file, log, available > MAX_SHADER_BYTES ? MAX_SHADER_BYTES : available);
                 log[bytes > 0 ? bytes : 0] = 0;
                 Close(file);
+                // Preserve warnings and diagnostics even for valid shaders.
+                if (!bytes && status == RTG3D_OK) {
+                    rememberShader(card, key, NULL, 0);
+                    key = NULL;
+                }
             }
         }
     }
 
+    FreeVec(key);
     DeleteFile((STRPTR)paths[0]);
     DeleteFile((STRPTR)paths[4]);
     DeleteFile((STRPTR)directory);
@@ -4860,9 +5066,10 @@ static LONG readShaderBinary(struct ExecBase* SysBase, struct DosLibrary* DOSBas
     return status;
 }
 
-static LONG compileSharedGlsl(struct ExecBase* SysBase, struct Gm206Compiler** worker, const struct RTG3DProgramInfo* info,
-    UBYTE** data, ULONG* bytes)
+static LONG compileSharedGlsl(struct Gm206Card* card, struct Gm206Compiler** worker, const struct RTG3DProgramInfo* info,
+    UBYTE** data, ULONG* bytes, struct CachedShader** pending)
 {
+    struct ExecBase* SysBase = card->exec;
     if (!info || info->size < offsetof(struct RTG3DProgramInfo, attribBindingCount) ||
         !info->sources || info->sourceCount != 2) {
         return RTG3D_INVALID;
@@ -4911,8 +5118,17 @@ static LONG compileSharedGlsl(struct ExecBase* SysBase, struct Gm206Compiler** w
         return RTG3D_UNSUPPORTED;
     }
 
+    struct CachedShader* key = shaderKey(card, &identity, command, info->glslVersion, stages[0], stages[1],
+        info->attribBindings, count);
+    if (findShader(card, key, data, bytes)) {
+        FreeVec(key);
+        CloseLibrary((APTR)DOSBase);
+        return RTG3D_OK;
+    }
+
     char directory[32];
     if (!createShaderDirectory(SysBase, DOSBase, directory)) {
+        FreeVec(key);
         CloseLibrary((APTR)DOSBase);
         return RTG3D_INVALID;
     }
@@ -4943,6 +5159,11 @@ static LONG compileSharedGlsl(struct ExecBase* SysBase, struct Gm206Compiler** w
         }
     }
 
+    if (status == RTG3D_OK) {
+        *pending = key;
+    } else {
+        FreeVec(key);
+    }
     for (unsigned i = 0; i < 5; ++i) {
         DeleteFile((STRPTR)paths[i]);
     }
@@ -5394,7 +5615,7 @@ static LONG capsBinding(APTR context, struct RTG3DCaps* caps)
         // Earlier compiler builds link pairs but do not validate a lone stage.
         static const char probe[] = "#version 100\nvoid main() { gl_Position = vec4(0.0); }\n";
         const struct RTG3DShaderSource source = {RTG3D_VERTEX_SHADER, sizeof(probe) - 1, probe};
-        LONG status = validateSharedGlsl(binding->card->exec, &binding->compiler, &source, 100, NULL, 0);
+        LONG status = validateSharedGlsl(binding->card, &binding->compiler, &source, 100, NULL, 0);
         binding->shaderValidation = status == RTG3D_OK ? SHADER_AVAILABLE : SHADER_UNAVAILABLE;
     }
     if (binding->shaderValidation == SHADER_AVAILABLE) {
@@ -5812,7 +6033,7 @@ static LONG validateBindingShader(APTR context, const struct RTG3DShaderSource* 
     char* log, ULONG logSize)
 {
     struct Gm206Binding* binding = context;
-    return validateSharedGlsl(binding->card->exec, &binding->compiler, source, version, log, logSize);
+    return validateSharedGlsl(binding->card, &binding->compiler, source, version, log, logSize);
 }
 
 static const struct RTG3DShaderOperations gm206ProviderOps = {
@@ -5937,11 +6158,8 @@ static LONG createRtgProgram(APTR context, const struct RTG3DProgramInfo* info, 
 
     UBYTE* binary = NULL;
     ULONG bytes = 0;
-#ifdef RTG3D_COMPILER_WORKER
-    LONG status = compileSharedGlsl(SysBase, &binding->compiler, info, &binary, &bytes);
-#else
-    LONG status = compileSharedGlsl(SysBase, info, &binary, &bytes);
-#endif
+    struct CachedShader* pending = NULL;
+    LONG status = compileSharedGlsl(card, &binding->compiler, info, &binary, &bytes, &pending);
     if (status != RTG3D_OK) {
         return status;
     }
@@ -5949,6 +6167,7 @@ static LONG createRtgProgram(APTR context, const struct RTG3DProgramInfo* info, 
     struct NvidiaProgram decoded;
     uint8_t slots[RTG_ATTRIBUTE_COUNT];
     if (!readNvidiaProgram(binary, bytes, &decoded) || !mapRtgAttributes(&decoded, slots)) {
+        FreeVec(pending);
         FreeVec(binary);
         return RTG3D_INVALID;
     }
@@ -5957,6 +6176,7 @@ static LONG createRtgProgram(APTR context, const struct RTG3DProgramInfo* info, 
         decoded.vertex.uniform_bytes + decoded.fragment.uniform_bytes, MEMF_PUBLIC);
     struct NvidiaProgramHandle* native = program ? createProgramOnCard(card, binary, bytes) : NULL;
     if (!native) {
+        FreeVec(pending);
         if (program) {
             FreeVec(program);
         }
@@ -5964,6 +6184,7 @@ static LONG createRtgProgram(APTR context, const struct RTG3DProgramInfo* info, 
         return card->gr_ready ? RTG3D_NO_MEMORY : RTG3D_DEVICE_LOST;
     }
 
+    rememberShader(card, pending, binary, bytes);
     *program = (struct Gm206RtgProgram){
         .next = binding->programs, .handle = ++binding->nextHandle, .binary = binary, .program = decoded, .native = native,
     };
