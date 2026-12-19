@@ -18,6 +18,47 @@ struct Library* openNvidiaPci(struct ExecBase* SysBase)
     return library;
 }
 
+struct NvidiaLink readNvidiaLink(struct Library* PCIEBase, struct pci_dev* device)
+{
+    struct NvidiaLink link = {0};
+    ULONG cap = FindCapability(device, 0x10);
+    if (cap < 0x40 || cap > 0xec || (cap & 3)) {
+        return link;
+    }
+
+    ULONG status = ReadExtConfigWord(cap + 18, device);
+    ULONG speed = status & 15;
+    ULONG width = (status >> 4) & 63;
+    if (status == 0xffff) {
+        return link;
+    }
+    if (status & 0x800) {
+        link.training = TRUE;
+    } else if (speed && speed <= 7 && width && width <= 32) {
+        link.speed = speed;
+        link.width = width;
+    }
+
+    ULONG maximum = ReadExtConfigLong(cap + 12, device) & 15;
+    ULONG flags = ReadExtConfigWord(cap + 2, device);
+    if (cap <= 0xcc && flags != 0xffff && (flags & 15) >= 2) {
+        // The supported speeds vector supersedes the legacy maximum.
+        uint32_t vector = ReadExtConfigLong(cap + 44, device);
+        if (vector != UINT32_MAX && (vector & 0xfe)) {
+            maximum = 31 - __builtin_clz(vector & 0xfe);
+        }
+
+        ULONG target = ReadExtConfigWord(cap + 48, device) & 15;
+        if (target <= 7) {
+            link.target = target;
+        }
+    }
+    if (maximum >= link.speed && maximum <= 7) {
+        link.maximum = maximum;
+    }
+    return link;
+}
+
 BOOL getNvidiaAperture(struct Library* PCIEBase, struct pci_dev* board, struct NvidiaAperture* aperture)
 {
     ULONG address = 0, size = 0, flags = 0;

@@ -11,6 +11,13 @@ struct Library;
 
 struct Library* openNvidiaPci(struct ExecBase* SysBase);
 
+struct NvidiaLink {
+    UBYTE speed, width, maximum, target;
+    BOOL training;
+};
+
+struct NvidiaLink readNvidiaLink(struct Library* library, struct pci_dev* device);
+
 struct NvidiaAperture {
     ULONG address;
     ULONG size;

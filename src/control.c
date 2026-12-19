@@ -94,22 +94,17 @@ static void readPci(struct Sample* s, const struct Board* board)
     ULONG bar0 = 0, bar1 = 0, size = 0;
     struct TagItem tags[] = {{PRM_MemoryAddr0, (ULONG)&bar0}, {PRM_MemoryAddr1, (ULONG)&bar1},
         {PRM_MemorySize1, (ULONG)&size}, {TAG_DONE, 0}};
-    ULONG cap = FindCapability(board->device, 0x10);
+    struct NvidiaLink state = readNvidiaLink(PCIEBase, board->device);
     char link[32] = "link unknown";
 
-    if (cap >= 0x40 && cap <= 0xec && !(cap & 3)) {
-        ULONG status = ReadExtConfigWord(cap + 18, board->device);
-        ULONG speed = status & 15, lanes = (status >> 4) & 63;
-
-        if (status & 0x800) {
-            strcpy(link, "training");
-        } else if (speed && speed <= 7 && lanes && lanes <= 32) {
-            ULONG maximum = ReadExtConfigLong(cap + 12, board->device) & 15;
-            if (maximum >= speed && maximum <= 7) {
-                snprintf(link, sizeof(link), "Gen%lu x%lu (GPU max Gen%lu)", speed, lanes, maximum);
-            } else {
-                snprintf(link, sizeof(link), "Gen%lu x%lu", speed, lanes);
-            }
+    if (state.training) {
+        strcpy(link, "training");
+    } else if (state.speed) {
+        if (state.maximum) {
+            snprintf(link, sizeof(link), "Gen%u x%u (GPU max Gen%u)", (unsigned)state.speed,
+                (unsigned)state.width, (unsigned)state.maximum);
+        } else {
+            snprintf(link, sizeof(link), "Gen%u x%u", (unsigned)state.speed, (unsigned)state.width);
         }
     }
     snprintf(s->line[PCI], LINE, "PCIe  %s  |  10de:%04lx  |  %s %u.%u", link, board->id,

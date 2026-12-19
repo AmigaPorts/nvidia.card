@@ -37,6 +37,11 @@ struct Library* mockOpen(struct ExecBase*, const char*, ULONG);
 struct Library { int unused; };
 struct TagItem { ULONG ti_Tag, ti_Data; };
 #define TAG_DONE 0
+ULONG mockCapability(struct Library*, struct pci_dev*, UBYTE);
+ULONG mockLinkConfig(struct Library*, ULONG, struct pci_dev*);
+#define FindCapability(d,c) mockCapability(PCIEBase,d,c)
+#define ReadExtConfigWord(r,d) ((UWORD)mockLinkConfig(PCIEBase,r,d))
+#define ReadExtConfigLong(r,d) mockLinkConfig(PCIEBase,r,d)
 ULONG mockGet(struct Library*, struct pci_dev*, struct TagItem*);
 BOOL mockSet(struct Library*, struct pci_dev*, struct TagItem*);
 UWORD mockConfig(struct Library*, UBYTE, struct pci_dev*);

@@ -403,6 +403,64 @@ free_image:
     return result;
 }
 
+static void printLinkEnd(struct Library* PCIEBase, struct DosLibrary* DOSBase, struct pci_dev* device,
+    const char* name)
+{
+    struct NvidiaLink link = readNvidiaLink(PCIEBase, device);
+    if (!link.speed) {
+        Printf((CONST_STRPTR)"  %s link %s\n", (ULONG)name, (ULONG)(link.training ? "training" : "unavailable"));
+        return;
+    }
+
+    Printf((CONST_STRPTR)"  %s Gen%lu x%lu", (ULONG)name, (ULONG)link.speed, (ULONG)link.width);
+    if (link.maximum) {
+        Printf((CONST_STRPTR)"  max Gen%lu", (ULONG)link.maximum);
+    }
+    if (link.target) {
+        Printf((CONST_STRPTR)"  target Gen%lu", (ULONG)link.target);
+    }
+    PutStr("\n");
+
+    // AER status bits are latched. Preserve them for subsequent inspections.
+    ULONG aer = FindExtCapability(device, 1);
+    if (aer >= 0x100 && aer <= 0xfec && !(aer & 3) && (ReadExtConfigLong(aer, device) & 0xffff) == 1) {
+        ULONG corrected = ReadExtConfigLong(aer + 16, device);
+        ULONG uncorrectable = ReadExtConfigLong(aer + 4, device);
+        if (corrected != ~0UL && uncorrectable != ~0UL) {
+            Printf((CONST_STRPTR)"    AER flags  corrected %08lx  uncorrectable %08lx\n", corrected, uncorrectable);
+        }
+    }
+}
+
+static void printLink(struct Library* PCIEBase, struct DosLibrary* DOSBase, struct pci_dev* board, ULONG bus)
+{
+    printLinkEnd(PCIEBase, DOSBase, board, "GPU");
+    if (!bus || bus > 255) {
+        return;
+    }
+
+    struct pci_dev* bridge = NULL;
+    struct pci_dev* device = NULL;
+    while ((device = pci_find_device(0xffff, 0xffff, device))) {
+        if ((device->devclass >> 8) != 0x0604) {
+            continue;
+        }
+        ULONG buses = pci_read_config_long(0x18, device);
+        if (buses != ~0UL && ((buses >> 8) & 255) == bus) {
+            if (bridge) {
+                PutStr("  Multiple bridges match this bus\n");
+                return;
+            }
+            bridge = device;
+        }
+    }
+    if (bridge) {
+        printLinkEnd(PCIEBase, DOSBase, bridge, "Bridge");
+    } else {
+        PutStr("  Upstream bridge unavailable\n");
+    }
+}
+
 static LONG probe(struct ExecBase* SysBase)
 {
     struct DosLibrary* DOSBase = (APTR)OpenLibrary("dos.library", 37);
@@ -468,6 +526,7 @@ static LONG probe(struct ExecBase* SysBase)
         }
         Printf((CONST_STRPTR) "PCI %lu:%lu.%lu NVIDIA %04lx\n", bus, slot, function, device);
         if (pci_only) {
+            printLink(PCIEBase, DOSBase, board, bus);
             ULONG low = 0, high = 0;
             struct TagItem window[] = {
                 {PRM_PCIMemWindowLow, (ULONG)&low},

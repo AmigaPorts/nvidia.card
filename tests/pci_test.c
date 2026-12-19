@@ -40,6 +40,67 @@ static void checkProviders(void)
 }
 
 static struct pci_dev board;
+static unsigned link_cap, link_version, link_status, link_vector, link_target;
+
+ULONG mockCapability(struct Library* base, struct pci_dev* device, UBYTE capability)
+{
+    assert(base == provider && device == &board && capability == 0x10);
+    return link_cap;
+}
+
+ULONG mockLinkConfig(struct Library* base, ULONG offset, struct pci_dev* device)
+{
+    assert(base == provider && device == &board && link_cap == 0x60);
+    switch (offset - link_cap) {
+    case 2:
+        return link_version;
+    case 12:
+        return 1;
+    case 18:
+        return link_status;
+    case 44:
+        assert(link_version == 2);
+        return link_vector;
+    case 48:
+        assert(link_version == 2);
+        return link_target;
+    default:
+        assert(0);
+        return 0;
+    }
+}
+
+static void checkLink(void)
+{
+    link_cap = 0x60;
+    link_version = 2;
+    link_status = 0x1012;
+    link_vector = 0x0e;
+    link_target = 3;
+    struct NvidiaLink link = readNvidiaLink(provider, &board);
+    assert(link.speed == 2 && link.width == 1 && link.maximum == 3 && link.target == 3);
+
+    link_status = 0xd013;
+    link = readNvidiaLink(provider, &board);
+    assert(link.speed == 3 && link.width == 1 && link.maximum == 3 && !link.training);
+
+    link_status = 0x0813;
+    link = readNvidiaLink(provider, &board);
+    assert(!link.speed && link.training);
+
+    link_status = 0xffff;
+    link = readNvidiaLink(provider, &board);
+    assert(!link.speed && !link.training);
+
+    link_status = 0x81;
+    link_version = 1;
+    link = readNvidiaLink(provider, &board);
+    assert(link.speed == 1 && link.width == 8 && link.maximum == 1 && !link.target);
+
+    link_cap = 0xff;
+    assert(!readNvidiaLink(provider, &board).speed);
+}
+
 static struct NvidiaPci state;
 static struct Node other_owner;
 static struct {
@@ -255,8 +316,10 @@ int main(void)
 {
     checkProviders();
     provider = &library;
+    checkLink();
     checkRegisters();
     provider = &bcm;
+    checkLink();
     checkRegisters();
     checkAperture();
     puts("NVIDIA PCI: public API ownership, mapped BARs, rollback and MMIO bounds passed");

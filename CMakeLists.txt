@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MPL-2.0
 cmake_minimum_required(VERSION 3.14.0)
-project(nvidia.card LANGUAGES C VERSION 1.21)
+project(nvidia.card LANGUAGES C VERSION 1.22)
 
 set(CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
 
@@ -130,4 +130,6 @@ target_compile_options(NvidiaControl PRIVATE -mcrt=nix20 -m68020 -Os -Wall -Wext
 target_link_options(NvidiaControl PRIVATE -mcrt=nix20 -m68020 -s)
 target_link_libraries(NvidiaControl PRIVATE nvidia pcie rtg3d)
 install(TARGETS NvidiaControl RUNTIME DESTINATION Nvidia)
-install(FILES scripts/prepare-gm206.py DESTINATION Nvidia)
+configure_file(scripts/Download-GTX960.cmd Download-GTX960.cmd @ONLY NEWLINE_STYLE CRLF)
+install(FILES scripts/prepare-gm206.py scripts/Get-GM206.py "${CMAKE_CURRENT_BINARY_DIR}/Download-GTX960.cmd"
+    DESTINATION Nvidia)
