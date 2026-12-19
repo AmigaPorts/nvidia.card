@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "pci.h"
 #include "gm206_gr_firmware.h"
+#include <boardinfo.h>
+#include <nvidia/draw.h>
 #include <exec/memory.h>
 #include <proto/rtg3d.h>
 #include <devices/timer.h>
@@ -256,6 +258,122 @@ static BOOL checkFirmware(BPTR file)
     }
     for (unsigned i = 0; i < GM206_GR_FILE_COUNT; ++i) {
         FreeVec((APTR)files[i].bytes);
+    }
+    return ok;
+}
+
+static ULONG grayPen(unsigned level, RGBFTYPE format)
+{
+    if (format == RGBFB_R5G6B5PC) {
+        UWORD word = ((level >> 3) << 11) | ((level >> 2) << 5) | (level >> 3);
+        return __builtin_bswap16(word);
+    }
+    return level * 0x01010100UL | 255;
+}
+
+// Use the same board and pens for both passes. Only the callbacks differ.
+static BOOL compare2D(struct BoardInfo* board, RGBFTYPE format, BOOL text)
+{
+    enum { WIDTH = 256, HEIGHT = 256, GUARD = 512 };
+    static UBYTE source[8][32];
+    unsigned pitch = WIDTH * (format == RGBFB_R5G6B5PC ? 2 : 4);
+    unsigned size = HEIGHT * pitch;
+    unsigned span = size + 2 * GUARD;
+    UBYTE* storage = board->AllocCardMem(board, 2 * span, FALSE, FALSE, 0, NULL, RGBFB_NONE);
+    if (!storage) {
+        PutStr("Could not allocate offscreen video memory.\n");
+        return FALSE;
+    }
+
+    board->WaitBlitter(board);
+    memset(storage, 0x5a, 2 * span);
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        struct RenderInfo ri = {.Memory = storage + pass * span + GUARD, .BytesPerRow = pitch, .RGBFormat = format};
+        __typeof__(board->FillRect) fill = pass ? board->FillRect : board->FillRectDefault;
+        __typeof__(board->BlitTemplate) blit = pass ? board->BlitTemplate : board->BlitTemplateDefault;
+
+        for (unsigned row = 0; row < 32; ++row) {
+            ULONG pen = grayPen((row << 3) | (row >> 2), format);
+            if (text) {
+                struct Template tm = {.Memory = source, .BytesPerRow = 32, .XOffset = 5, .DrawMode = row & 1,
+                    .FgPen = pen, .BgPen = grayPen(128, format)};
+                memset(source, 0x59 ^ row, sizeof(source));
+                blit(board, &ri, &tm, 3, row * 8, 240, 8, 255, format);
+            } else {
+                fill(board, &ri, 3, row * 8, 240, 8, pen, 255, format);
+            }
+        }
+        board->WaitBlitter(board);
+    }
+
+    const UBYTE* reference = storage + GUARD;
+    const UBYTE* actual = reference + span;
+    unsigned first = 0;
+    unsigned guards = 0;
+    for (unsigned i = 0; i < GUARD; ++i) {
+        guards += storage[i] != 0x5a;
+        guards += storage[span + i] != 0x5a;
+        guards += reference[size + i] != 0x5a;
+        guards += actual[size + i] != 0x5a;
+    }
+
+    // Two untouched buffers would also compare equal.
+    unsigned empty = 0;
+    for (unsigned y = 0; y < HEIGHT; ++y) {
+        unsigned x = 0;
+        while (x < pitch && reference[y * pitch + x] == 0x5a) {
+            ++x;
+        }
+        empty += x == pitch;
+    }
+    while (first < size && reference[first] == actual[first]) {
+        ++first;
+    }
+
+    BOOL hooked = text ? board->BlitTemplate != board->BlitTemplateDefault : board->FillRect != board->FillRectDefault;
+    printf("%s %s (%s): ", format == RGBFB_R5G6B5PC ? "RGB565PC" : "BGRA32",
+        text ? "BlitTemplate" : "FillRect", hooked ? "card" : "P96 default");
+    if (first < size) {
+        printf("row %u byte %u expected %02x got %02x, ", first / pitch, first % pitch, reference[first], actual[first]);
+    }
+    BOOL ok = first == size && !guards && !empty;
+    printf("%u untouched rows, %u guard errors, %s\n", empty, guards, ok ? "match" : "FAIL");
+    board->FreeCardMem(board, storage);
+    return ok;
+}
+
+static BOOL check2D(void)
+{
+    struct BoardInfo* board = NULL;
+    struct Screen* screen = LockPubScreen(NULL);
+    if (screen) {
+        if (P96Base && nvidiaHasDrawingInterface(NvidiaBase)) {
+            struct RenderInfo info = {0};
+            struct BitMap* bitmap = screen->RastPort.BitMap;
+            LONG lock = p96LockBitMap(bitmap, (UBYTE*)&info, sizeof(info));
+            if (lock) {
+                board = nvidiaDrawingBoard(NvidiaBase, &info);
+                p96UnlockBitMap(bitmap, lock);
+            }
+        }
+        UnlockPubScreen(NULL, screen);
+    }
+    if (!board || !board->AllocCardMem || !board->FreeCardMem || !board->WaitBlitter ||
+        !board->FillRect || !board->FillRectDefault || !board->BlitTemplate || !board->BlitTemplateDefault) {
+        PutStr("The public screen has no available NVIDIA drawing interface.\n");
+        return FALSE;
+    }
+
+    printf("nvidia.card %u.%u offscreen comparison with Picasso96 defaults\n",
+        NvidiaBase->lib_Version, NvidiaBase->lib_Revision);
+    const RGBFTYPE formats[] = {RGBFB_R5G6B5PC, RGBFB_B8G8R8A8};
+    BOOL ok = TRUE;
+    for (unsigned i = 0; i < 2; ++i) {
+        for (unsigned text = 0; text < 2; ++text) {
+            if (!compare2D(board, formats[i], text)) {
+                ok = FALSE;
+            }
+        }
     }
     return ok;
 }
@@ -658,8 +776,10 @@ int main(int argc, char** argv)
             sample(&panel);
             ok = writeLog(&panel, Output());
         } while (ok && ++panel.selected < panel.count);
+    } else if (ok && argc == 2 && !stricmp(argv[1], "CHECK2D")) {
+        ok = check2D();
     } else if (argc > 1) {
-        PutStr("Usage: NvidiaControl [CHECK]\n");
+        PutStr("Usage: NvidiaControl [CHECK|CHECK2D]\n");
         ok = FALSE;
     } else if (ok) {
         loadPrefs(&panel);

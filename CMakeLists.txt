@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MPL-2.0
 cmake_minimum_required(VERSION 3.14.0)
-project(nvidia.card LANGUAGES C VERSION 1.16)
+project(nvidia.card LANGUAGES C VERSION 1.17)
 
 set(CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
 
@@ -124,7 +124,7 @@ install(PROGRAMS ${CMAKE_CURRENT_BINARY_DIR}/NvidiaInfo DESTINATION Nvidia/)
 sfdc(sfd/nvidia_lib.sfd)
 string(REPLACE "${PROJECT_NAME}" "NvidiaControl" CONTROL_VERSION "${VERSTRING}")
 add_executable(NvidiaControl src/control.c src/pci.c src/gm206_gr_firmware.c)
-target_include_directories(NvidiaControl PRIVATE include/private)
+target_include_directories(NvidiaControl PRIVATE include/private include)
 target_compile_definitions(NvidiaControl PRIVATE VERSION_STRING="${CONTROL_VERSION}")
 target_compile_options(NvidiaControl PRIVATE -mcrt=nix20 -m68020 -Os -Wall -Wextra -Werror)
 target_link_options(NvidiaControl PRIVATE -mcrt=nix20 -m68020 -s)
