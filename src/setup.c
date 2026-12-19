@@ -127,16 +127,21 @@ static BOOL matches(const char* name, const UBYTE* data, LONG size)
 
 static const char* driverVersion(const UBYTE* data, LONG size)
 {
-    static const char prefix[] = "$VER: nvidia.card ";
+    // Keep the search pattern out of the launcher's own AmigaDOS version tags.
+    static const char prefix[] = "VER: nvidia.card ";
     if (size < 4 || data[0] || data[1] || data[2] != 3 || data[3] != 0xf3) {
         return NULL;
     }
     for (LONG i = 4; i + (LONG)sizeof(prefix) < size; ++i) {
+        if (data[i] != '$') {
+            continue;
+        }
         LONG n = 0;
-        while (prefix[n] && data[i + n] == prefix[n]) {
+        while (prefix[n] && data[i + 1 + n] == prefix[n]) {
             ++n;
         }
         if (!prefix[n]) {
+            ++n;
             while (i + n < size && n < 80) {
                 unsigned c = data[i + n++];
                 if (!c) {
