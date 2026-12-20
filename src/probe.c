@@ -331,8 +331,14 @@ static LONG probeHdmi(struct ExecBase* SysBase, struct DosLibrary* DOSBase, stru
 
         struct Gm206PerformanceLimits limits;
         if (readGm206PerformanceLimits(image, size, &limits)) {
-            Printf((CONST_STRPTR) "  VBIOS rated P%lu, GPC limit field %lu, performance script offset %08lx.\n",
-                (ULONG)limits.rated_pstate, (ULONG)limits.rated_gpc_limit, (ULONG)limits.settings_script);
+            Printf((CONST_STRPTR) "  VBIOS rated row ID %02lx, core %lu MHz, performance script offset %08lx.\n",
+                (ULONG)limits.rated_pstate, (limits.rated_gpc_limit + 1UL) / 2, (ULONG)limits.settings_script);
+            if (limits.boost_gpc_limit) {
+                Printf((CONST_STRPTR) "  VBIOS boost core %lu MHz.\n", (limits.boost_gpc_limit + 1UL) / 2);
+            }
+            if (limits.rated_memory_mhz) {
+                Printf((CONST_STRPTR) "  VBIOS rated MCLK %lu MHz.\n", (ULONG)limits.rated_memory_mhz);
+            }
         }
     }
 

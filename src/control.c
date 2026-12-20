@@ -883,6 +883,14 @@ static BOOL checkDisplay(BPTR file, const struct Board* board)
         FPrintf(file, (CONST_STRPTR)"VBIOS rated core    %lu MHz\n", (check.rated_core_khz + 500) / 1000) < 0) {
         return FALSE;
     }
+    if (result == NV_READY && check.boost_core_khz &&
+        FPrintf(file, (CONST_STRPTR)"VBIOS boost core    %lu MHz\n", (check.boost_core_khz + 500) / 1000) < 0) {
+        return FALSE;
+    }
+    if (result == NV_READY && check.rated_memory_khz &&
+        FPrintf(file, (CONST_STRPTR)"VBIOS rated MCLK    %lu MHz\n", check.rated_memory_khz / 1000) < 0) {
+        return FALSE;
+    }
     if (result != NV_READY || check.lut_matches < 0) {
         return FPuts(file, "Display LUT   unavailable\n") >= 0;
     }

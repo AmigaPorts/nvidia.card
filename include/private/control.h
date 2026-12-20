@@ -58,4 +58,6 @@ struct NvidiaDisplayCheck {
     struct NvidiaQueueFault fault;
     // Appended in 1.35. Includes both BlitRect and BlitRectNoMaskComplete.
     struct NvidiaBlitCounts blits;
+    // Appended in 1.36. Firmware values, separate from the live clock sample.
+    ULONG boost_core_khz, rated_memory_khz;
 };

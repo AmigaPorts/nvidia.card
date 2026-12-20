@@ -118,9 +118,60 @@ static void checkPerformanceLimits(void)
     assert(readGm206PerformanceLimits(rom, sizeof(rom), &limits) && !limits.settings_script);
 }
 
+static void checkBoardClocks(void)
+{
+    uint8_t rom[2048] = {0};
+    makeRom(rom);
+    const uint8_t power[] = {'P', 2, 0x3c, 0, 0, 1};
+    memcpy(rom + 0x60 + 12, power, sizeof(power));
+    put32(rom + 0x100, 0x380);
+    put32(rom + 0x138, 0x300);
+
+    // Both pointers skip the EFI image. Boost is row zero, rated is row one.
+    uint8_t* limits = rom + 0x500;
+    const uint8_t vp[] = {0x10, 23, 5, 2, 1, 2, [16] = 0, 1, [23] = 15, 0, 0, 0, 0, 0xca, 9,
+        15, 0, 0, 0, 0, 0x4c, 9};
+    memcpy(limits, vp, sizeof(vp));
+
+    // The rated row is neither the first entry nor the last. Its clock
+    // word includes a mode flag, and the final row is unused.
+    uint8_t* perf = rom + 0x580;
+    const uint8_t table[] = {0x40, 35, 32, 4, 9, 3, 0x80, 3, 0xbf, 1,
+        [35] = 7, [35 + 44] = 0x95, 1, [35 + 68] = 15, [35 + 68 + 44] = 0xb1, 0x4d, [35 + 136] = 0xff};
+    memcpy(perf, table, sizeof(table));
+
+    struct Gm206PerformanceLimits result;
+    assert(readGm206PerformanceLimits(rom, sizeof(rom), &result));
+    assert(result.rated_pstate == 15 && result.rated_gpc_limit == 2380);
+    assert(result.boost_gpc_limit == 2506 && result.rated_memory_mhz == 3505);
+
+    limits[16] = 2;
+    assert(readGm206PerformanceLimits(rom, sizeof(rom), &result));
+    assert(!result.boost_gpc_limit && result.rated_memory_mhz == 3505);
+    limits[16] = 0;
+    limits[23] = 0xff;
+    assert(readGm206PerformanceLimits(rom, sizeof(rom), &result) && !result.boost_gpc_limit);
+    limits[23] = 15;
+
+    // Reject invalid or ambiguous optional data without losing the rated clock.
+    perf[35] = 15;
+    assert(readGm206PerformanceLimits(rom, sizeof(rom), &result) && !result.rated_memory_mhz);
+    perf[35] = 7;
+    perf[8] &= ~8;
+    assert(readGm206PerformanceLimits(rom, sizeof(rom), &result) && !result.rated_memory_mhz);
+    perf[8] |= 8;
+    perf[35 + 68 + 45] |= 0xc0;
+    assert(readGm206PerformanceLimits(rom, sizeof(rom), &result) && !result.rated_memory_mhz);
+    perf[35 + 68 + 45] = 0x4d;
+    perf[5] = 255;
+    assert(readGm206PerformanceLimits(rom, sizeof(rom), &result) && !result.rated_memory_mhz);
+    assert(result.rated_gpc_limit == 2380 && result.boost_gpc_limit == 2506);
+}
+
 int main(void)
 {
     checkPerformanceLimits();
+    checkBoardClocks();
     uint8_t rom[2048] = {0};
     makeRom(rom);
     struct Gm206DisplayDirectory directory = {0};

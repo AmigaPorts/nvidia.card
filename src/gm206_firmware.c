@@ -153,6 +153,44 @@ bool readGm206GrConfig(const uint8_t* image, unsigned size, struct Gm206GrConfig
     return true;
 }
 
+// Maxwell clock table layout per nvdriver's nvml_ctrl.rs at 16895dc2c3cf
+// (MIT, see COPYING.MIT). The virtual table names the performance row by ID.
+// Only the physical performance table supplies that row's memory frequency.
+static unsigned ratedMemoryMHz(const struct RomLayout* layout, uint32_t pointer, unsigned id)
+{
+    uint32_t offset;
+    if (!pointer || !resolve(layout, pointer, 10, &offset)) {
+        return 0;
+    }
+
+    const uint8_t* table = layout->image + offset;
+    unsigned header = table[1], base = table[2], domain = table[3];
+    unsigned domains = table[4], entries = table[5];
+    unsigned stride = base + domain * domains;
+    const unsigned memory = 3;
+
+    if (table[0] != 0x40 || header < 10 || !base || domain < 2 || domains <= memory ||
+        !(read16(table + 8) & (1u << memory)) || !resolve(layout, pointer, header + entries * stride, &offset)) {
+        return 0;
+    }
+
+    unsigned mhz = 0;
+    for (unsigned i = 0; i < entries; ++i) {
+        const uint8_t* row = table + header + stride * i;
+        if (row[0] != id) {
+            continue;
+        }
+
+        unsigned clock = read16(row + base + domain * memory);
+        if (mhz || (clock >> 14) == 3 || !(clock & 0x3fff)) {
+            return 0;
+        }
+        mhz = clock & 0x3fff;
+    }
+
+    return mhz;
+}
+
 // NVIDIA Virtual P-state Table Specification, version 1.0.
 bool readGm206PerformanceLimits(const uint8_t* image, unsigned size, struct Gm206PerformanceLimits* limits)
 {
@@ -205,6 +243,18 @@ bool readGm206PerformanceLimits(const uint8_t* image, unsigned size, struct Gm20
         return false;
     }
 
+    // Separate optional fields. An absent boost row or unsupported memory
+    // table must leave the independently validated base clock available.
+    unsigned boost = table[16];
+    if ((header == 23 || header == 24) && entry == 5 && domain == 2 && domains == 1 && boost < entries) {
+        const uint8_t* row = table + header + boost * stride;
+        unsigned limit = read16(row + entry) & 0x3fff;
+        if (row[0] == result.rated_pstate && limit >= gpc) {
+            result.boost_gpc_limit = limit;
+        }
+    }
+
+    result.rated_memory_mhz = ratedMemoryMHz(&layout, read32(power), result.rated_pstate);
     *limits = result;
     return true;
 }

@@ -7917,6 +7917,8 @@ LONG readGm206Status(struct List* boards, APTR device, struct NvidiaDisplayCheck
             sample->initial_memory_khz = card->initial_clocks.memory_khz;
             // GM206's VBIOS uses the doubled GPC clock domain.
             sample->rated_core_khz = card->limits.rated_gpc_limit * 500UL;
+            sample->boost_core_khz = card->limits.boost_gpc_limit * 500UL;
+            sample->rated_memory_khz = card->limits.rated_memory_mhz * 1000UL;
             sample->lut_matches = checkGm206LinearLut(&card->output, sample->lut_rgb);
         }
         status->temperature = gm206Temperature(&card->output.display.registers);
