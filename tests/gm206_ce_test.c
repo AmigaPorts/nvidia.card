@@ -49,7 +49,7 @@ static uint32_t load(void* context, uint32_t off)
     return gpu->vram[off / 4];
 }
 
-static unsigned translate(struct Gpu* gpu, uint64_t va)
+static unsigned translateKind(struct Gpu* gpu, uint64_t va, unsigned kind)
 {
     uint32_t ctrl = rd(gpu, 0x100c80);
     unsigned big = ctrl & 0x800 ? (gpu->pdb & 0x800 ? 16 : 17) : (ctrl & 1 ? 16 : 17);
@@ -58,10 +58,15 @@ static unsigned translate(struct Gpu* gpu, uint64_t va)
     assert((small & 15) == 1);
     uint32_t pte = ((small & ~15u) << 8) + ((va >> 12) & ((1u << (big - 2)) - 1)) * 8;
     uint32_t valid = load(gpu, pte);
-    assert((valid & 15) == 1 && load(gpu, pte + 4) == 0);
+    assert((valid & 15) == 1 && load(gpu, pte + 4) == kind << 4);
     uint32_t off = ((valid & ~15u) << 8) | (va & 4095);
     assert(off < BAR1);
     return off;
+}
+
+static unsigned translate(struct Gpu* gpu, uint64_t va)
+{
+    return translateKind(gpu, va, GM206_PITCH);
 }
 
 static uint64_t address(const uint32_t* p)
@@ -256,6 +261,9 @@ int main(void)
     struct Gm206VramRange owned = {PRIVATE, sizeGm206Ce(BAR1)};
     assert(!openGm206Ce(&ce, &fifo, &mem, drawable, drawable));
     assert(openGm206Ce(&ce, &fifo, &mem, owned, drawable));
+    assert(translateKind(&gpu, GM206_COLOR_VA + PIXELS, GM206_BLOCK) == PIXELS);
+    assert(translateKind(&gpu, GM206_Z16_VA + PIXELS, GM206_Z16) == PIXELS);
+    assert(translateKind(&gpu, GM206_Z16_VA + PRIVATE - 1, GM206_Z16) == PRIVATE - 1);
     assert(!closeGm206Fifo(&fifo));
     assert(rd(&gpu, 0x2274) == 0x400001 && (rd(&gpu, 0x200) & 64));
     assert(!rd(&gpu, 0x800008));

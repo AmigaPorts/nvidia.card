@@ -14,6 +14,7 @@ enum {
 };
 
 enum Gm206PixelFormat {
+    GM206_Z16_UNORM = 0x13,
     GM206_R5G6B5 = 0xe8,
     GM206_A8R8G8B8 = 0xcf,
     GM206_A8B8G8R8 = 0xd5

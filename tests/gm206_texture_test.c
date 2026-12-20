@@ -123,6 +123,21 @@ static void testCompressedMipmaps(void)
     }
 }
 
+static void testDepth(void)
+{
+    struct Gm206MipLayout layout;
+    assert(layoutGm206MipChain(GM206_DEPTH16, 37, 33, 1, &layout));
+    assert(layout.levels[0].row_bytes == 74 && layout.levels[0].pitch == 128);
+    assert(layout.bytes == 128 * 40);
+
+    struct Gm206Texture view = {GM206_Z16_VA, layout.bytes, 128, 37, 33, false, false, false, false};
+    struct Gm206TextureDescriptor descriptor;
+    assert(describeGm206MipChain(GM206_DEPTH16, &view, 1, false, &descriptor));
+    assert((descriptor.image[0] & 127) == 0x3a);
+    assert((descriptor.image[0] >> 19) == (2 | (2 << 3) | (2 << 6) | (7 << 9)));
+    assert((descriptor.image[2] & 255) == GM206_Z16_VA >> 32);
+}
+
 static void testMipmaps(void)
 {
     struct Gm206MipLayout layout;
@@ -182,6 +197,7 @@ static void testMipmaps(void)
 int main(void)
 {
     testDescriptors();
+    testDepth();
     testMipmaps();
     testCompressedMipmaps();
     testInput(1);

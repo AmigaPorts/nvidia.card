@@ -74,6 +74,7 @@ struct Gm206MipImage {
     uint64_t address;
     unsigned faces;
     UWORD uploaded[6];
+    BOOL depthRedOnly;
 };
 
 struct NvidiaVertexStream {
@@ -3114,6 +3115,11 @@ const struct NvidiaMipImage* createGm206MipImage(struct List* boards, struct Boa
     return image ? &image->view : NULL;
 }
 
+static uint64_t mipAddress(const struct Gm206MipImage* image)
+{
+    return image->address + (image->layout.format == GM206_DEPTH16 ? GM206_Z16_VA : GM206_COLOR_VA);
+}
+
 static BOOL uploadMipLevel(struct Gm206Card* card, struct Gm206MipImage* image, unsigned face, unsigned level,
     const void* rgba, ULONG pitch)
 {
@@ -3128,16 +3134,19 @@ static BOOL uploadMipLevel(struct Gm206Card* card, struct Gm206MipImage* image, 
         return FALSE;
     }
 
-    // The copy engine tiles whole words, including compressed block rows.
+    // Color and compressed blocks are copied as words. Depth uses 16-bit elements.
+    BOOL depth = image->layout.format == GM206_DEPTH16;
+    enum Gm206PixelFormat format = depth ? GM206_Z16_UNORM : GM206_A8R8G8B8;
+    unsigned width = depth ? mip->width : mip->row_bytes / 4;
     struct Gm206Surface source = {card->channel.pixels + offset, source_bytes, pitch,
-        mip->row_bytes / 4, mip->rows, GM206_A8R8G8B8};
+        width, mip->rows, format};
     if (source.address < image->address + image->layout.bytes * image->faces && image->address < source.address + source.bytes) {
         return FALSE;
     }
 
     uint64_t bytes = ((mip->rows + 7u) & ~7u) * mip->pitch;
-    struct Gm206Surface destination = {GM206_COLOR_VA + image->address + face * image->layout.bytes + mip->offset, bytes, mip->pitch,
-        mip->row_bytes / 4, mip->rows, GM206_A8R8G8B8};
+    struct Gm206Surface destination = {mipAddress(image) + face * image->layout.bytes + mip->offset, bytes, mip->pitch,
+        width, mip->rows, format};
     struct Gm206Queue* queue = &card->ce.queue;
     uint32_t seq = nextGm206Sequence(queue);
     uint32_t packet[32];
@@ -3269,7 +3278,7 @@ static BOOL describeSamplerImage(struct Gm206Card* card, const struct NvidiaSamp
             }
         }
 
-        texture.address = GM206_COLOR_VA + image->address;
+        texture.address = mipAddress(image);
         texture.bytes = image->layout.bytes * image->faces;
         if (image->faces == 6) {
             return describeGm206CubeMap(image->layout.format, &texture, image->layout.count, mip_filter,
@@ -3278,6 +3287,10 @@ static BOOL describeSamplerImage(struct Gm206Card* card, const struct NvidiaSamp
         if (!describeGm206MipChain(image->layout.format, &texture, levels,
                 mip_filter && view->min_filter >= 0x2702, descriptor)) {
             return FALSE;
+        }
+        if (image->depthRedOnly) {
+            // Select constant zero for green and blue in the texture header.
+            descriptor->image[0] &= ~((7u << 22) | (7u << 25));
         }
     } else if (!describeGm206Texture(&texture, descriptor)) {
         return FALSE;
@@ -5404,7 +5417,7 @@ struct Gm206RtgDraw {
     struct G84RenderState target;
     struct Gm206Surface imagePlane;
     const struct Gm206Surface* plane;
-    struct Gm206RtgResource* colorImage;
+    struct Gm206RtgResource* targetImage;
     ULONG pendingImageWrites;
     BOOL needsTextureBarrier;
     struct Gm206GrState raster;
@@ -5825,7 +5838,8 @@ static LONG capsBinding(APTR context, struct RTG3DCaps* caps)
 
     static const struct RTG3DCaps available = {.size = sizeof(*caps),
         .features = RTG3D_CAP_DEPTH_STENCIL | RTG3D_CAP_DEPTH_BIAS |
-            RTG3D_CAP_DRAWABLE_READBACK | RTG3D_CAP_IMAGE_TARGET | RTG3D_CAP_CUBE_MAP | RTG3D_CAP_S3TC,
+            RTG3D_CAP_DRAWABLE_READBACK | RTG3D_CAP_IMAGE_TARGET | RTG3D_CAP_CUBE_MAP |
+            RTG3D_CAP_S3TC | RTG3D_CAP_DEPTH16_IMAGE,
         .maxImageWidth = 2048, .maxImageHeight = 4096, .maxVertexAttributes = 16,
         .maxTextureUnits = 16, .maxColorAttachments = 1};
     *caps = available;
@@ -5955,6 +5969,13 @@ static BOOL appendRtgImageBarrier(struct Gm206DrawBatch* packet)
     return TRUE;
 }
 
+static void bindDepthImage(struct Gm206GrState* state, const struct Gm206Surface* plane)
+{
+    state->depth = plane->address;
+    state->depth_pitch = plane->pitch;
+    state->depth_bits = 16;
+}
+
 static LONG appendRtgTargetClear(struct Gm206Binding* binding, struct Gm206DrawBatch* packet,
     const struct RTG3DClear* clear, struct Gm206GrState* state, BOOL before, struct Gm206RtgResource** image)
 {
@@ -5970,6 +5991,9 @@ static LONG appendRtgTargetClear(struct Gm206Binding* binding, struct Gm206DrawB
     }
 
     struct Gm206GrState imageState = {0};
+    if (plane.format == GM206_Z16_UNORM) {
+        bindDepthImage(&imageState, &plane);
+    }
     if (*image && before && !appendRtgImageBarrier(packet)) {
         return RTG3D_UNSUPPORTED;
     }
@@ -6023,7 +6047,7 @@ static LONG submitBinding(APTR context, const struct RTG3DCommand* commands, ULO
             if (status != RTG3D_OK) {
                 return status;
             }
-            if (image && clear->mask != CLEAR_COLOR) {
+            if (image && clear->mask != (plane.format == GM206_Z16_UNORM ? CLEAR_DEPTH : CLEAR_COLOR)) {
                 return RTG3D_UNSUPPORTED;
             }
             namedClear |= image != NULL;
@@ -6032,7 +6056,9 @@ static LONG submitBinding(APTR context, const struct RTG3DCommand* commands, ULO
         if (!validRect(&clear->rect, surface->width, surface->height)) {
             return RTG3D_INVALID;
         }
-        depth |= (clear->mask & (CLEAR_DEPTH | CLEAR_STENCIL)) != 0;
+        if (surface == drawable) {
+            depth |= (clear->mask & (CLEAR_DEPTH | CLEAR_STENCIL)) != 0;
+        }
     }
     if (draws) {
         return submitRtgDraws(binding, commands, count, fence, depth);
@@ -6060,7 +6086,9 @@ static LONG submitBinding(APTR context, const struct RTG3DCommand* commands, ULO
             if (result == RTG3D_OK && namedClear) {
                 for (ULONG i = 0; i < count; ++i) {
                     const struct RTG3DClear* clear = &commands[i].data.clear;
-                    if (clear->target && clear->target->colorCount && clear->colorWriteMask) {
+                    if (clear->target && clear->target->depthStencil) {
+                        recordRtgTargetWrite(findRtgResource(binding, clear->target->depthStencil));
+                    } else if (clear->target && clear->target->colorCount && clear->colorWriteMask) {
                         recordRtgTargetWrite(findRtgResource(binding, clear->target->colors[0]));
                     }
                 }
@@ -6589,7 +6617,11 @@ static LONG createRtgResource(APTR context, const struct RTG3DResourceInfo* info
         if (faces == 6 && info->width != info->height) {
             return RTG3D_INVALID;
         }
-        if (info->format != GM206_RGBA8 && (info->format < GM206_DXT1_RGB || info->format > GM206_DXT5_RGBA)) {
+        if (info->format == GM206_DEPTH16) {
+            if (faces != 1 || info->levels != 1) {
+                return RTG3D_UNSUPPORTED;
+            }
+        } else if (info->format != GM206_RGBA8 && (info->format < GM206_DXT1_RGB || info->format > GM206_DXT5_RGBA)) {
             return RTG3D_UNSUPPORTED;
         }
         if (!layoutGm206MipChain(info->format, info->width, info->height, info->levels, &layout)) {
@@ -6615,10 +6647,15 @@ static LONG createRtgResource(APTR context, const struct RTG3DResourceInfo* info
     }
     if (layout.count) {
         resource->image = createAlignedMipImage(card, info->format, info->width, info->height,
-            info->levels, 512, faces);
+            info->levels, info->format == GM206_DEPTH16 ? 4096 : 512, faces);
         if (!resource->image) {
             FreeVec(resource);
             return RTG3D_NO_MEMORY;
+        }
+
+        if (info->format == GM206_DEPTH16 && info->size >= sizeof(struct RTG3DDepthImageInfo)) {
+            const struct RTG3DDepthImageInfo* depth = (const struct RTG3DDepthImageInfo*)info;
+            resource->image->depthRedOnly = depth->redOnly;
         }
 
         ULONG offset = 0;
@@ -6664,9 +6701,9 @@ static VOID destroyRtgResource(APTR context, RTG3DHandle handle)
 static void describeRtgImage(const struct Gm206MipImage* image, struct Gm206Surface* surface)
 {
     const struct Gm206MipLevel* mip = &image->layout.levels[0];
-    *surface = (struct Gm206Surface){.address = GM206_COLOR_VA + image->address,
+    *surface = (struct Gm206Surface){.address = mipAddress(image),
         .bytes = image->layout.bytes, .pitch = mip->pitch, .width = mip->width, .height = mip->height,
-        .format = GM206_A8B8G8R8};
+        .format = image->layout.format == GM206_DEPTH16 ? GM206_Z16_UNORM : GM206_A8B8G8R8};
 }
 
 static LONG alignRtgImageForDrawing(struct Gm206Binding* binding, struct Gm206RtgResource* resource)
@@ -6719,17 +6756,19 @@ static LONG prepareRtgTarget(struct Gm206Binding* binding, const struct RTG3DTar
         *surface = binding->drawable;
         return RTG3D_OK;
     }
-    if (target->colorCount != 1 || target->depthStencil || !target->colors) {
+    BOOL depth = target->depthStencil != 0;
+    if (depth ? target->colorCount != 0 : target->colorCount != 1 || !target->colors) {
         return RTG3D_UNSUPPORTED;
     }
 
-    struct Gm206RtgResource* resource = findRtgResource(binding, target->colors[0]);
+    RTG3DHandle handle = depth ? target->depthStencil : target->colors[0];
+    struct Gm206RtgResource* resource = findRtgResource(binding, handle);
     if (!resource || !resource->image) {
         return RTG3D_INVALID;
     }
     const struct Gm206MipLevel* mip = &resource->image->layout.levels[0];
     if (resource->image->faces != 1 || resource->image->layout.count != 1 ||
-        resource->image->layout.format != GM206_RGBA8 || mip->width > 2048 || mip->height > 4096) {
+        resource->image->layout.format != (depth ? GM206_DEPTH16 : GM206_RGBA8) || mip->width > 2048 || mip->height > 4096) {
         return RTG3D_UNSUPPORTED;
     }
     if (resource->image->address & 4095) {
@@ -6750,7 +6789,7 @@ static void recordRtgTargetWrite(struct Gm206RtgResource* resource)
     resource->image->uploaded[0] |= 1;
 }
 
-static LONG readColorPlane(struct Gm206Binding* binding, const struct Gm206Surface* surface,
+static LONG readRtgPlane(struct Gm206Binding* binding, const struct Gm206Surface* surface,
     const struct RTG3DTransfer* transfer, BOOL image);
 
 static void transferRows(struct ExecBase* SysBase, const UBYTE* source, UBYTE* dest,
@@ -6758,6 +6797,18 @@ static void transferRows(struct ExecBase* SysBase, const UBYTE* source, UBYTE* d
 {
     for (ULONG y = 0; y < rows; ++y) {
         CopyMem((APTR)(source + y * sourcePitch), dest + y * destPitch, bytes);
+    }
+}
+
+// Convert 68k depth words to little-endian Z16 without reading back from the PCI aperture.
+static void packDepth16(const struct RTG3DTransfer* transfer, UBYTE* dest, ULONG pitch)
+{
+    for (ULONG y = 0; y < transfer->height; ++y, dest += pitch) {
+        const UBYTE* source = (const UBYTE*)transfer->data + y * transfer->rowBytes;
+        for (ULONG x = 0; x < transfer->width; ++x) {
+            dest[2 * x] = source[4 * x + 3];
+            dest[2 * x + 1] = source[4 * x + 2];
+        }
     }
 }
 
@@ -6773,9 +6824,10 @@ static __attribute__((noinline)) LONG transferRtgImage(struct Gm206Binding* bind
     }
 
     const struct Gm206MipLevel* mip = &image->layout.levels[transfer->level];
-    BOOL compressed = image->layout.format != GM206_RGBA8;
+    BOOL depth = image->layout.format == GM206_DEPTH16;
+    BOOL compressed = image->layout.format >= GM206_DXT1_RGB;
     BOOL whole = transfer->width == mip->width && transfer->height == mip->height;
-    if (!transfer->data || !transfer->width || !transfer->height || (compressed && !whole) ||
+    if (!transfer->data || !transfer->width || !transfer->height || ((compressed || depth) && !whole) ||
         transfer->x >= mip->width || transfer->width > mip->width - transfer->x ||
         transfer->y >= mip->height || transfer->height > mip->height - transfer->y) {
         return RTG3D_INVALID;
@@ -6799,9 +6851,21 @@ static __attribute__((noinline)) LONG transferRtgImage(struct Gm206Binding* bind
         if (resource->gpuOwnsLevelZero) {
             struct Gm206Surface surface;
             describeRtgImage(image, &surface);
-            return readColorPlane(binding, &surface, transfer, TRUE);
+            return readRtgPlane(binding, &surface, transfer, TRUE);
         }
-        transferRows(SysBase, shadow + offset, transfer->data, pitch, transfer->rowBytes, bytes, rows);
+        if (depth) {
+            for (ULONG y = 0; y < rows; ++y) {
+                const UBYTE* source = shadow + y * pitch;
+                UBYTE* dest = (UBYTE*)transfer->data + y * transfer->rowBytes;
+                for (ULONG x = 0; x < mip->width; ++x) {
+                    dest[4 * x] = dest[4 * x + 1] = 0;
+                    dest[4 * x + 2] = source[2 * x + 1];
+                    dest[4 * x + 3] = source[2 * x];
+                }
+            }
+        } else {
+            transferRows(SysBase, shadow + offset, transfer->data, pitch, transfer->rowBytes, bytes, rows);
+        }
         return RTG3D_OK;
     }
 
@@ -6810,7 +6874,7 @@ static __attribute__((noinline)) LONG transferRtgImage(struct Gm206Binding* bind
         describeRtgImage(image, &surface);
         const struct RTG3DTransfer previous = {.size = sizeof(previous), .width = mip->width,
             .height = mip->height, .rowBytes = pitch, .byteCount = size, .data = shadow};
-        LONG status = readColorPlane(binding, &surface, &previous, TRUE);
+        LONG status = readRtgPlane(binding, &surface, &previous, TRUE);
         if (status != RTG3D_OK) {
             return status;
         }
@@ -6826,7 +6890,11 @@ static __attribute__((noinline)) LONG transferRtgImage(struct Gm206Binding* bind
     if (!whole) {
         CopyMem(shadow, stage, size);
     }
-    transferRows(SysBase, transfer->data, stage + offset, transfer->rowBytes, pitch, bytes, rows);
+    if (depth) {
+        packDepth16(transfer, stage, pitch);
+    } else {
+        transferRows(SysBase, transfer->data, stage + offset, transfer->rowBytes, pitch, bytes, rows);
+    }
 
     // The existing texture upload orders the replacement against prior draws.
     lockSynchronous(card);
@@ -6837,7 +6905,11 @@ static __attribute__((noinline)) LONG transferRtgImage(struct Gm206Binding* bind
         return RTG3D_DEVICE_LOST;
     }
 
-    transferRows(SysBase, transfer->data, shadow + offset, transfer->rowBytes, pitch, bytes, rows);
+    if (depth) {
+        packDepth16(transfer, shadow, pitch);
+    } else {
+        transferRows(SysBase, transfer->data, shadow + offset, transfer->rowBytes, pitch, bytes, rows);
+    }
     resource->gpuOwnsLevelZero = FALSE;
     return RTG3D_OK;
 }
@@ -6882,7 +6954,7 @@ static LONG uploadRtgResource(APTR context, const struct RTG3DTransfer* transfer
     return transferRtgResource(context, transfer, TRUE);
 }
 
-static LONG readColorPlane(struct Gm206Binding* binding, const struct Gm206Surface* drawable,
+static LONG readRtgPlane(struct Gm206Binding* binding, const struct Gm206Surface* drawable,
     const struct RTG3DTransfer* transfer, BOOL image)
 {
     const struct RTG3DRect rect = {transfer->x, transfer->y, transfer->width, transfer->height};
@@ -6903,7 +6975,7 @@ static LONG readColorPlane(struct Gm206Binding* binding, const struct Gm206Surfa
         return RTG3D_DEVICE_LOST;
     }
 
-    unsigned cpp = drawable->format == GM206_R5G6B5 ? 2 : 4;
+    unsigned cpp = drawable->format == GM206_R5G6B5 || drawable->format == GM206_Z16_UNORM ? 2 : 4;
     struct Gm206Surface linear = {.width = rect.width, .height = rect.height, .format = drawable->format};
     APTR storage = allocateBindingPlane(card, rect.width, rect.height, cpp,
         &linear.pitch, &linear.address, &linear.bytes);
@@ -6937,6 +7009,10 @@ static LONG readColorPlane(struct Gm206Binding* binding, const struct Gm206Surfa
                     output[1] = source[1];
                     output[2] = source[image ? 2 : 0];
                     output[3] = source[3];
+                } else if (drawable->format == GM206_Z16_UNORM) {
+                    output[0] = output[1] = 0;
+                    output[2] = source[1];
+                    output[3] = source[0];
                 } else {
                     unsigned pixel = (unsigned)source[1] << 8 | source[0];
                     unsigned red = (pixel >> 11) & 31;
@@ -6969,7 +7045,7 @@ static LONG readRtgResource(APTR context, const struct RTG3DTransfer* transfer)
 {
     if (transfer && transfer->size >= sizeof(*transfer) && transfer->resource == RTG3D_DEFAULT_DRAWABLE) {
         struct Gm206Binding* binding = context;
-        return readColorPlane(binding, &binding->drawable, transfer, FALSE);
+        return readRtgPlane(binding, &binding->drawable, transfer, FALSE);
     }
     return transferRtgResource(context, transfer, FALSE);
 }
@@ -7088,7 +7164,7 @@ static BOOL packRtgUniforms(struct Gm206Binding* binding, struct Gm206RtgProgram
         for (unsigned i = 0; i < counts[s]; ++i) {
             const struct RTG3DTextureBinding* sampler = units[samplerUnits[s][i]];
             struct Gm206RtgResource* resource = sampler ? findRtgResource(binding, sampler->image) : NULL;
-            if (!resource || !resource->image || resource == prepared->colorImage) {
+            if (!resource || !resource->image || resource == prepared->targetImage) {
                 return FALSE;
             }
 
@@ -7347,8 +7423,12 @@ static BOOL prepareRtgRaster(const struct RTG3DRasterState* raster, struct Gm206
         return FALSE;
     }
 
-    BOOL image = prepared->colorImage != NULL;
-    if (image && (raster->flags & (RTG3D_RASTER_DEPTH_TEST | RTG3D_RASTER_DEPTH_WRITE | RTG3D_RASTER_STENCIL))) {
+    BOOL image = prepared->targetImage != NULL;
+    BOOL depthOnly = prepared->plane->format == GM206_Z16_UNORM;
+    if (depthOnly && (raster->flags & RTG3D_RASTER_STENCIL)) {
+        return FALSE;
+    }
+    if (image && !depthOnly && (raster->flags & (RTG3D_RASTER_DEPTH_TEST | RTG3D_RASTER_DEPTH_WRITE | RTG3D_RASTER_STENCIL))) {
         return FALSE;
     }
 
@@ -7374,7 +7454,7 @@ static BOOL prepareRtgRaster(const struct RTG3DRasterState* raster, struct Gm206
 
     struct Gm206GrState* state = &prepared->raster;
     *state = (struct Gm206GrState){0};
-    state->channels = raster->colorWriteMask;
+    state->channels = depthOnly ? 0 : raster->colorWriteMask;
     if (raster->flags & RTG3D_RASTER_DEPTH_BIAS) {
         const struct RTG3DDepthBiasRaster* depth_bias = (const struct RTG3DDepthBiasRaster*)raster;
         state->polygon_offset = TRUE;
@@ -7432,9 +7512,9 @@ static LONG prepareRtgDraw(struct Gm206Binding* binding, const struct RTG3DDraw*
     }
 
     prepared->plane = &binding->drawable;
-    prepared->colorImage = NULL;
+    prepared->targetImage = NULL;
     if (draw->target) {
-        LONG status = prepareRtgTarget(binding, draw->target, &prepared->imagePlane, &prepared->colorImage, FALSE);
+        LONG status = prepareRtgTarget(binding, draw->target, &prepared->imagePlane, &prepared->targetImage, FALSE);
         if (status != RTG3D_OK) {
             return status;
         }
@@ -7447,7 +7527,9 @@ static LONG prepareRtgDraw(struct Gm206Binding* binding, const struct RTG3DDraw*
     if (!draw->count || !prepared->clip.width || !prepared->clip.height) {
         return RTG3D_OK;
     }
-    if (draw->raster->flags & (RTG3D_RASTER_DEPTH_TEST | RTG3D_RASTER_STENCIL)) {
+    if (prepared->plane->format == GM206_Z16_UNORM) {
+        bindDepthImage(&prepared->raster, prepared->plane);
+    } else if (draw->raster->flags & (RTG3D_RASTER_DEPTH_TEST | RTG3D_RASTER_STENCIL)) {
         if (!binding->depthStorage && !mayAllocate) {
             return RTG3D_UNSUPPORTED;
         }
@@ -7599,7 +7681,7 @@ static LONG submitRtgDraws(struct Gm206Binding* binding, const struct RTG3DComma
             const struct RTG3DClear* command = &commands[i].data.clear;
             struct Gm206RtgResource* image;
             status = appendRtgTargetClear(binding, &batch.push, command, &clearState, i != 0, &image);
-            if (status == RTG3D_OK && image && command->colorWriteMask) {
+            if (status == RTG3D_OK && image && (command->colorWriteMask || (command->mask & CLEAR_DEPTH))) {
                 written[writtenCount++] = image;
             }
             continue;
@@ -7611,11 +7693,11 @@ static LONG submitRtgDraws(struct Gm206Binding* binding, const struct RTG3DComma
         batch.vertex_layouts = prepared->layouts;
         batch.mip_images = prepared->images;
         batch.pendingImageWrites = prepared->pendingImageWrites;
-        if (((prepared->needsTextureBarrier || (prepared->colorImage && i)) && !appendRtgImageBarrier(&batch.push)) ||
+        if (((prepared->needsTextureBarrier || (prepared->targetImage && i)) && !appendRtgImageBarrier(&batch.push)) ||
             !appendProgram(card, &batch, prepared->plane, prepared->clip, &prepared->raster)) {
             status = RTG3D_UNSUPPORTED;
-        } else if (prepared->colorImage && prepared->raster.channels) {
-            written[writtenCount++] = prepared->colorImage;
+        } else if (prepared->targetImage && (prepared->raster.channels || prepared->raster.depth_write)) {
+            written[writtenCount++] = prepared->targetImage;
         }
     }
 

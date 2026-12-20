@@ -48,12 +48,15 @@ bool layoutGm206MipChain(unsigned format, unsigned width, unsigned height, unsig
         return false;
     }
 
-    if (format != GM206_RGBA8 && (format < GM206_DXT1_RGB || format > GM206_DXT5_RGBA)) {
+    if (format != GM206_RGBA8 && format != GM206_DEPTH16 && (format < GM206_DXT1_RGB || format > GM206_DXT5_RGBA)) {
         return false;
     }
 
-    bool compressed = format != GM206_RGBA8;
-    unsigned bytes = format == GM206_RGBA8 ? 4 : format <= GM206_DXT1_RGBA ? 8 : 16;
+    bool compressed = format >= GM206_DXT1_RGB;
+    unsigned bytes = format == GM206_DEPTH16 ? 2 : 4;
+    if (compressed) {
+        bytes = format <= GM206_DXT1_RGBA ? 8 : 16;
+    }
     layout->format = format;
     layout->count = levels;
     layout->bytes = 0;
@@ -87,7 +90,9 @@ bool describeGm206MipChain(unsigned format, const struct Gm206Texture* t, unsign
     }
 
     uint32_t components = 8; // A8B8G8R8
-    if (format == GM206_DXT1_RGB || format == GM206_DXT1_RGBA) {
+    if (format == GM206_DEPTH16) {
+        components = 0x3a;
+    } else if (format == GM206_DXT1_RGB || format == GM206_DXT1_RGBA) {
         components = 0x24;
     } else if (format == GM206_DXT3_RGBA) {
         components = 0x25;
@@ -95,6 +100,12 @@ bool describeGm206MipChain(unsigned format, const struct Gm206Texture* t, unsign
         components = 0x26;
     }
     initTexture(t, components, format == GM206_DXT1_RGB ? 7 : 5, descriptor);
+
+    if (format == GM206_DEPTH16) {
+        // GLES depth textures sample as luminance with opaque alpha.
+        descriptor->image[0] = (descriptor->image[0] & ((1u << 19) - 1)) |
+            (2u << 19) | (2u << 22) | (2u << 25) | (7u << 28);
+    }
 
     unsigned last = layout.count - 1;
     descriptor->image[2] = (3u << 21) | (uint32_t)(t->address >> 32);

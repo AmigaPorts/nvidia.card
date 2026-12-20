@@ -327,8 +327,29 @@ static void testTiled(void)
     assert(!encodeGm206ColorTransfer(&small, &mip, false, 0x1000, 7, packet, 256));
 }
 
+static void testDepthTarget(void)
+{
+    struct Gm206Surface plane = {0x32000, 2048, 128, 49, 13, GM206_Z16_UNORM};
+    struct Gm206GrState state = {.depth = plane.address, .depth_pitch = plane.pitch, .depth_bits = 16,
+        .clear_depth = true, .depth_value = 0x3f800000};
+    const uint32_t color[4] = {0};
+    struct Gm206Rect rect = {0, 0, plane.width, plane.height};
+    uint32_t words[256];
+    size_t n = encodeGm206TiledClear(&plane, rect, &state, color, 0x1000, 1, words, 256);
+
+    assert(n && findWord(words, n, 0, 0x121c, 0) && findWord(words, n, 0, 0x810, 0));
+    assert(findWord(words, n, 0, 0xfe8, 0x13) && findWord(words, n, 0, 0x1228, 64));
+    assert(findWord(words, n, 0, 0x19d0, 1));
+    state.channels = 1;
+    assert(!encodeGm206TiledClear(&plane, rect, &state, color, 0x1000, 1, words, 256));
+    state.channels = 0;
+    state.depth_pitch = 64;
+    assert(!encodeGm206TiledClear(&plane, rect, &state, color, 0x1000, 1, words, 256));
+}
+
 int main(void)
 {
+    testDepthTarget();
     struct Gm206Surface s = {UINT64_C(0x100100000), 4096, 128, 32, 32, GM206_A8R8G8B8};
     struct Gm206Rect r = {3, 5, 6, 9};
     uint32_t color[4] = {0x3f800000,0,0x3f800000,0x3f800000};

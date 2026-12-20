@@ -18,6 +18,7 @@ struct Gm206TextureDescriptor {
 bool describeGm206Texture(const struct Gm206Texture* texture, struct Gm206TextureDescriptor* descriptor);
 
 enum Gm206TextureFormat {
+    GM206_DEPTH16 = 0x81a5,
     GM206_RGBA8 = 0x8058,
     GM206_DXT1_RGB = 0x83f0,
     GM206_DXT1_RGBA = 0x83f1,

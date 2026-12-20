@@ -26,7 +26,7 @@ CPMDeclarePackage(pcie.library
 
 # Shared Picasso96 provider ABI
 CPMDeclarePackage(rtg3d.library
-  GIT_TAG d530b0a98eae9385dd47844614c1c63098a71448
+  GIT_TAG 7a82184151ef64d2c5af04d4f431f49b06a00847
   GITHUB_REPOSITORY AmigaPorts/rtg3d.library
   EXCLUDE_FROM_ALL YES
 )

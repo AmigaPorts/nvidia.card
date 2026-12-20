@@ -100,13 +100,19 @@ static uint32_t method(unsigned address, unsigned count)
     return 0x20000000u | (count << 16) | (address >> 2);
 }
 
+static unsigned surfaceBytes(enum Gm206PixelFormat format)
+{
+    return format == GM206_R5G6B5 || format == GM206_Z16_UNORM ? 2 : 4;
+}
+
 static bool validTarget(const struct Gm206Surface* s, struct Gm206Rect rect, uint64_t fence, uint32_t sequence)
 {
     const uint64_t limit = UINT64_C(1) << 40;
     if (!s || !sequence || !rect.width || !rect.height ||
-        (s->format != GM206_A8R8G8B8 && s->format != GM206_A8B8G8R8 && s->format != GM206_R5G6B5) ||
+        (s->format != GM206_A8R8G8B8 && s->format != GM206_A8B8G8R8 &&
+            s->format != GM206_R5G6B5 && s->format != GM206_Z16_UNORM) ||
         s->address >= limit || (s->pitch >> 28) ||
-        s->pitch < (unsigned)s->width * (s->format == GM206_R5G6B5 ? 2 : 4) ||
+        s->pitch < (unsigned)s->width * surfaceBytes(s->format) ||
         s->bytes > limit - s->address || (uint64_t)s->pitch * s->height > s->bytes ||
         (unsigned)rect.x + rect.width > s->width || (unsigned)rect.y + rect.height > s->height ||
         (fence & 3) || fence > limit - 4 || (fence < s->address + s->bytes && fence + 4 > s->address)) {
@@ -141,7 +147,7 @@ static bool validStencilFace(const struct Gm206StencilFace* face)
 static bool validState(const struct Gm206Surface* s, const struct Gm206GrState* state)
 {
     if (!state) {
-        return !((s->address | s->pitch) & 127);
+        return s->format != GM206_Z16_UNORM && !((s->address | s->pitch) & 127);
     }
     const uint64_t limit = UINT64_C(1) << 40;
     uint32_t rows = (s->height + 7u) & ~7u;
@@ -161,6 +167,10 @@ static bool validState(const struct Gm206Surface* s, const struct Gm206GrState* 
     if (state->stencil_test && ((state->front_face != 0x900 && state->front_face != 0x901) ||
         !validStencilFace(&state->stencil[0]) || !validStencilFace(&state->stencil[1]))) {
         return false;
+    }
+    if (s->format == GM206_Z16_UNORM) {
+        return !state->channels && state->depth_bits == 16 && state->depth == s->address &&
+            state->depth_pitch == s->pitch;
     }
     if (!state->depth) {
         return !state->clear_depth && !state->depth_func;
@@ -191,20 +201,21 @@ static size_t renderPacket(uint32_t* out, size_t capacity, const uint32_t* head,
 static unsigned bindTarget(const struct Gm206Surface* s, const struct Gm206GrState* state, uint32_t* words)
 {
     bool depth = state && state->depth;
+    bool color = s->format != GM206_Z16_UNORM;
     unsigned rows = (s->height + 7u) & ~7u;
     // The width register specifies the row stride in bytes for pitch layout
     // and in elements for block layout. The clip still uses the visible width.
     unsigned width = s->pitch;
     if (state) {
-        width /= s->format == GM206_R5G6B5 ? 2 : 4;
+        width /= surfaceBytes(s->format);
     }
 
     const uint32_t packet[] = {
         method(0, 1), 0xb197,
         method(0x0138, 1), 1, method(0x1558, 1), 1,
-        method(0x121c, 1), 1, method(0x1538, 1), depth,
+        method(0x121c, 1), color, method(0x1538, 1), depth,
         method(0x0800, 9), (uint32_t)(s->address >> 32), (uint32_t)s->address, width,
-        s->height, s->format, state ? 0u : 0x1000u, 1, state ? s->pitch * rows / 4 : 0, 0,
+        s->height, color ? s->format : 0, state ? 0u : 0x1000u, 1, state ? s->pitch * rows / 4 : 0, 0,
         method(0x19e0, 1), 0, // Color is allocated without compression tags.
         method(0x0ff4, 2), (uint32_t)s->width << 16, (uint32_t)s->height << 16,
     };
@@ -673,7 +684,7 @@ static size_t encodeColorTransfer(const struct Gm206Surface* linear, const struc
         return 0;
     }
 
-    unsigned cpp = linear->format == GM206_R5G6B5 ? 2 : 4;
+    unsigned cpp = surfaceBytes(linear->format);
     unsigned tiled_x = (unsigned)tiled_rect.x * cpp;
     unsigned rows = (tiled->height + 7u) & ~7u;
     if (tiled_x > UINT16_MAX || (uint64_t)rows * tiled->pitch > tiled->bytes) {
