@@ -3834,6 +3834,28 @@ static BOOL batchSamplers(struct Gm206Card* card, struct ProgramBatch* batch, co
     return *words != 0;
 }
 
+// A vertex can begin at any byte offset. Use word loads only when
+// both the first component and the row stride preserve alignment.
+typedef ULONG VertexWord __attribute__((may_alias, aligned(2)));
+
+static inline __attribute__((always_inline)) void copyVertexWords(ULONG* dst, const UBYTE* src,
+    ULONG rows, ULONG stride, unsigned width)
+{
+    for (ULONG row = 0; row < rows; ++row, dst += width) {
+        const VertexWord* in = (const VertexWord*)(src + row * stride);
+        dst[0] = __builtin_bswap32(in[0]);
+        if (width >= 2) {
+            dst[1] = __builtin_bswap32(in[1]);
+        }
+        if (width >= 3) {
+            dst[2] = __builtin_bswap32(in[2]);
+        }
+        if (width >= 4) {
+            dst[3] = __builtin_bswap32(in[3]);
+        }
+    }
+}
+
 static inline __attribute__((always_inline)) ULONG readVertexWord(const UBYTE* source)
 {
     ULONG value;
@@ -3851,6 +3873,33 @@ static inline __attribute__((always_inline)) UWORD readVertexHalf(const UBYTE* s
 static void copyVertexRows(ULONG* dst, const UBYTE* src, ULONG rows, ULONG stride,
     unsigned cpp, unsigned width, unsigned supplied, ULONG one)
 {
+    if (width == supplied && !(((uintptr_t)src | stride) & 1)) {
+        if (cpp == 4) {
+            switch (width) {
+                case 1:
+                    copyVertexWords(dst, src, rows, stride, 1);
+                    return;
+                case 2:
+                    copyVertexWords(dst, src, rows, stride, 2);
+                    return;
+                case 3:
+                    copyVertexWords(dst, src, rows, stride, 3);
+                    return;
+                case 4:
+                    copyVertexWords(dst, src, rows, stride, 4);
+                    return;
+            }
+        }
+
+        if (cpp == 1 && width == 4) {
+            // Four byte components retain their order on the GPU.
+            for (ULONG row = 0; row < rows; ++row) {
+                dst[row] = *(const VertexWord*)(src + row * stride);
+            }
+            return;
+        }
+    }
+
     if (cpp == 4 && width == 2 && supplied == 2) {
         for (ULONG row = 0; row < rows; ++row, dst += 2) {
             const UBYTE* in = src + row * stride;
