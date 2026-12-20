@@ -289,16 +289,16 @@ static ULONG colorPen(unsigned row, RGBFTYPE format)
     return row & 16 ? (color & 0xffffff00) | ((row & 2) ? 127 : 0) : color;
 }
 
-enum DrawingTest { RECTANGLE, TEMPLATE, PATTERN, INVERT, DRAWING_TESTS };
+enum DrawingTest { RECTANGLE, TEMPLATE, PATTERN, INVERT, COPY_RECT, DRAWING_TESTS };
 
 // Use the same board and pens for both passes. Only the callbacks differ.
 static BOOL compare2D(struct BoardInfo* board, RGBFTYPE format, enum DrawingTest test, BOOL color)
 {
     enum { WIDTH = 256, HEIGHT = 256, GUARD = 512 };
-    static const char* const names[] = {"FillRect", "BlitTemplate", "BlitPattern", "InvertRect"};
+    static const char* const names[] = {"FillRect", "BlitTemplate", "BlitPattern", "InvertRect", "BlitRect"};
     static UWORD tile[] = {0xaaaa, 0x5555, 0x8888, 0x2222};
     static UBYTE source[8][32];
-    unsigned pitch = WIDTH * (format == RGBFB_R5G6B5PC ? 2 : 4);
+    unsigned pitch = WIDTH * (format == RGBFB_CLUT ? 1 : format == RGBFB_R5G6B5PC ? 2 : 4);
     unsigned size = HEIGHT * pitch;
     unsigned span = size + 2 * GUARD;
     UBYTE* storage = board->AllocCardMem(board, 2 * span, FALSE, FALSE, 0, NULL, RGBFB_NONE);
@@ -319,6 +319,10 @@ static BOOL compare2D(struct BoardInfo* board, RGBFTYPE format, enum DrawingTest
         for (unsigned row = 0; row < 32; ++row) {
             ULONG pen = color ? colorPen(row, format) : grayPen((row << 3) | (row >> 2), format);
             ULONG background = color ? colorPen(row + 6, format) : grayPen(128, format);
+            if (format == RGBFB_CLUT) {
+                pen = color ? 255 - row * 7 : row * 8;
+                background = 128;
+            }
             WORD x = color ? 3 + (row & 7) : 3;
             WORD width = color ? 224 + (row & 15) : 240;
             if (test == TEMPLATE) {
@@ -341,6 +345,10 @@ static BOOL compare2D(struct BoardInfo* board, RGBFTYPE format, enum DrawingTest
                     invert(board, &ri, 7, row * 8, 222, 8, 255, format);
                 }
             }
+        }
+        if (test == COPY_RECT) {
+            __typeof__(board->BlitRect) copy = pass ? board->BlitRect : board->BlitRectDefault;
+            copy(board, &ri, 3, 5, 11, 13, 233, 239, 255, format);
         }
         board->WaitBlitter(board);
     }
@@ -370,9 +378,11 @@ static BOOL compare2D(struct BoardInfo* board, RGBFTYPE format, enum DrawingTest
     }
 
     const BOOL hooked[] = {board->FillRect != board->FillRectDefault, board->BlitTemplate != board->BlitTemplateDefault,
-        board->BlitPattern != board->BlitPatternDefault, board->InvertRect != board->InvertRectDefault};
-    printf("%s %s %s (%s): ", format == RGBFB_R5G6B5PC ? "RGB565PC" : "BGRA32",
-        color ? "color" : "gray", names[test], hooked[test] ? "card" : "P96 default");
+        board->BlitPattern != board->BlitPatternDefault, board->InvertRect != board->InvertRectDefault,
+        board->BlitRect != board->BlitRectDefault};
+    const char* name = format == RGBFB_CLUT ? "CLUT8" : format == RGBFB_R5G6B5PC ? "RGB565PC" : "BGRA32";
+    const char* pens = format == RGBFB_CLUT ? (color ? "descending" : "ascending") : (color ? "color" : "gray");
+    printf("%s %s %s (%s): ", name, pens, names[test], hooked[test] ? "card" : "P96 default");
     if (first < size) {
         printf("row %u byte %u expected %02x got %02x, ", first / pitch, first % pitch, reference[first], actual[first]);
     }
@@ -414,10 +424,19 @@ static BOOL check2D(void)
 
     printf("nvidia.card %u.%u offscreen comparison with Picasso96 defaults\n",
         NvidiaBase->lib_Version, NvidiaBase->lib_Revision);
-    const RGBFTYPE formats[] = {RGBFB_R5G6B5PC, RGBFB_B8G8R8A8};
+    const RGBFTYPE formats[] = {RGBFB_R5G6B5PC, RGBFB_B8G8R8A8, RGBFB_CLUT};
     BOOL ok = TRUE;
-    for (unsigned i = 0; i < 2; ++i) {
+    for (unsigned i = 0; i < sizeof(formats) / sizeof(formats[0]); ++i) {
+        if (!(board->RGBFormats & (1UL << formats[i]))) {
+            continue;
+        }
         for (enum DrawingTest test = RECTANGLE; test < DRAWING_TESTS; ++test) {
+            if (test == COPY_RECT && (!board->BlitRect || !board->BlitRectDefault)) {
+                continue;
+            }
+            if (formats[i] == RGBFB_CLUT && test != RECTANGLE && test != COPY_RECT) {
+                continue;
+            }
             if (!compare2D(board, formats[i], test, FALSE)) {
                 ok = FALSE;
             }
@@ -730,7 +749,8 @@ static BOOL check3D(BPTR file, BOOL gm206)
         ULONG format = P96Base ? p96GetBitMapAttr(bitmap, P96BMA_RGBFORMAT) : 0;
         UnlockPubScreen(NULL, screen);
 
-        const char* name = format == RGBFB_R5G6B5PC ? "RGB565PC" : format == RGBFB_B8G8R8A8 ? "BGRA32" : "other";
+        const char* name = format == RGBFB_R5G6B5PC ? "RGB565PC" : format == RGBFB_B8G8R8A8 ? "BGRA32" :
+            format == RGBFB_CLUT ? "CLUT8" : "other";
         ok = FPrintf(file, (CONST_STRPTR)"Public screen mode   %08lx   %lux%lux%lu\n", mode, width, height, depth) >= 0;
         if (ok && P96Base) {
             ok = FPrintf(file, (CONST_STRPTR)"P96 pixel format     %s (%lu)\n", (ULONG)name, format) >= 0;

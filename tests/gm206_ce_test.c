@@ -103,7 +103,7 @@ static void consume(struct Gpu* gpu, unsigned put)
     unsigned sequence = cmd[5];
     if (cmd[6] == 0x200281c1) {
         assert(words == 18 && cmd[9] == 0x20068102);
-        assert(cmd[8] == 0x10005 || cmd[8] == 0x30005);
+        assert(cmd[8] == 5 || cmd[8] == 0x10005 || cmd[8] == 0x30005);
         assert(cmd[16] == 0x200180c0 && cmd[17] == 0x78e);
         unsigned cpp = ((cmd[8] >> 16) & 3) + 1;
         uint64_t dst = address(cmd + 10);
@@ -315,9 +315,9 @@ int main(void)
     free(reference);
     assert(gpu.launches == 542); // Six CE transfers per three-chunk scroll.
     assert(verifyGm206CeFill(&ce));
-    for (unsigned cpp = 2; cpp <= 4; cpp += 2) {
+    for (unsigned cpp = 1; cpp <= 4; cpp *= 2) {
         struct Gm206Surface colored = {PIXELS, drawable.size, 80, 19, 31,
-            cpp == 2 ? GM206_R5G6B5 : GM206_A8R8G8B8};
+            cpp == 1 ? GM206_I8 : cpp == 2 ? GM206_R5G6B5 : GM206_A8R8G8B8};
         uint32_t pen = cpp == 2 ? 0x4ac3 : 0x839d45e1;
         memset(pixels, 0x17, sizeof(before));
         assert(fillGm206Ce(&ce, &colored, (struct Gm206Rect){3, 5, 11, 12}, pen) == GM206_COMPLETED);
@@ -334,7 +334,19 @@ int main(void)
         colored.address = PRIVATE;
         assert(fillGm206Ce(&ce, &colored, (struct Gm206Rect){0, 0, 1, 1}, pen) == GM206_NOT_SUBMITTED);
     }
-    assert(gpu.launches == 546);
+    assert(gpu.launches == 548);
+
+    // Non-word-aligned indexed spans must keep both row guards and
+    // preserve overlapping source bytes even when scrolling down.
+    struct Gm206Surface indexed = {PIXELS, drawable.size, 80, 63, 31, GM206_I8};
+    memcpy(pixels, before, sizeof(before));
+    memcpy(expected, before, sizeof(before));
+    for (unsigned y = 0; y < 24; ++y) {
+        memcpy(expected + (y + 3) * 80 + 7, before + (y + 2) * 80 + 1, 53);
+    }
+    assert(copyGm206Ce(&ce, &indexed, &indexed, (struct Gm206Rect){1, 2, 53, 24}, 7, 3) == GM206_COMPLETED);
+    assert(!memcmp(expected, pixels, sizeof(expected)));
+    assert(copyGm206Ce(&ce, &indexed, &surf, (struct Gm206Rect){1, 2, 8, 2}, 7, 3) == GM206_NOT_SUBMITTED);
     checkColumns(&gpu, &ce, 2, 11, 0, 64, 1); // Touching edges.
     checkColumns(&gpu, &ce, 18, 3, 0, 64, 1); // Right to left with a gap.
     checkColumns(&gpu, &ce, 11, 3, 0, 64, 2); // One shared column.

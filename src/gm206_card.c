@@ -1924,10 +1924,10 @@ static APTR allocateAbsolute(struct BoardInfo* board asm("a0"), ULONG size asm("
     return card->allocate_abs(board, (size + 511) & ~511UL, target);
 }
 
-static BOOL drawingSurface(struct Gm206Card* card, const struct RenderInfo* ri, RGBFTYPE format,
+static BOOL pixelSurface(struct Gm206Card* card, const struct RenderInfo* ri, RGBFTYPE format,
     WORD y, WORD height, struct Gm206Surface* surface)
 {
-    unsigned cpp = format == RGBFB_R5G6B5PC ? 2 : format == RGBFB_B8G8R8A8 ? 4 : 0;
+    unsigned cpp = displayBytes(format);
     if (!ri || !ri->Memory || !cpp || ri->BytesPerRow <= 0 || y < 0 || height <= 0) {
         return FALSE;
     }
@@ -1938,9 +1938,17 @@ static BOOL drawingSurface(struct Gm206Card* card, const struct RenderInfo* ri, 
     *surface = (struct Gm206Surface){
         .address = card->channel.pixels + offset, .bytes = card->board->MemorySize - offset,
         .pitch = ri->BytesPerRow, .width = ri->BytesPerRow / cpp, .height = (unsigned)y + height,
-        .format = cpp == 2 ? GM206_R5G6B5 : GM206_A8R8G8B8,
+        .format = cpp == 1 ? GM206_I8 : cpp == 2 ? GM206_R5G6B5 : GM206_A8R8G8B8,
     };
     return TRUE;
+}
+
+// Indexed pixels are byte transfers for the copy engine. Do not bind
+// them as direct-colour 902D or 3D surfaces.
+static BOOL drawingSurface(struct Gm206Card* card, const struct RenderInfo* ri, RGBFTYPE format,
+    WORD y, WORD height, struct Gm206Surface* surface)
+{
+    return format != RGBFB_CLUT && pixelSurface(card, ri, format, y, height, surface);
 }
 
 static BOOL finishDrawing(struct Gm206Card* card, enum Gm206Submit result)
@@ -2377,14 +2385,14 @@ static void fillRect(struct BoardInfo* board asm("a0"), struct RenderInfo* ri as
     struct Gm206Card* card = (APTR)board->CardData[0];
     struct Gm206Surface dst;
     BOOL filled = FALSE;
-    if (mask == 255 && x >= 0 && width > 0 && drawingSurface(card, ri, format, y, height, &dst)) {
+    if (mask == 255 && x >= 0 && width > 0 && pixelSurface(card, ri, format, y, height, &dst)) {
         struct ExecBase* SysBase = card->exec;
         const struct Gm206Rect rect = {x, y, width, height};
 
         ObtainSemaphore(&card->engine_lock);
         // Keep dependent P96 drawing on its existing queue until it drains.
         // An independent fill can still use the copy engine.
-        if (card->async.p96_pending && card->gr_ready && card->invert_ready) {
+        if (format != RGBFB_CLUT && card->async.p96_pending && card->gr_ready && card->invert_ready) {
             uint32_t packet[GM206_2D_FILL_WORDS + 7];
             if (encodeGm206Fill(&dst, rect, pen, packet, GM206_2D_FILL_WORDS)) {
                 filled = submitP96Graphics(card, packet, GM206_2D_FILL_WORDS, NULL) != GM206_NOT_SUBMITTED;
@@ -2557,8 +2565,8 @@ static BOOL copyPixels(struct Gm206Card* card, struct RenderInfo* source, struct
     WORD sx, WORD sy, WORD dx, WORD dy, WORD width, WORD height, RGBFTYPE format)
 {
     struct Gm206Surface src, dst;
-    if (sx < 0 || dx < 0 || width <= 0 || !drawingSurface(card, source, format, sy, height, &src) ||
-        !drawingSurface(card, destination, format, dy, height, &dst)) {
+    if (sx < 0 || dx < 0 || width <= 0 || !pixelSurface(card, source, format, sy, height, &src) ||
+        !pixelSurface(card, destination, format, dy, height, &dst)) {
         return FALSE;
     }
 
@@ -2567,7 +2575,7 @@ static BOOL copyPixels(struct Gm206Card* card, struct RenderInfo* source, struct
     enum Gm206Submit result = GM206_NOT_SUBMITTED;
 
     ObtainSemaphore(&card->engine_lock);
-    if (card->async.p96_pending && card->gr_ready && card->overlap_ready) {
+    if (format != RGBFB_CLUT && card->async.p96_pending && card->gr_ready && card->overlap_ready) {
         uint32_t packet[GM206_2D_COPY_WORDS + 7];
         if (encodeGm206Copy(&src, &dst, rect, dx, dy, packet, GM206_2D_COPY_WORDS)) {
             result = submitP96Graphics(card, packet, GM206_2D_COPY_WORDS, NULL);
@@ -2578,8 +2586,8 @@ static BOOL copyPixels(struct Gm206Card* card, struct RenderInfo* source, struct
     }
     if (result == GM206_NOT_SUBMITTED && card->ce_ready) {
         // For small copies the shorter CE submission costs less than switching to 902D.
-        ULONG transfer_bytes = (ULONG)width * height * (format == RGBFB_R5G6B5PC ? 2 : 4);
-        if (card->gr_ready && card->overlap_ready && transfer_bytes >= 64 * 1024) {
+        ULONG transfer_bytes = (ULONG)width * height * displayBytes(format);
+        if (format != RGBFB_CLUT && card->gr_ready && card->overlap_ready && transfer_bytes >= 64 * 1024) {
             result = copyOverlappingViews(card, &src, &dst, rect, dx, dy);
         }
         if (result == GM206_NOT_SUBMITTED) {

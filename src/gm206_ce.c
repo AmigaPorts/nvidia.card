@@ -141,6 +141,20 @@ static bool overlaps(struct Span a, struct Span b)
     return a.start < b.end && b.start < a.end;
 }
 
+static unsigned pixelBytes(enum Gm206PixelFormat format)
+{
+    switch (format) {
+        case GM206_I8:
+            return 1;
+        case GM206_R5G6B5:
+            return 2;
+        case GM206_A8R8G8B8:
+            return 4;
+        default:
+            return 0;
+    }
+}
+
 static bool pixels(const struct Gm206Surface* surface, unsigned x, unsigned y, unsigned w,
     unsigned h, unsigned cpp, struct Span* span)
 {
@@ -166,13 +180,12 @@ size_t encodeGm206CeCopy(const struct Gm206Surface* src, const struct Gm206Surfa
 {
     const uint64_t limit = UINT64_C(1) << 40;
     if (!words || !sequence || !src || !dst || src->format != dst->format ||
-        (src->format != GM206_R5G6B5 && src->format != GM206_A8R8G8B8) ||
         (fence & 3) || fence > limit - 4) {
         return 0;
     }
-    unsigned cpp = src->format == GM206_R5G6B5 ? 2 : 4;
+    unsigned cpp = pixelBytes(src->format);
     struct Span from, to, completion = {fence, fence + 4};
-    if (!pixels(src, rect.x, rect.y, rect.width, rect.height, cpp, &from) ||
+    if (!cpp || !pixels(src, rect.x, rect.y, rect.width, rect.height, cpp, &from) ||
         !pixels(dst, x, y, rect.width, rect.height, cpp, &to) || overlaps(from, completion) ||
         overlaps(to, completion)) {
         return 0;
@@ -456,10 +469,10 @@ static enum Gm206Submit issueCopy(struct Gm206Ce* ce, const struct Gm206Surface*
 static enum Gm206Submit issueFill(struct Gm206Ce* ce, const struct Gm206Surface* dst,
     struct Gm206Rect rect, uint32_t pen, bool defer)
 {
-    if (!dst || (dst->format != GM206_R5G6B5 && dst->format != GM206_A8R8G8B8)) {
+    unsigned cpp = dst ? pixelBytes(dst->format) : 0;
+    if (!cpp) {
         return GM206_NOT_SUBMITTED;
     }
-    unsigned cpp = dst->format == GM206_R5G6B5 ? 2 : 4;
     struct Span area;
     if (!pixels(dst, rect.x, rect.y, rect.width, rect.height, cpp, &area) ||
         ((area.start | dst->pitch) & (cpp - 1))) {
@@ -477,7 +490,7 @@ static enum Gm206Submit issueFill(struct Gm206Ce* ce, const struct Gm206Surface*
     *p++ = (uint32_t)fence;
     *p++ = seq;
     *p++ = method(0x0704, 2);
-    *p++ = cpp == 2 ? __builtin_bswap16((uint16_t)pen) : __builtin_bswap32(pen);
+    *p++ = cpp == 1 ? (uint8_t)pen : cpp == 2 ? __builtin_bswap16((uint16_t)pen) : __builtin_bswap32(pen);
     *p++ = ((cpp - 1) << 16) | 5; // One component per pixel, sourced entirely from CONST_B.
     *p++ = method(0x0408, 6);
     *p++ = area.start >> 32;
@@ -534,10 +547,10 @@ bool verifyGm206CeFill(struct Gm206Ce* ce)
     }
     struct Gm206Memory* mem = &ce->queue.fifo->memory;
     const unsigned base = ce->scratch;
-    for (unsigned cpp = 2; cpp <= 4; cpp += 2) {
+    for (unsigned cpp = 1; cpp <= 4; cpp *= 2) {
         unsigned pitch = 8 * cpp;
         struct Gm206Surface dst = {base, 3 * pitch, pitch, 8, 3,
-            cpp == 2 ? GM206_R5G6B5 : GM206_A8R8G8B8};
+            cpp == 1 ? GM206_I8 : cpp == 2 ? GM206_R5G6B5 : GM206_A8R8G8B8};
         const uint32_t sentinel = 0x6da37b91;
         for (unsigned offset = 0; offset < dst.bytes; offset += 4) {
             mem->write32(mem->bar1.context, base + offset, sentinel);
