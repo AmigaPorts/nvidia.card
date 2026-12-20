@@ -241,6 +241,14 @@ static bool calibrationFields(const struct RomLayout* layout, const uint8_t* bit
     return found == 3;
 }
 
+// BIT P VMAP 2.0 limits are signed 22-bit microvolt fields. Only positive
+// absolute limits and zero linked adjustments are supported here.
+// See nvdriver vbios_voltage_map.rs at e4159100d714 (MIT, COPYING.MIT).
+static uint32_t voltageField(const uint8_t* value)
+{
+    return read32(value) & 0x3fffff;
+}
+
 // Clock-step and voltage-map layout from Nouveau bios/{cstep,vmap}.c
 // (MIT, see COPYING.MIT). Require an exact, unambiguous GPC2 frequency.
 static struct Gm206VoltageCurve voltageCurve(const uint8_t* steps, unsigned count,
@@ -263,12 +271,12 @@ static struct Gm206VoltageCurve voltageCurve(const uint8_t* steps, unsigned coun
     }
     const uint8_t* row = map + map[1] + map[2] * index;
     struct Gm206VoltageCurve curve = {
-        .minimum_uv = read32(row + 2), .maximum_uv = read32(row + 6),
+        .minimum_uv = voltageField(row + 2), .maximum_uv = voltageField(row + 6),
         .constant = (int32_t)read32(row + 10), .linear = (int32_t)read32(row + 14),
         .quadratic = (int32_t)read32(row + 18)
     };
-    if (row[0] != 0 || !curve.minimum_uv || curve.maximum_uv < curve.minimum_uv ||
-        curve.maximum_uv > INT32_MAX) {
+    if ((row[0] & 0x1f) != 0 || !curve.minimum_uv || curve.maximum_uv < curve.minimum_uv ||
+        (curve.maximum_uv & 0x200000)) {
         return unavailable;
     }
 
@@ -279,7 +287,7 @@ static struct Gm206VoltageCurve voltageCurve(const uint8_t* steps, unsigned coun
             return unavailable;
         }
         row = map + map[1] + map[2] * row[1];
-        if (row[0] > 1 || read32(row + 2) || read32(row + 6)) {
+        if ((row[0] & 0x1f) > 1 || voltageField(row + 2) || voltageField(row + 6)) {
             return unavailable;
         }
     }

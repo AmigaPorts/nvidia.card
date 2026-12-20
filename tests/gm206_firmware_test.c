@@ -272,6 +272,18 @@ static void checkVoltageMap(void)
     assert(result.version == 1 && result.rated.minimum_uv == 900000 && result.boost.maximum_uv == 1100000);
     assert(result.rated.constant == 14000000 && result.rated.linear == -4200 && result.rated.quadratic == 11000);
 
+    // VMAP mode and signed voltage fields can carry unrelated high bits.
+    rated[0] = 0xe0;
+    put32(rated + 2, 0x80000000u | 900000);
+    put32(rated + 6, 0x40000000u | 1050000);
+    put32(adjustment + 6, 0x00400000);
+    assert(readGm206VoltageMap(rom, sizeof(rom), &limits, &result));
+    assert(result.rated.minimum_uv == 900000 && result.rated.maximum_uv == 1050000);
+    assert(result.boost.maximum_uv == 1100000);
+    put32(rated + 6, 0x003fffff);
+    assert(readGm206VoltageMap(rom, sizeof(rom), &limits, &result) && !result.rated.maximum_uv);
+    put32(rated + 6, 1050000);
+
     // Nonzero thermal adjustments, loops and invalid indices invalidate
     // only the clock using the affected chain.
     put32(adjustment + 6, 12500);
