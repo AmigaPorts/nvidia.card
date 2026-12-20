@@ -15,6 +15,7 @@ struct Gm206Output {
     const uint8_t* rom;
     unsigned rom_size, head;
     uint64_t lut_offset;
+    uint32_t palette_offset;
     struct Gm206Hdmi port;
     struct Gm206Audio audio;
     struct Gm206PadBinding binding;
@@ -27,6 +28,8 @@ struct Gm206Output {
     bool attached, visible, powered;
 };
 
+// The palette is 256 packed RGB triplets in Picasso96 index order.
+bool setGm206Palette(struct Gm206Output* output, const uint8_t rgb[256 * 3]);
 bool writeGm206LinearLut(volatile uint8_t* dst, unsigned bytes);
 // Number of matching entries before the first differing RGB triplet, or -1 if unavailable.
 int checkGm206LinearLut(const struct Gm206Output* output, uint16_t rgb[3]);

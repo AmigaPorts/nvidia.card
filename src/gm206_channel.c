@@ -115,7 +115,7 @@ bool findGm206VramRange(const struct Gm206HdmiIo* io, struct Gm206VramRange owne
     } else {
         *range = alignedRange(start, end);
     }
-    return range->size >= 2 * INSTANCE_ALIGN + 2 * RING_BYTES;
+    return range->size >= 2 * INSTANCE_ALIGN + GM206_HEAD_BYTES + 4096;
 }
 
 static void writeWords(const struct Gm206Channel* channel, uint32_t offset, const uint8_t* data, unsigned size)
@@ -152,8 +152,8 @@ bool openGm206Channel(struct Gm206Channel* channel, const struct Gm206HdmiIo* io
     core.instance = range.start;
     core.push = core.instance + INSTANCE_ALIGN;
     core.dma_base = core.push + INSTANCE_ALIGN;
-    core.pixels = core.dma_base + RING_BYTES;
-    core.pixel_bytes = range.size - 2 * INSTANCE_ALIGN - RING_BYTES;
+    core.pixels = core.dma_base + GM206_HEAD_BYTES;
+    core.pixel_bytes = range.size - 2 * INSTANCE_ALIGN - GM206_HEAD_BYTES;
     core.saved_push = readReg(io, PUSH_BUFFER);
     core.saved_limit = readReg(io, PUSH_LIMIT);
     core.saved_fetch = readReg(io, PUSH_FETCH);

@@ -21,9 +21,11 @@ struct Gm206Channel {
     bool owned, failed;
 };
 
+// Reserve the notifier and LUTs before the first displayable pixel.
+#define GM206_HEAD_BYTES 8192u
+
 // The exclusive PCI owner supplies idle display hardware and a normal VRAM
 // region free of all its other live allocations. BAR1 must map VRAM from 0.
-// The first DMA page holds the notifier at 0 and may hold a display LUT at 512.
 // pixels is the physical BAR1 offset for P96. Scanout addresses are relative
 // to dma_base. instance_image is temporary (GM206_DISPLAY_INSTANCE_BYTES).
 bool openGm206Channel(struct Gm206Channel* channel, const struct Gm206HdmiIo* io,

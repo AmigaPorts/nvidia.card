@@ -119,6 +119,16 @@ static void lutMethods(uint8_t** p, const struct Gm206Output* output, bool enabl
     headMethod(p, head, 0x45c, enabled ? GM206_SCANOUT_HANDLE : 0);
 }
 
+// NV957D uses the base LUT for indexed scanout. Leave the linear output
+// LUT in place for every format, including direct-colour screens.
+static void paletteMethods(uint8_t** p, unsigned head, uint32_t offset)
+{
+    headMethod(p, head, 0x440, offset ? 0x87000000 : 0);
+    if (offset) {
+        headMethod(p, head, 0x444, offset >> 8);
+    }
+}
+
 static bool validMemory(const struct Gm206Output* output, const struct Gm206Surface* surface)
 {
     const struct Gm206Channel* ch = output->ch;
@@ -139,6 +149,47 @@ static bool submit(struct Gm206Output* output, const uint8_t* commands, unsigned
         output->head, output->attached ? &output->armed : NULL, pending);
 }
 
+bool setGm206Palette(struct Gm206Output* output, const uint8_t rgb[256 * 3])
+{
+    if (!output || !rgb || !output->ch) {
+        return false;
+    }
+
+    struct Gm206Channel* ch = output->ch;
+    // Alternate aligned tables. An UPDATE must finish before the previously
+    // selected table can be reused, even during palette cycling.
+    enum { FIRST = 3072, SECOND = 5632 };
+    _Static_assert(SECOND + GM206_LINEAR_LUT_BYTES <= GM206_HEAD_BYTES, "palette storage");
+    if (!ch->owned || ch->failed || !ch->write_vram || ch->pixels > ch->bar1.size ||
+        ch->dma_base > ch->pixels || ch->pixels - ch->dma_base < GM206_HEAD_BYTES ||
+        output->lut_offset > FIRST - GM206_LINEAR_LUT_BYTES) {
+        return false;
+    }
+
+    uint32_t offset = output->palette_offset == FIRST ? SECOND : FIRST;
+    uint32_t address = ch->dma_base + offset;
+    for (unsigned i = 0; i <= 256; ++i) {
+        const uint8_t* color = rgb + 3 * (i == 256 ? 255 : i);
+        uint32_t red = linearLevel(color[0]);
+        uint32_t green = linearLevel(color[1]);
+        ch->write_vram(ch->bar1.context, address, red | (green << 16));
+        ch->write_vram(ch->bar1.context, address + 4, linearLevel(color[2]));
+        address += 8;
+    }
+
+    if (output->attached && output->visible && output->surface.format == GM206_I8) {
+        uint8_t methods[2 * 8];
+        uint8_t* p = methods;
+        paletteMethods(&p, output->head, offset);
+        if (!submit(output, methods, sizeof(methods), &output->armed)) {
+            return false;
+        }
+    }
+
+    output->palette_offset = offset;
+    return true;
+}
+
 static bool sameTiming(const struct NvidiaMode* a, const struct NvidiaMode* b)
 {
     return a->width == b->width && a->height == b->height && a->htotal == b->htotal && a->vtotal == b->vtotal &&
@@ -150,7 +201,7 @@ static bool sameTiming(const struct NvidiaMode* a, const struct NvidiaMode* b)
 static bool updateScanout(struct Gm206Output* output, const struct Gm206Surface* surface,
     struct Gm206Rect viewport, bool visible)
 {
-    uint8_t methods[GM206_SURFACE_COMMAND_BYTES + 3 * 8];
+    uint8_t methods[GM206_SURFACE_COMMAND_BYTES + 5 * 8];
     uint8_t* p = methods;
     if (!encodeGm206Scanout(output->head, GM206_SCANOUT_HANDLE, surface, viewport, p, GM206_SURFACE_COMMAND_BYTES)) {
         return false;
@@ -160,6 +211,10 @@ static bool updateScanout(struct Gm206Output* output, const struct Gm206Surface*
         p += GM206_SURFACE_COMMAND_BYTES;
     } else if (output->visible) {
         headMethod(&p, output->head, 0x474, 0);
+    }
+    bool indexed = visible && surface->format == GM206_I8;
+    if (indexed != (output->visible && output->surface.format == GM206_I8)) {
+        paletteMethods(&p, output->head, indexed ? output->palette_offset : 0);
     }
     if (visible != output->visible) {
         lutMethods(&p, output, visible);
@@ -201,7 +256,8 @@ bool setGm206Output(struct Gm206Output* output, const struct NvidiaMode* mode,
     const struct Gm206Surface* surface, struct Gm206Rect viewport, bool visible)
 {
     if (!validOutput(output) || !mode || !surface || mode->width != viewport.width ||
-        mode->height != viewport.height || !validMemory(output, surface)) {
+        mode->height != viewport.height || !validMemory(output, surface) ||
+        (surface->format == GM206_I8 && !output->palette_offset)) {
         return false;
     }
     if (output->attached && sameTiming(&output->mode, mode)) {
@@ -227,7 +283,7 @@ bool setGm206Output(struct Gm206Output* output, const struct NvidiaMode* mode,
         return false;
     }
 
-    uint8_t methods[GM206_MODE_COMMAND_BYTES + GM206_SURFACE_COMMAND_BYTES + GM206_SOR_COMMAND_BYTES + 5 * 8];
+    uint8_t methods[GM206_MODE_COMMAND_BYTES + GM206_SURFACE_COMMAND_BYTES + GM206_SOR_COMMAND_BYTES + 7 * 8];
     uint8_t* p = methods;
     struct NvidiaMode resolved = *mode;
     resolved.pixel_clock_hz = pending.clock.hz;
@@ -242,6 +298,9 @@ bool setGm206Output(struct Gm206Output* output, const struct NvidiaMode* mode,
         p += GM206_SURFACE_COMMAND_BYTES;
     } else {
         headMethod(&p, output->head, 0x474, 0);
+    }
+    if (surface->format == GM206_I8 || output->surface.format == GM206_I8) {
+        paletteMethods(&p, output->head, visible && surface->format == GM206_I8 ? output->palette_offset : 0);
     }
     lutMethods(&p, output, visible);
     // At zero hue the chroma cosine gain is unity (1.0 in s1.10).
@@ -314,12 +373,15 @@ bool blankGm206Output(struct Gm206Output* output)
         return false;
     }
     if (output->attached) {
-        uint8_t methods[3 * 8 + GM206_SOR_COMMAND_BYTES];
+        uint8_t methods[4 * 8 + GM206_SOR_COMMAND_BYTES];
         uint8_t* p = methods;
         headMethod(&p, output->head, 0x474, 0);
+        if (output->surface.format == GM206_I8) {
+            paletteMethods(&p, output->head, 0);
+        }
         lutMethods(&p, output, false);
         if (!encodeGm206TmdsOutput(output->binding.sor, output->head, output->armed.target.link,
-                false, p, GM206_SOR_COMMAND_BYTES) || !submit(output, methods, sizeof(methods), NULL)) {
+                false, p, GM206_SOR_COMMAND_BYTES) || !submit(output, methods, p - methods + GM206_SOR_COMMAND_BYTES, NULL)) {
             return false;
         }
         output->attached = false;

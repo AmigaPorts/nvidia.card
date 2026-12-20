@@ -206,6 +206,8 @@ struct Gm206Card {
     struct SignalSemaphore display_lock;
     struct ShaderCache shaders;
     struct Message monitor_start;
+    struct Task* monitor;
+    volatile BOOL palette_pending;
     struct DosLibrary* monitor_dos;
     unsigned heads, hotplug_lines, initialized_ports;
     BOOL cold_start;
@@ -338,7 +340,7 @@ static void reserveEngines(struct Gm206Card* card, struct Gm206VramRange* displa
     // The WPR comes first because it has the strongest alignment.
     uint64_t first = display->start + display->size - bytes;
     first &= ~(uint64_t)(acr ? GM206_WPR_ALIGNMENT - 1 : 4095);
-    if (first < display->start + 2 * 65536 + 2 * 4096) {
+    if (first < display->start + 2 * 65536 + GM206_HEAD_BYTES + 4096) {
         return;
     }
     display->size = first - display->start;
@@ -935,7 +937,7 @@ static void prepareGraphics(struct Gm206Card* card, struct Gm206VramRange* displ
 
     if (ready) {
         uint32_t size = sizeGm206GrContext(&card->gr, gm206VmBigPageShift(&io->registers), *display);
-        if (size && display->size > (uint64_t)size + 2 * 65536 + 2 * 4096) {
+        if (size && display->size > (uint64_t)size + 2 * 65536 + GM206_HEAD_BYTES + 4096) {
             // Reserve FECS's requested image and the associated buffers
             // before the display DMA object or P96 can expose any of them.
             uint64_t start = (display->start + display->size - size) & ~UINT64_C(4095);
@@ -1666,11 +1668,25 @@ unsigned gm206ClockCount(const struct Gm206Card* card)
     return card->clock_count;
 }
 
+static unsigned displayBytes(RGBFTYPE format)
+{
+    switch (format) {
+        case RGBFB_CLUT:
+            return 1;
+        case RGBFB_R5G6B5PC:
+            return 2;
+        case RGBFB_B8G8R8A8:
+            return 4;
+        default:
+            return 0;
+    }
+}
+
 static LONG resolveClock(struct BoardInfo* board asm("a0"), struct ModeInfo* mode asm("a1"), ULONG hz asm("d0"),
     RGBFTYPE format asm("d7"))
 {
     struct Gm206Card* card = (APTR)board->CardData[0];
-    if (!mode || !hz || (format != RGBFB_R5G6B5PC && format != RGBFB_B8G8R8A8)) {
+    if (!mode || !hz || !displayBytes(format)) {
         return -1;
     }
     unsigned low = 0, high = card->clock_count - 1;
@@ -1701,7 +1717,7 @@ static ULONG getClock(struct BoardInfo* board asm("a0"), struct ModeInfo* mode a
 {
     (void)mode;
     struct Gm206Card* card = (APTR)board->CardData[0];
-    return index < card->clock_count && (format == RGBFB_R5G6B5PC || format == RGBFB_B8G8R8A8)
+    return index < card->clock_count && displayBytes(format)
         ? card->clocks[index].hz : 0;
 }
 
@@ -1724,7 +1740,7 @@ static void setGeometry(struct BoardInfo* board asm("a0"), struct ModeInfo* mode
 {
     struct Gm206Card* card = (APTR)board->CardData[0];
     if (!mode || !mode->Width || !mode->Height || !mode->PixelClock ||
-        (mode->Depth != 16 && mode->Depth != 32) ||
+        (mode->Depth != 8 && mode->Depth != 16 && mode->Depth != 32) ||
         (mode->Flags & ~(GMF_HPOLARITY | GMF_VPOLARITY | GMF_ALWAYSBORDER))) {
         return;
     }
@@ -1757,7 +1773,7 @@ static void setPanning(struct BoardInfo* board asm("a0"), UBYTE* memory asm("a1"
     waitBlitter(board);
     struct Gm206Card* card = (APTR)board->CardData[0];
     struct ModeInfo* mode = board->ModeInfo;
-    unsigned bytes = format == RGBFB_R5G6B5PC ? 2 : format == RGBFB_B8G8R8A8 ? 4 : 0;
+    unsigned bytes = displayBytes(format);
     ULONG offset = (ULONG)memory - (ULONG)board->MemoryBase;
     if (!mode || !bytes || x < 0 || y < 0 || mode->Depth != 8 * bytes ||
         (unsigned)x + mode->Width > width || offset >= board->MemorySize || (offset & 511)) {
@@ -1771,15 +1787,36 @@ static void setPanning(struct BoardInfo* board asm("a0"), UBYTE* memory asm("a1"
 
     struct ExecBase* SysBase = card->exec;
     ObtainSemaphore(&card->display_lock);
+    if (bytes == 1 && !card->output.palette_offset &&
+        !setGm206Palette(&card->output, (const UBYTE*)board->CLUT)) {
+        ReleaseSemaphore(&card->display_lock);
+        return;
+    }
     card->surface = (struct Gm206Surface){.address = card->channel.pixels - card->channel.dma_base + offset,
         .bytes = board->MemorySize - offset, .width = width, .height = rows, .pitch = pitch,
-        .format = bytes == 2 ? GM206_R5G6B5 : GM206_A8R8G8B8};
+        .format = bytes == 1 ? GM206_I8 : bytes == 2 ? GM206_R5G6B5 : GM206_A8R8G8B8};
     card->viewport = (struct Gm206Rect){.x = x, .y = y, .width = mode->Width, .height = mode->Height};
     if (updateDisplay(card)) {
         board->XOffset = x;
         board->YOffset = y;
     }
     ReleaseSemaphore(&card->display_lock);
+}
+
+static void setColors(struct BoardInfo* board asm("a0"), UWORD first asm("d0"), UWORD count asm("d1"))
+{
+    if (!count || first >= 256 || count > 256 - first) {
+        return;
+    }
+
+    struct Gm206Card* card = (APTR)board->CardData[0];
+    // Picasso96 can call once per pen, even for one LoadRGB32. Let the
+    // display process latch a complete palette without blocking the caller.
+    if (!card->palette_pending) {
+        struct ExecBase* SysBase = card->exec;
+        card->palette_pending = TRUE;
+        Signal(card->monitor, SIGBREAKF_CTRL_E);
+    }
 }
 
 static BOOL setDisplay(struct BoardInfo* board asm("a0"), BOOL enabled asm("d0"))
@@ -2660,6 +2697,55 @@ static BOOL sameMonitor(struct Gm206Card* card)
     return TRUE;
 }
 
+static void presentPalette(struct Gm206Card* card)
+{
+    struct ExecBase* SysBase = card->exec;
+    UBYTE rgb[256 * 3];
+
+    ObtainSemaphore(&card->display_lock);
+    // Allow new requests during the hardware update. Neither the source
+    // CLUT nor the active GPU table may be used as the staging buffer.
+    Disable();
+    card->palette_pending = FALSE;
+    CopyMem(card->board->CLUT, rgb, sizeof(rgb));
+    Enable();
+
+    setGm206Palette(&card->output, rgb);
+    ReleaseSemaphore(&card->display_lock);
+}
+
+// Use the board's open microsecond timer with a private reply port. Keep
+// the hotplug deadline independent of the number of palette changes.
+static void waitMonitor(struct Gm206Card* card, struct timerequest* timer)
+{
+    struct ExecBase* SysBase = card->exec;
+    struct IORequest* io = &timer->tr_node;
+    struct MsgPort* port = io->io_Message.mn_ReplyPort;
+    if (!port) {
+        struct DosLibrary* DOSBase = card->monitor_dos;
+        for (unsigned i = 0; i < 10; ++i) {
+            if (card->palette_pending) {
+                presentPalette(card);
+            }
+            Delay(1);
+        }
+        return;
+    }
+
+    io->io_Command = TR_ADDREQUEST;
+    timer->tr_time.tv_secs = 0;
+    timer->tr_time.tv_micro = 200000;
+    SendIO(io);
+    while (!CheckIO(io)) {
+        if (card->palette_pending) {
+            presentPalette(card);
+        } else {
+            Wait((1UL << port->mp_SigBit) | SIGBREAKF_CTRL_E);
+        }
+    }
+    WaitIO(io);
+}
+
 // This process lives with the initialized board. Picasso96 retains its
 // callbacks, so releaseGm206Cards refuses to expunge initialized instances.
 static void monitorProcess(void)
@@ -2669,14 +2755,16 @@ static void monitorProcess(void)
     WaitPort(&self->pr_MsgPort);
     struct Message* start = GetMsg(&self->pr_MsgPort);
     struct Gm206Card* card = (APTR)((UBYTE*)start - offsetof(struct Gm206Card, monitor_start));
-    struct DosLibrary* DOSBase = card->monitor_dos;
     struct Gm206Output* out = &card->output;
     unsigned state = hotplugState(card);
     unsigned ticks = 1;
     BOOL missed = FALSE;
 
+    struct timerequest timer = card->timer.request;
+    timer.tr_node.io_Message.mn_ReplyPort = CreateMsgPort();
+
     for (;;) {
-        Delay(10);
+        waitMonitor(card, &timer);
         unsigned now = hotplugState(card);
         if (now == state && --ticks) {
             continue;
@@ -2726,13 +2814,14 @@ static BOOL startMonitor(struct Gm206Card* card)
     }
 
     struct Process* task = CreateNewProcTags(NP_Entry, (ULONG)monitorProcess, NP_Name, (ULONG)"GTX 960 display",
-        NP_StackSize, 16384, NP_Priority, -1, NP_CopyVars, FALSE, NP_Input, 0, NP_Output, 0,
+        NP_StackSize, 16384, NP_Priority, 0, NP_CopyVars, FALSE, NP_Input, 0, NP_Output, 0,
         NP_CloseInput, FALSE, NP_CloseOutput, FALSE, TAG_DONE);
     if (!task) {
         CloseLibrary((APTR)DOSBase);
         return FALSE;
     }
 
+    card->monitor = &task->pr_Task;
     card->monitor_dos = DOSBase;
     card->monitor_start.mn_Length = sizeof(card->monitor_start);
     PutMsg(&task->pr_MsgPort, &card->monitor_start);
@@ -2764,6 +2853,7 @@ BOOL initGm206Card(struct Gm206Card* card)
         }
         CloseLibrary(rtg);
     }
+    board->SetColorArray = setColors;
     board->SetGC = setGeometry;
     board->SetPanning = setPanning;
     board->SetDisplay = setDisplay;

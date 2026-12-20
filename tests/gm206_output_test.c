@@ -250,6 +250,12 @@ static void syntheticRom(uint8_t* image)
     limits[13] = 63;
 }
 
+static void writePalette(void* context, uint32_t offset, uint32_t value)
+{
+    assert(offset >= 0x20000 && offset < 0x20000 + GM206_HEAD_BYTES && !(offset & 3));
+    ((uint32_t*)context)[(offset - 0x20000) / 4] = value;
+}
+
 static void exercise(const uint8_t* rom, unsigned size, struct Gm206Hdmi port, bool hdmi)
 {
     struct Mock mock = {.sor = 1, .control = 0x1000};
@@ -311,20 +317,49 @@ static void exercise(const uint8_t* rom, unsigned size, struct Gm206Hdmi port, b
     assert(setGm206Output(&out, &mode, &surface, viewport, true));
     assert(mock.method[0x4b0 / 4] == (1 << 16) && mock.seen[0x4b0 / 4]);
     assert(!mock.seen[0x220 / 4] && !mock.seen[0x450 / 4] && !mock.seen[0x448 / 4]);
+    uint32_t memory[GM206_HEAD_BYTES / 4] = {0};
+    uint8_t rgb[256 * 3] = {255, 0, 0};
+    rgb[3 * 255 + 2] = 255;
+    ch.write_vram = writePalette;
+    ch.bar1.context = memory;
+    ch.bar1.size = 0x20000 + GM206_HEAD_BYTES;
+    assert(!setGm206Palette(&out, rgb));
+    ch.pixels = ch.bar1.size;
+    surface.address = GM206_HEAD_BYTES;
+    surface.format = GM206_I8;
+    assert(!setGm206Output(&out, &mode, &surface, viewport, true));
+    assert(setGm206Palette(&out, rgb));
+    unsigned first = out.palette_offset;
+    assert(mock.submissions == 3 && first && !(first & 511));
+    assert(memory[first / 4] == 0x60009fff && memory[first / 4 + 1] == 0x6000);
+    assert(memory[first / 4 + 511] == 0x9fff && memory[first / 4 + 513] == 0x9fff);
+    assert(setGm206Output(&out, &mode, &surface, viewport, true));
+    assert(mock.method[0x440 / 4] == 0x87000000 && mock.method[0x444 / 4] == first >> 8);
+    assert(!mock.seen[0x448 / 4] && !mock.seen[0x220 / 4]);
+
+    rgb[1] = 255;
+    assert(setGm206Palette(&out, rgb));
+    assert(out.palette_offset != first && memory[out.palette_offset / 4] == 0x9fff9fff);
+    assert(memory[first / 4] == 0x60009fff && mock.method[0x444 / 4] == out.palette_offset >> 8);
+    assert(!mock.seen[0x474 / 4] && !mock.seen[0x220 / 4]);
+    surface.format = GM206_R5G6B5;
+    assert(setGm206Output(&out, &mode, &surface, viewport, true));
+    assert(mock.seen[0x440 / 4] && !mock.method[0x440 / 4]);
+
     assert(displayGm206Output(&out, false));
     assert(out.attached && !out.visible && !mock.disables && !mock.seen[0x220 / 4]);
     assert(blankGm206Output(&out));
     assert(!mock.lanes);
     assert(mock.armed && !mock.pending && !out.attached && !out.powered && mock.method[0x220 / 4] == 0);
-    assert(mock.submissions == 5 && mock.disables == 1 && out.binding.links == port.links);
+    assert(mock.submissions == 8 && mock.disables == 1 && out.binding.links == port.links);
     assert(!out.audio.present && !out.audio.enabled && mock.withdrawals == hdmi);
     assert(mock.publications == hdmi);
-    assert(blankGm206Output(&out) && mock.submissions == 5);
+    assert(blankGm206Output(&out) && mock.submissions == 8);
 
     mock.timeout = true;
     assert(!setGm206Output(&out, &mode, &surface, viewport, true));
-    assert(!out.attached && ch.failed && mock.submissions == 6);
-    assert(!setGm206Output(&out, &mode, &surface, viewport, true) && mock.submissions == 6);
+    assert(!out.attached && ch.failed && mock.submissions == 9);
+    assert(!setGm206Output(&out, &mode, &surface, viewport, true) && mock.submissions == 9);
 }
 
 int main(int argc, char** argv)

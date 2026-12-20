@@ -177,7 +177,7 @@ int main(void)
     d.wpr[3] = 0x1e00;
     assert(openChannel(&d, &ch, owned) && ch.owned && !ch.failed);
     assert(d.selector == 1 && ch.instance == 0x200000 && ch.push == 0x210000);
-    assert(ch.dma_base == 0x220000 && ch.pixels == 0x221000 && ch.pixel_bytes + ch.pixels == APERTURE);
+    assert(ch.dma_base == 0x220000 && ch.pixels == 0x222000 && ch.pixel_bytes + ch.pixels == APERTURE);
     assert(!openChannel(&d, &ch, owned));
     d.memory[(ch.dma_base + 512) / 4] = 0x1234abcd;
     for (unsigned i = 0; i < 250; i++) {

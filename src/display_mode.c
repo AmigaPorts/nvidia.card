@@ -115,6 +115,9 @@ bool encodeGm206Scanout(unsigned head, uint32_t dma_handle, const struct Gm206Su
 
     unsigned bytes;
     switch (surface->format) {
+        case GM206_I8:
+            bytes = 1;
+            break;
         case GM206_R5G6B5:
             bytes = 2;
             break;

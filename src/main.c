@@ -100,8 +100,12 @@ static BOOL findCard(struct BoardInfo* board asm("a0"), struct NvidiaBase* base 
     return findGm206Card(&base->gm206_boards, board, SysBase, PCIEBase);
 }
 
-static unsigned formatDepth(RGBFTYPE format)
+static unsigned formatDepth(const struct BoardInfo* board, RGBFTYPE format)
 {
+    if (format == RGBFB_CLUT && (board->RGBFormats & RGBFF_CLUT)) {
+        return 8;
+    }
+
     switch (format) {
         case RGBFB_R5G6B5PC:
             return 16;
@@ -115,10 +119,9 @@ static unsigned formatDepth(RGBFTYPE format)
 static UWORD calculatePitch(struct BoardInfo* board asm("a0"), UWORD width asm("d0"), UWORD height asm("d1"),
     struct ModeInfo* mode asm("a1"), RGBFTYPE format asm("d7"))
 {
-    (void)board;
     (void)height;
     (void)mode;
-    unsigned depth = formatDepth(format);
+    unsigned depth = formatDepth(board, format);
     ULONG pitch = ((ULONG)width * ((depth + 7) / 8) + 255) & ~255UL;
 
     return depth && pitch <= 0xff00 ? pitch : 0;
@@ -127,20 +130,19 @@ static UWORD calculatePitch(struct BoardInfo* board asm("a0"), UWORD width asm("
 static APTR calculateMemory(struct BoardInfo* board asm("a0"), APTR memory asm("a1"),
     struct RenderInfo* render asm("d0"), RGBFTYPE format asm("d7"))
 {
-    (void)board;
     (void)render;
-    return formatDepth(format) ? memory : NULL;
+    return formatDepth(board, format) ? memory : NULL;
 }
 
 static ULONG compatibleFormats(struct BoardInfo* board asm("a0"), RGBFTYPE format asm("d7"))
 {
-    return formatDepth(format) ? board->RGBFormats : 0;
+    return formatDepth(board, format) ? board->RGBFormats : 0;
 }
 
 static void setDAC(struct BoardInfo* board asm("a0"), UWORD region asm("d0"), RGBFTYPE format asm("d7"))
 {
     (void)region;
-    if (formatDepth(format)) {
+    if (formatDepth(board, format)) {
         board->RGBFormat = format;
     }
 }
@@ -161,7 +163,7 @@ static void setPanning(struct BoardInfo* board asm("a0"), UBYTE* memory asm("a1"
     // Height in D3 is available only in recent rtg.library versions.
     (void)height;
     struct ModeInfo* mode = board->ModeInfo;
-    unsigned bytes = formatDepth(format) / 8;
+    unsigned bytes = formatDepth(board, format) / 8;
     ULONG pitch = calculatePitch(board, width, 0, NULL, format);
     ULONG offset = (ULONG)memory - (ULONG)board->MemoryBase;
 
@@ -201,7 +203,7 @@ static LONG resolveClock(struct BoardInfo* board asm("a0"), struct ModeInfo* mod
     RGBFTYPE format asm("d7"))
 {
     struct G84Card* card = (APTR)board->CardData[0];
-    if (!card || !card->clock_count || !mode || !requested || !formatDepth(format)) {
+    if (!card || !card->clock_count || !mode || !requested || !formatDepth(board, format)) {
         return -1;
     }
     unsigned best = 0;
@@ -223,7 +225,7 @@ static ULONG getClock(struct BoardInfo* board asm("a0"), struct ModeInfo* mode a
 {
     struct G84Card* card = (APTR)board->CardData[0];
     (void)mode;
-    return card && formatDepth(format) && index < card->clock_count ? card->clocks[index].hz : 0;
+    return card && formatDepth(board, format) && index < card->clock_count ? card->clocks[index].hz : 0;
 }
 
 static void setClock(struct BoardInfo* board asm("a0"))
@@ -234,7 +236,7 @@ static void setClock(struct BoardInfo* board asm("a0"))
 
 static void setMemoryMode(struct BoardInfo* board asm("a0"), RGBFTYPE format asm("d7"))
 {
-    // Both direct-colour formats share the same byte-addressable BAR1.
+    // All formats share the same byte-addressable BAR1.
     (void)board;
     (void)format;
 }
@@ -321,10 +323,10 @@ static BOOL initCard(
     board->BitsPerCannon = 8;
     board->Flags &= ~(0xffffUL | BIF_HIRESSPRITE | BIF_SYSTEM2SCREENBLITS | BIF_PALETTESWITCH | BIF_DACSWITCH);
     board->Flags |= BIF_GRANTDIRECTACCESS;
-    board->RGBFormats = RGBFF_R5G6B5PC | RGBFF_B8G8R8A8;
+    board->RGBFormats = RGBFF_R5G6B5PC | RGBFF_B8G8R8A8 | (gm206 ? RGBFF_CLUT : 0);
     board->SoftSpriteFlags = board->RGBFormats;
     for (unsigned i = 0; i < MAXMODES; ++i) {
-        BOOL supported = i == HICOLOR || i == TRUEALPHA;
+        BOOL supported = (gm206 && i == CHUNKY) || i == HICOLOR || i == TRUEALPHA;
 
         board->MaxHorValue[i] = board->MaxVerValue[i] = supported ? 4095 : 0;
         board->MaxHorResolution[i] = board->MaxVerResolution[i] = supported ? 2048 : 0;

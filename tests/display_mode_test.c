@@ -28,6 +28,14 @@ static void testScanout(void)
     }
     assert(guarded[0] == 0xa5 && guarded[sizeof(guarded) - 1] == 0xa5);
 
+    surface.format = GM206_I8;
+    surface.pitch = 2048;
+    surface.bytes = surface.pitch * 799 + surface.width;
+    assert(encodeGm206Scanout(0, 1, &surface, viewport, output, sizeof(expected)));
+    assert(word(output + 16) == 0x01000800 && word(output + 20) == 0x1e00);
+    surface.bytes--;
+    assert(!encodeGm206Scanout(0, 1, &surface, viewport, output, sizeof(expected)));
+
     surface.format = GM206_A8R8G8B8;
     surface.pitch = 7680;
     surface.bytes = surface.pitch * surface.height;
