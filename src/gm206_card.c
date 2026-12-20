@@ -609,6 +609,13 @@ static void captureQueueFault(struct Gm206Card* card)
     fault->trap = io->read32(io->context, 0x400108);
     fault->status = io->read32(io->context, 0x400700);
 
+    if (fault->graphics & 0x00100000) {
+        fault->dataError = io->read32(io->context, 0x400110);
+        fault->method = io->read32(io->context, 0x400704);
+        fault->data = io->read32(io->context, 0x400708);
+        fault->dataHigh = io->read32(io->context, 0x40070c);
+    }
+
     // Ignore stale MMU records and channels belonging to other engines.
     uint32_t mask = io->read32(io->context, 0x259c);
     while (mask && mask != UINT32_MAX) {
@@ -5438,6 +5445,7 @@ struct Gm206Binding {
     struct Library* p96;
     APTR storage;
     struct Gm206Surface drawable;
+    BOOL msaa4;
     APTR inputStorage;
     uint64_t inputAddress;
     unsigned uploadSlots;
@@ -5624,6 +5632,12 @@ static APTR allocateBindingPlane(struct Gm206Card* card, unsigned width, unsigne
 
 static LONG openBinding(APTR board, const struct RTG3DOpenInfo* info, APTR* context)
 {
+    const struct RTG3DMultisampleOpenInfo* request = (const void*)info;
+    ULONG samples = info->size >= sizeof(*request) ? request->samples : 1;
+    if (samples > 1 && samples != 4) {
+        return RTG3D_UNSUPPORTED;
+    }
+
     struct Gm206Card* card = board;
     struct ExecBase* SysBase = card->exec;
     struct Library* P96Base = OpenLibrary("Picasso96API.library", 2);
@@ -5665,7 +5679,9 @@ static LONG openBinding(APTR board, const struct RTG3DOpenInfo* info, APTR* cont
     }
 
     struct Gm206Surface* drawable = &binding->drawable;
-    binding->storage = allocateBindingPlane(card, width, height, cpp,
+    binding->msaa4 = samples == 4;
+    unsigned scale = binding->msaa4 ? 2 : 1;
+    binding->storage = allocateBindingPlane(card, width * scale, height * scale, cpp,
         &drawable->pitch, &drawable->address, &drawable->bytes);
     if (!binding->storage) {
         FreeVec(binding);
@@ -5839,7 +5855,7 @@ static LONG capsBinding(APTR context, struct RTG3DCaps* caps)
     static const struct RTG3DCaps available = {.size = sizeof(*caps),
         .features = RTG3D_CAP_DEPTH_STENCIL | RTG3D_CAP_DEPTH_BIAS |
             RTG3D_CAP_DRAWABLE_READBACK | RTG3D_CAP_IMAGE_TARGET | RTG3D_CAP_CUBE_MAP |
-            RTG3D_CAP_S3TC | RTG3D_CAP_DEPTH16_IMAGE,
+            RTG3D_CAP_S3TC | RTG3D_CAP_DEPTH16_IMAGE | RTG3D_CAP_DRAWABLE_MSAA4,
         .maxImageWidth = 2048, .maxImageHeight = 4096, .maxVertexAttributes = 16,
         .maxTextureUnits = 16, .maxColorAttachments = 1};
     *caps = available;
@@ -5864,8 +5880,9 @@ static BOOL bindRtgDepth(struct Gm206Binding* binding, struct Gm206GrState* stat
 {
     if (!binding->depthStorage) {
         uint64_t bytes;
-        binding->depthStorage = allocateBindingPlane(binding->card, binding->drawable.width, binding->drawable.height,
-            4, &binding->depthPitch, &binding->depthAddress, &bytes);
+        unsigned scale = binding->msaa4 ? 2 : 1;
+        binding->depthStorage = allocateBindingPlane(binding->card, binding->drawable.width * scale,
+            binding->drawable.height * scale, 4, &binding->depthPitch, &binding->depthAddress, &bytes);
         if (!binding->depthStorage) {
             return FALSE;
         }
@@ -6064,7 +6081,7 @@ static LONG submitBinding(APTR context, const struct RTG3DCommand* commands, ULO
         return submitRtgDraws(binding, commands, count, fence, depth);
     }
 
-    struct Gm206GrState state = {0};
+    struct Gm206GrState state = {.msaa4 = binding->msaa4};
     if (depth && !bindRtgDepth(binding, &state)) {
         return RTG3D_NO_MEMORY;
     }
@@ -6117,12 +6134,19 @@ static LONG queueDrawableStore(struct Gm206Binding* binding, const struct RTG3DP
         uint32_t stride = ASYNC_SLOTS * 16;
         uint32_t offset = asyncFenceOffset(slot);
 
-        packet.used = encodeGm206QueuedStoreRect(dest, source, rect, info->destX, info->destY,
-            packet.fence + stride, packet.fence + 2 * stride, packet.fence, packet.sequence,
-            packet.words, packet.capacity);
+        if (binding->msaa4 && source == &binding->drawable) {
+            packet.used = encodeGm206Resolve4(dest, source, rect, info->destX, info->destY,
+                packet.fence, packet.sequence, packet.words, packet.capacity);
+        } else {
+            packet.used = encodeGm206QueuedStoreRect(dest, source, rect, info->destX, info->destY,
+                packet.fence + stride, packet.fence + 2 * stride, packet.fence, packet.sequence,
+                packet.words, packet.capacity);
+            if (packet.used) {
+                writeVram(card, queue->fence + offset + stride, 0);
+                writeVram(card, queue->fence + offset + 2 * stride, 0);
+            }
+        }
         if (packet.used) {
-            writeVram(card, queue->fence + offset + stride, 0);
-            writeVram(card, queue->fence + offset + 2 * stride, 0);
             result = publishBindingPacket(binding, slot, &packet, 0, fence);
             if (result == RTG3D_OK) {
                 card->async.p96_ticket = card->async.issued;
@@ -6977,7 +7001,13 @@ static LONG readRtgPlane(struct Gm206Binding* binding, const struct Gm206Surface
 
     unsigned cpp = drawable->format == GM206_R5G6B5 || drawable->format == GM206_Z16_UNORM ? 2 : 4;
     struct Gm206Surface linear = {.width = rect.width, .height = rect.height, .format = drawable->format};
-    APTR storage = allocateBindingPlane(card, rect.width, rect.height, cpp,
+    // The 902D resolve needs a 128-byte destination pitch, including for
+    // single-pixel reads. Keep the requested width for clipping and transfer.
+    unsigned storageWidth = rect.width;
+    if (binding->msaa4 && !image) {
+        storageWidth = ((storageWidth * cpp + 127) & ~127u) / cpp;
+    }
+    APTR storage = allocateBindingPlane(card, storageWidth, rect.height, cpp,
         &linear.pitch, &linear.address, &linear.bytes);
     if (!storage) {
         return RTG3D_NO_MEMORY;
@@ -7524,6 +7554,7 @@ static LONG prepareRtgDraw(struct Gm206Binding* binding, const struct RTG3DDraw*
     if (!prepareRtgRaster(draw->raster, prepared)) {
         return RTG3D_UNSUPPORTED;
     }
+    prepared->raster.msaa4 = binding->msaa4 && !prepared->targetImage;
     if (!draw->count || !prepared->clip.width || !prepared->clip.height) {
         return RTG3D_OK;
     }
@@ -7622,7 +7653,7 @@ static LONG submitRtgDraws(struct Gm206Binding* binding, const struct RTG3DComma
         return RTG3D_UNSUPPORTED;
     }
 
-    struct Gm206GrState clearState = {0};
+    struct Gm206GrState clearState = {.msaa4 = binding->msaa4};
     if (clearDepth && !bindRtgDepth(binding, &clearState)) {
         return RTG3D_NO_MEMORY;
     }

@@ -33,7 +33,7 @@ struct Gm206GrState {
     uint16_t src_rgb, dst_rgb, src_alpha, dst_alpha, equation_rgb, equation_alpha;
     uint16_t depth_func, alpha_func;
     uint8_t depth_bits, channels;
-    bool depth_write, clear_depth, blend, polygon_offset;
+    bool depth_write, clear_depth, blend, polygon_offset, msaa4;
     struct Gm206StencilFace stencil[2];
     uint16_t front_face, cull_face;
     bool raster_face;
@@ -68,6 +68,9 @@ size_t encodeGm206Triangles(const struct Gm206Surface* surface, struct Gm206Rect
 // completion fence only after the copy engine has flushed its destination.
 size_t encodeGm206QueuedStore(const struct Gm206Surface *linear, const struct Gm206Surface *tiled,
     uint64_t drawn, uint64_t copied, uint64_t complete, uint32_t sequence, uint32_t *words, size_t capacity);
+size_t encodeGm206Resolve4(const struct Gm206Surface* linear, const struct Gm206Surface* tiled,
+    struct Gm206Rect rect, unsigned x, unsigned y, uint64_t fence, uint32_t sequence,
+    uint32_t* words, size_t capacity);
 size_t encodeGm206QueuedStoreRect(const struct Gm206Surface* linear, const struct Gm206Surface* tiled,
     struct Gm206Rect rect, unsigned x, unsigned y, uint64_t drawn, uint64_t copied, uint64_t complete,
     uint32_t sequence, uint32_t* words, size_t capacity);
@@ -86,7 +89,7 @@ struct Gm206DrawTarget {
     uint64_t depth;
     uint32_t depth_pitch;
     uint8_t depth_bits;
-    bool valid;
+    bool valid, msaa4;
 };
 
 struct Gm206DrawBatch {

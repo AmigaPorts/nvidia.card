@@ -347,9 +347,52 @@ static void testDepthTarget(void)
     assert(!encodeGm206TiledClear(&plane, rect, &state, color, 0x1000, 1, words, 256));
 }
 
+static void testMultisample(void)
+{
+    struct Gm206Surface tiled = {0x400000, 32 * 448, 448, 49, 13, GM206_A8R8G8B8};
+    struct Gm206Surface linear = {0x800000, 64 * 256, 256, 64, 64, GM206_A8R8G8B8};
+    struct Gm206Rect rect = {2, 3, 44, 9};
+    struct Gm206GrState state = {.depth = 0x500000, .depth_pitch = 448, .depth_bits = 24,
+        .msaa4 = true, .channels = 15, .clear_depth = true};
+    const uint32_t color[4] = {0};
+    uint32_t words[256];
+    size_t n = encodeGm206TiledClear(&tiled, rect, &state, color, 0x1000, 3, words, 256);
+
+    assert(n && findWord(words, n, 0, 0x15d0, 2) && findWord(words, n, 0, 0x1534, 1));
+    assert(findWord(words, n, 0, 0x808, 112) && findWord(words, n, 0, 0x80c, 26));
+    assert(findWord(words, n, 0, 0x122c, 26) && findWord(words, n, 0, 0xff8, 13u << 16));
+    state.depth_pitch = 256;
+    assert(!encodeGm206TiledClear(&tiled, rect, &state, color, 0x1000, 3, words, 256));
+
+    n = encodeGm206Resolve4(&linear, &tiled, rect, 8, 9, 0x1000, 3, words, 256);
+    assert(n && findWord(words, n, 3, 0x88c, 0x11));
+    assert(findWord(words, n, 3, 0x8b0, 8) && findWord(words, n, 3, 0x8b4, 9));
+    assert(findWord(words, n, 3, 0x8c4, 2) && findWord(words, n, 3, 0x8cc, 2));
+    assert(findWord(words, n, 3, 0x8d4, 5) && findWord(words, n, 3, 0x8dc, 7));
+    assert(findWord(words, n, 0, 0x1b08, 3));
+
+    words[0] = 123;
+    assert(!encodeGm206Resolve4(&linear, &tiled, rect, 8, 9, 0x1000, 3, words, n - 1));
+    assert(!encodeGm206Resolve4(&linear, &tiled, rect, 21, 9, 0x1000, 3, words, 256));
+    assert(!encodeGm206Resolve4(&linear, &tiled, rect, 8, 9, tiled.address, 3, words, 256));
+    linear.width = 12;
+    linear.pitch = 64;
+    assert(!encodeGm206Resolve4(&linear, &tiled, (struct Gm206Rect){0, 0, 12, 12}, 0, 0, 0x1000, 3, words, 256));
+    linear.width = 64;
+    linear.pitch = 256;
+    --tiled.bytes;
+    assert(!encodeGm206Resolve4(&linear, &tiled, rect, 8, 9, 0x1000, 3, words, 256));
+    assert(words[0] == 123);
+
+    state.msaa4 = false;
+    n = encodeGm206TiledClear(&tiled, rect, &state, color, 0x1000, 3, words, 256);
+    assert(n && findWord(words, n, 0, 0x15d0, 0) && findWord(words, n, 0, 0x1534, 0));
+}
+
 int main(void)
 {
     testDepthTarget();
+    testMultisample();
     struct Gm206Surface s = {UINT64_C(0x100100000), 4096, 128, 32, 32, GM206_A8R8G8B8};
     struct Gm206Rect r = {3, 5, 6, 9};
     uint32_t color[4] = {0x3f800000,0,0x3f800000,0x3f800000};

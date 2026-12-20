@@ -35,6 +35,8 @@ struct NvidiaLinkCheck {
 struct NvidiaQueueFault {
     ULONG fifo, graphics, trap, status;
     ULONG units, addressLow, addressHigh, info;
+    // Appended in 1.32. The graphics reset loses the failing method.
+    ULONG dataError, method, data, dataHigh;
 };
 
 // Only an explicit diagnostic requests PCI reads of the display LUT.

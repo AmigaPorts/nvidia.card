@@ -3,6 +3,7 @@
  * Command fields from NVIDIA open-gpu-doc classes/3d/clb197.h and
  * open-gpu-kernel-modules src/common/sdk/nvidia/inc/class/clb0b5.h
  * (Copyright (c) 2019, NVIDIA CORPORATION, MIT).
+ * Resolve fields from NVIDIA open-gpu-doc classes/twod/cl902d.h.
  * TOP routing follows Nouveau nvkm/subdev/top/gk104.c. Copyright 2014 Red Hat Inc.
  * See COPYING.MIT.
  */
@@ -150,7 +151,11 @@ static bool validState(const struct Gm206Surface* s, const struct Gm206GrState* 
         return s->format != GM206_Z16_UNORM && !((s->address | s->pitch) & 127);
     }
     const uint64_t limit = UINT64_C(1) << 40;
-    uint32_t rows = (s->height + 7u) & ~7u;
+    unsigned scale = state->msaa4 ? 2 : 1;
+    uint32_t rows = (s->height * scale + 7u) & ~7u;
+    if (state->msaa4 && (s->format == GM206_Z16_UNORM || s->pitch < 2u * s->width * surfaceBytes(s->format))) {
+        return false;
+    }
     if ((s->address & 4095) || (s->pitch & 63) || (uint64_t)s->pitch * rows > s->bytes || state->channels > 15) {
         return false;
     }
@@ -178,7 +183,7 @@ static bool validState(const struct Gm206Surface* s, const struct Gm206GrState* 
     uint64_t bytes = (uint64_t)state->depth_pitch * rows;
     return (state->depth_bits == 16 || state->depth_bits == 24 || state->depth_bits == 32) &&
         !(state->depth & 4095) && !(state->depth_pitch & 63) &&
-        state->depth_pitch >= s->width * (state->depth_bits == 16 ? 2u : 4u) &&
+        state->depth_pitch >= s->width * scale * (state->depth_bits == 16 ? 2u : 4u) &&
         state->depth < limit && bytes <= limit - state->depth &&
         (s->address + s->bytes <= state->depth || state->depth + bytes <= s->address);
 }
@@ -202,7 +207,9 @@ static unsigned bindTarget(const struct Gm206Surface* s, const struct Gm206GrSta
 {
     bool depth = state && state->depth;
     bool color = s->format != GM206_Z16_UNORM;
-    unsigned rows = (s->height + 7u) & ~7u;
+    bool msaa = state && state->msaa4;
+    unsigned height = msaa ? 2u * s->height : s->height;
+    unsigned rows = (height + 7u) & ~7u;
     // The width register specifies the row stride in bytes for pitch layout
     // and in elements for block layout. The clip still uses the visible width.
     unsigned width = s->pitch;
@@ -213,9 +220,11 @@ static unsigned bindTarget(const struct Gm206Surface* s, const struct Gm206GrSta
     const uint32_t packet[] = {
         method(0, 1), 0xb197,
         method(0x0138, 1), 1, method(0x1558, 1), 1,
+        // The layout is in samples, but the screen clip and viewport are in pixels.
+        method(0x15d0, 1), msaa ? 2u : 0u, method(0x1534, 1), msaa,
         method(0x121c, 1), color, method(0x1538, 1), depth,
         method(0x0800, 9), (uint32_t)(s->address >> 32), (uint32_t)s->address, width,
-        s->height, color ? s->format : 0, state ? 0u : 0x1000u, 1, state ? s->pitch * rows / 4 : 0, 0,
+        height, color ? s->format : 0, state ? 0u : 0x1000u, 1, state ? s->pitch * rows / 4 : 0, 0,
         method(0x19e0, 1), 0, // Color is allocated without compression tags.
         method(0x0ff4, 2), (uint32_t)s->width << 16, (uint32_t)s->height << 16,
     };
@@ -228,7 +237,7 @@ static unsigned bindTarget(const struct Gm206Surface* s, const struct Gm206GrSta
             method(0x0fe0, 5), (uint32_t)(state->depth >> 32), (uint32_t)state->depth,
             state->depth_bits == 16 ? 0x13u : state->depth_bits == 24 ? 0x14u : 0x0au,
             0, state->depth_pitch * rows / 4,
-            method(0x1228, 3), state->depth_pitch / (state->depth_bits == 16 ? 2u : 4u), s->height, 1,
+            method(0x1228, 3), state->depth_pitch / (state->depth_bits == 16 ? 2u : 4u), height, 1,
             method(0x19cc, 1), 0
         };
         for (unsigned i = 0; i < sizeof(target) / sizeof(*target); ++i) {
@@ -421,6 +430,8 @@ static size_t encodeTiledDraw(const struct Gm206Surface* s, struct Gm206Rect rec
             blend[i] = state->blend_color[i];
         }
     }
+    // Rotated four-sample pattern in sixteenths of a pixel (Y:X nibbles).
+    const uint32_t positions = state && state->msaa4 ? 0xeaa26e26u : 0x88888888u;
     const uint32_t raster[] = {
         method(0x0c00, 4), (uint32_t)s->width << 16, (uint32_t)s->height << 16, 0, 0x3f800000,
         method(0x0e00, 3), 1, ((uint32_t)(rect.x + rect.width) << 16) | rect.x,
@@ -440,7 +451,7 @@ static size_t encodeTiledDraw(const struct Gm206Surface* s, struct Gm206Rect rec
         state && state->blend ? state->equation_alpha : 0x8006u, 0x4000 | (state && state->blend ? state->src_alpha : 1),
         method(0x1358, 3), 0x4000 | (state && state->blend ? state->dst_alpha : 0), 1, state && state->blend,
         method(0x1918, 1), state && state->raster_face && state->cull_face, method(0x1a00, 1), (mask & 1) | ((mask & 2) << 3) | ((mask & 4) << 6) | ((mask & 8) << 9), method(0x0fac, 1), 1,
-        method(0x11e0, 4), 0x88888888, 0x88888888, 0x88888888, 0x88888888,
+        method(0x11e0, 4), positions, positions, positions, positions,
     };
     const uint32_t clip_input[] = {
         method(0x1608, 2), (uint32_t)(programs >> 32), (uint32_t)programs,
@@ -583,7 +594,7 @@ static bool sameDrawTarget(const struct Gm206DrawTarget* target, const struct Gm
         target->surface.pitch == surface->pitch && target->surface.format == surface->format &&
         target->surface.width == surface->width && target->surface.height == surface->height &&
         target->depth == state->depth && target->depth_bits == state->depth_bits &&
-        target->depth_pitch == state->depth_pitch;
+        target->depth_pitch == state->depth_pitch && target->msaa4 == state->msaa4;
 }
 
 bool appendGm206Draw(struct Gm206DrawBatch* batch, const struct Gm206Surface* surface,
@@ -614,7 +625,7 @@ bool appendGm206Draw(struct Gm206DrawBatch* batch, const struct Gm206Surface* su
         if (state) {
             *batch->target = (struct Gm206DrawTarget){
                 .surface = *surface, .depth = state->depth, .depth_pitch = state->depth_pitch,
-                .depth_bits = state->depth_bits, .valid = true,
+                .depth_bits = state->depth_bits, .msaa4 = state->msaa4, .valid = true,
             };
         }
     }
@@ -765,6 +776,54 @@ bool encodeGm206InputUpload(uint64_t source, uint64_t dest, uint32_t bytes, uint
 static bool semaphoreIntersects(const struct Gm206Surface* surface, uint64_t address)
 {
     return address < surface->address + surface->bytes && address + 16 > surface->address;
+}
+
+// Four samples occupy a 2x2 block in the uncompressed color plane.
+// The 902D bilinear filter averages them at the center of each block.
+// Keep the resolve on the graphics channel, including the completion report.
+size_t encodeGm206Resolve4(const struct Gm206Surface* linear, const struct Gm206Surface* tiled,
+    struct Gm206Rect rect, unsigned x, unsigned y, uint64_t fence, uint32_t sequence,
+    uint32_t* words, size_t capacity)
+{
+    if (!linear || !tiled || !words || x > UINT16_MAX || y > UINT16_MAX ||
+        linear->format != tiled->format || (tiled->format != GM206_A8R8G8B8 && tiled->format != GM206_R5G6B5) ||
+        (linear->address & 255) || (linear->pitch & 127) || (fence & 15) ||
+        fence > (UINT64_C(1) << 40) - 16 || semaphoreIntersects(linear, fence) || semaphoreIntersects(tiled, fence)) {
+        return 0;
+    }
+
+    const struct Gm206Rect dest = {x, y, rect.width, rect.height};
+    const struct Gm206GrState state = {.msaa4 = true};
+    if (!validTarget(linear, dest, fence, sequence) || !validTarget(tiled, rect, fence, sequence) ||
+        !validState(tiled, &state)) {
+        return 0;
+    }
+
+    const uint32_t sub = GM206_2D_SUBCHANNEL << 13;
+    const uint32_t packet[] = {
+        method(0x0110, 1), 0, method(0x02d4, 1), 0, // Wait for rendering and flush the ROP cache.
+        method(0, 1) | sub, GM206_2D_CLASS,
+        method(0x0290, 1) | sub, 0, method(0x029c, 1) | sub, 0,
+        method(0x02ac, 1) | sub, 3, method(0x02e0, 1) | sub, 0,
+        method(0x0200, 2) | sub, linear->format, 1,
+        method(0x0214, 5) | sub, linear->pitch, linear->width, linear->height,
+        (uint32_t)(linear->address >> 32), (uint32_t)linear->address,
+        method(0x0230, 4) | sub, tiled->format, 0, 0, 1,
+        method(0x0244, 5) | sub, tiled->pitch, tiled->pitch / surfaceBytes(tiled->format), 2u * tiled->height,
+        (uint32_t)(tiled->address >> 32), (uint32_t)tiled->address,
+        method(0x0884, 3) | sub, 0x3f, 1, 0x11, // Corner origin, bilinear filtering.
+        method(0x08b0, 12) | sub, x, y, rect.width, rect.height,
+        0, 2, 0, 2, 0, 2u * rect.x + 1, 0, 2u * rect.y + 1,
+        method(0x088c, 1) | sub, 0, // Restore point sampling for Picasso96.
+    };
+    const size_t count = sizeof(packet) / sizeof(*packet);
+    if (capacity < count + GM206_DRAW_RELEASE_WORDS) {
+        return 0;
+    }
+
+    renderPacket(words, capacity, packet, count, NULL, 0);
+    encodeDrawRelease(words + count, fence, sequence);
+    return count + GM206_DRAW_RELEASE_WORDS;
 }
 
 size_t encodeGm206QueuedStoreRect(const struct Gm206Surface* linear, const struct Gm206Surface* tiled,

@@ -834,6 +834,11 @@ static BOOL checkDisplay(BPTR file, const struct Board* board)
                 fault->fifo, fault->graphics, fault->trap, fault->status) < 0) {
             return FALSE;
         }
+        if (NvidiaBase->lib_Revision >= 32 && (fault->graphics & 0x00100000) &&
+            FPrintf(file, (CONST_STRPTR)"GR data error %08lx method %08lx data %08lx%08lx\n",
+                fault->dataError, fault->method, fault->dataHigh, fault->data) < 0) {
+            return FALSE;
+        }
         if (fault->units && FPrintf(file, (CONST_STRPTR)"MMU unit mask %08lx address %08lx%08lx info %08lx\n",
                 fault->units, fault->addressHigh, fault->addressLow, fault->info) < 0) {
             return FALSE;
