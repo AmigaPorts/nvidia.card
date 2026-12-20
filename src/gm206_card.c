@@ -75,6 +75,8 @@ struct Gm206MipImage {
     unsigned faces;
     UWORD uploaded[6];
     BOOL depthRedOnly;
+    RTG3DFence created;
+    uint64_t after;
 };
 
 struct NvidiaVertexStream {
@@ -3223,7 +3225,19 @@ static struct Gm206MipImage* createAlignedMipImage(struct Gm206Card* card, unsig
     image->view.rgba = (UBYTE*)image->storage + padding;
     image->view.pitch = layout.levels[0].pitch;
     image->layout = layout;
+    return image;
+}
 
+static struct Gm206MipImage* createMipImageOnCard(struct Gm206Card* card, UWORD width, UWORD height, UWORD levels)
+{
+    struct Gm206MipImage* image = createAlignedMipImage(card, GM206_RGBA8, width, height, levels, 512, 1);
+    if (!image) {
+        return NULL;
+    }
+
+    // Only the public mip API looks images up by view. RTG3D owns its images
+    // through binding-local handles and passes them directly to the sampler.
+    struct ExecBase* SysBase = card->exec;
     ObtainSemaphore(&card->engine_lock);
     image->next = card->mip_images;
     card->mip_images = image;
@@ -3231,9 +3245,11 @@ static struct Gm206MipImage* createAlignedMipImage(struct Gm206Card* card, unsig
     return image;
 }
 
-static struct Gm206MipImage* createMipImageOnCard(struct Gm206Card* card, UWORD width, UWORD height, UWORD levels)
+static void freeMipImage(struct Gm206Card* card, struct Gm206MipImage* image)
 {
-    return createAlignedMipImage(card, GM206_RGBA8, width, height, levels, 512, 1);
+    struct ExecBase* SysBase = card->exec;
+    card->board->FreeCardMem(card->board, image->storage);
+    FreeVec(image);
 }
 
 const struct NvidiaMipImage* createGm206MipImage(struct List* boards, struct BoardInfo* board,
@@ -3328,8 +3344,7 @@ static BOOL deleteMipImageOnCard(struct Gm206Card* card, const struct NvidiaMipI
     ReleaseSemaphore(&card->engine_lock);
 
     if (image) {
-        card->board->FreeCardMem(card->board, image->storage);
-        FreeVec(image);
+        freeMipImage(card, image);
     }
     return image != NULL;
 }
@@ -5588,6 +5603,7 @@ struct Gm206Binding {
     struct Gm206RtgProgram* programs;
     struct Gm206RtgResource* resources;
     struct Gm206RtgStream* retiredStreams;
+    struct Gm206MipImage* retiredImages;
 #ifdef RTG3D_COMPILER_WORKER
     struct Gm206Compiler* compiler;
     enum { SHADER_UNCHECKED, SHADER_UNAVAILABLE, SHADER_AVAILABLE } shaderValidation;
@@ -5854,6 +5870,71 @@ static void reapBinding(struct Gm206Binding* binding)
     }
 }
 
+// A retired image is no longer visible to callers. Keep its storage until
+// the last packet that could reference it has completed. Only allocation
+// pressure and teardown may wait, and only through this binding's ticket.
+static void reapRtgImages(struct Gm206Binding* binding, BOOL drain)
+{
+    struct Gm206MipImage* image = binding->retiredImages;
+    if (!image) {
+        return;
+    }
+
+    struct Gm206Card* card = binding->card;
+    struct ExecBase* SysBase = card->exec;
+    ObtainSemaphore(&card->engine_lock);
+    if (drain && card->async.count && image->after > card->async.completed) {
+        waitAsync(card, image->after);
+    }
+    uint64_t completed = card->async.count ? card->async.completed : UINT64_MAX;
+    ReleaseSemaphore(&card->engine_lock);
+
+    // Tickets are newest first. Picasso96 can reenter the driver on free.
+    struct Gm206MipImage** slot = &binding->retiredImages;
+    while (*slot && (*slot)->after > completed) {
+        slot = &(*slot)->next;
+    }
+    image = *slot;
+    *slot = NULL;
+    while (image) {
+        struct Gm206MipImage* next = image->next;
+        freeMipImage(card, image);
+        image = next;
+    }
+}
+
+// Called with engine_lock held. Images are private to a binding. No packet
+// submitted before allocation can access the new storage.
+static uint64_t pendingImageTicket(struct Gm206Binding* binding, const struct Gm206MipImage* image)
+{
+    const struct AsyncRing* ring = &binding->card->async;
+    if (!ring->count || binding->issued == image->created || binding->issued == binding->retired) {
+        return 0;
+    }
+
+    uint64_t ticket = binding->tickets[(binding->issued - 1) % ASYNC_SLOTS];
+    return ticket > ring->completed ? ticket : 0;
+}
+
+static void retireRtgImage(struct Gm206Binding* binding, struct Gm206MipImage* image)
+{
+    struct Gm206Card* card = binding->card;
+    struct ExecBase* SysBase = card->exec;
+
+    ObtainSemaphore(&card->engine_lock);
+    image->after = pendingImageTicket(binding, image);
+    if (image->after) {
+        image->next = binding->retiredImages;
+        binding->retiredImages = image;
+        image = NULL;
+    }
+    ReleaseSemaphore(&card->engine_lock);
+
+    if (image) {
+        freeMipImage(card, image);
+    }
+}
+
 static LONG queryBinding(struct Gm206Binding* binding, RTG3DFence fence, BOOL wait)
 {
     struct Gm206Card* card = binding->card;
@@ -5894,6 +5975,7 @@ static LONG waitBinding(APTR context, RTG3DFence fence)
         ObtainSemaphore(&binding->bitmapPin);
         ReleaseSemaphore(&binding->bitmapPin);
     }
+    reapRtgImages(binding, FALSE);
     return result;
 }
 
@@ -6234,6 +6316,7 @@ static LONG submitBinding(APTR context, const struct RTG3DCommand* commands, ULO
         }
     }
     ReleaseSemaphore(&card->engine_lock);
+    reapRtgImages(binding, FALSE);
     return result;
 }
 
@@ -6743,6 +6826,50 @@ static LONG reflectRtgProgram(APTR context, RTG3DHandle handle, ULONG interface,
     return RTG3D_INVALID;
 }
 
+static struct Gm206MipImage* createRtgImage(struct Gm206Binding* binding, unsigned format,
+    UWORD width, UWORD height, UWORD levels, ULONG alignment, unsigned faces)
+{
+    struct Gm206MipImage* image = createAlignedMipImage(binding->card, format, width, height, levels,
+        alignment, faces);
+    if (!image && binding->retiredImages) {
+        reapRtgImages(binding, TRUE);
+        image = createAlignedMipImage(binding->card, format, width, height, levels, alignment, faces);
+    }
+    if (image) {
+        image->created = binding->issued;
+    }
+    return image;
+}
+
+static APTR allocateRtgStage(struct Gm206Binding* binding, ULONG bytes, uint32_t* address)
+{
+    APTR storage = allocateProgramMemory(binding->card, bytes, address);
+    if (!storage && binding->retiredImages) {
+        reapRtgImages(binding, TRUE);
+        storage = allocateProgramMemory(binding->card, bytes, address);
+    }
+    return storage;
+}
+
+static BOOL uploadRtgLevel(struct Gm206Binding* binding, struct Gm206MipImage* image,
+    unsigned face, unsigned level, const void* stage, ULONG pitch)
+{
+    struct Gm206Card* card = binding->card;
+    struct ExecBase* SysBase = card->exec;
+
+    ObtainSemaphore(&card->engine_lock);
+    waitCopyEngine(card);
+
+    // The copy still completes before the staging surface can be freed.
+    // Only an overwrite can require an earlier graphics packet to finish.
+    uint64_t ticket = pendingImageTicket(binding, image);
+    BOOL ok = !card->async.failed && !card->async.lost &&
+        (!ticket || waitAsync(card, ticket) == NVIDIA_FENCE_COMPLETE) &&
+        uploadMipLevel(card, image, face, level, stage, pitch);
+    ReleaseSemaphore(&card->engine_lock);
+    return ok;
+}
+
 static LONG createRtgResource(APTR context, const struct RTG3DResourceInfo* info, RTG3DHandle* handle)
 {
     struct Gm206Binding* binding = context;
@@ -6791,7 +6918,7 @@ static LONG createRtgResource(APTR context, const struct RTG3DResourceInfo* info
         return RTG3D_NO_MEMORY;
     }
     if (layout.count) {
-        resource->image = createAlignedMipImage(card, info->format, info->width, info->height,
+        resource->image = createRtgImage(binding, info->format, info->width, info->height,
             info->levels, info->format == GM206_DEPTH16 ? 4096 : 512, faces);
         if (!resource->image) {
             FreeVec(resource);
@@ -6836,7 +6963,7 @@ static VOID destroyRtgResource(APTR context, RTG3DHandle handle)
         }
 #endif
         if (resource->image) {
-            deleteMipImageOnCard(binding->card, &resource->image->view);
+            retireRtgImage(binding, resource->image);
         }
         retireRtgStream(binding, resource);
         FreeVec(resource);
@@ -6856,7 +6983,7 @@ static LONG alignRtgImageForDrawing(struct Gm206Binding* binding, struct Gm206Rt
     struct Gm206Card* card = binding->card;
     struct Gm206MipImage* old = resource->image;
     const struct Gm206MipLevel* mip = &old->layout.levels[0];
-    struct Gm206MipImage* image = createAlignedMipImage(card, GM206_RGBA8, mip->width, mip->height, 1, 4096, 1);
+    struct Gm206MipImage* image = createRtgImage(binding, GM206_RGBA8, mip->width, mip->height, 1, 4096, 1);
     if (!image) {
         return RTG3D_NO_MEMORY;
     }
@@ -6867,17 +6994,15 @@ static LONG alignRtgImageForDrawing(struct Gm206Binding* binding, struct Gm206Rt
         uint32_t address;
         ULONG pitch = mip->width * 4;
         ULONG size = pitch * mip->rows;
-        APTR storage = allocateProgramMemory(card, size, &address);
+        APTR storage = allocateRtgStage(binding, size, &address);
         if (!storage) {
-            deleteMipImageOnCard(card, &image->view);
+            freeMipImage(card, image);
             return RTG3D_NO_MEMORY;
         }
 
         UBYTE* stage = card->bar1 + address;
         CopyMem(resource->bytes, stage, size);
-        lockSynchronous(card);
-        BOOL uploaded = !card->async.count && uploadMipLevel(card, image, 0, 0, stage, pitch);
-        ReleaseSemaphore(&card->engine_lock);
+        BOOL uploaded = uploadRtgLevel(binding, image, 0, 0, stage, pitch);
         card->board->FreeCardMem(card->board, storage);
         if (!uploaded) {
             status = RTG3D_DEVICE_LOST;
@@ -6886,9 +7011,9 @@ static LONG alignRtgImageForDrawing(struct Gm206Binding* binding, struct Gm206Rt
 
     if (status == RTG3D_OK) {
         resource->image = image;
-        deleteMipImageOnCard(card, &old->view);
+        retireRtgImage(binding, old);
     } else {
-        deleteMipImageOnCard(card, &image->view);
+        freeMipImage(card, image);
     }
     return status;
 }
@@ -7026,7 +7151,7 @@ static __attribute__((noinline)) LONG transferRtgImage(struct Gm206Binding* bind
     }
 
     uint32_t address;
-    APTR storage = allocateProgramMemory(card, size, &address);
+    APTR storage = allocateRtgStage(binding, size, &address);
     if (!storage) {
         return RTG3D_NO_MEMORY;
     }
@@ -7041,10 +7166,7 @@ static __attribute__((noinline)) LONG transferRtgImage(struct Gm206Binding* bind
         transferRows(SysBase, transfer->data, stage + offset, transfer->rowBytes, pitch, bytes, rows);
     }
 
-    // The existing texture upload orders the replacement against prior draws.
-    lockSynchronous(card);
-    BOOL ok = !card->async.count && uploadMipLevel(card, image, transfer->offset, transfer->level, stage, pitch);
-    ReleaseSemaphore(&card->engine_lock);
+    BOOL ok = uploadRtgLevel(binding, image, transfer->offset, transfer->level, stage, pitch);
     card->board->FreeCardMem(card->board, storage);
     if (!ok) {
         return RTG3D_DEVICE_LOST;
@@ -7209,6 +7331,7 @@ static void releaseRtgObjects(struct Gm206Binding* binding)
     while (binding->programs) {
         destroyRtgProgram(binding, binding->programs->handle);
     }
+    reapRtgImages(binding, TRUE);
     reapRtgStreams(binding, TRUE);
 }
 /* SPDX-License-Identifier: MPL-2.0 */
@@ -7869,6 +7992,7 @@ static LONG submitRtgDraws(struct Gm206Binding* binding, const struct RTG3DComma
     if (locked) {
         ReleaseSemaphore(&card->engine_lock);
     }
+    reapRtgImages(binding, FALSE);
     reapRtgStreams(binding, FALSE);
     return status;
 }
