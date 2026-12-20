@@ -24,5 +24,9 @@ struct Gm206VoltagePoints {
 struct Gm206VoltagePoints readGm206VoltagePoints(const struct NvidiaRegisters* registers,
     const struct Gm206VoltageMap* map);
 
+// Evaluate the rated state's VMAP request at a measured 8.8 C temperature.
+// Zero means unavailable. This excludes clock-step and other voltage requests.
+uint32_t gm206StateVoltage(const struct Gm206VoltageMap* map, uint32_t speedo, unsigned temperature);
+
 // Return the regulator request in microvolts, or zero if it cannot be decoded.
 uint32_t gm206RequestedVoltage(const struct NvidiaRegisters* registers, const struct Gm206VoltageTable* table);

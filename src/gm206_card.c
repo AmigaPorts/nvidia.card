@@ -7934,7 +7934,12 @@ LONG readGm206Status(struct List* boards, APTR device, struct NvidiaDisplayCheck
             sample->boost_curve_uv = points.boost_uv;
             sample->lut_matches = checkGm206LinearLut(&card->output, sample->lut_rgb);
         }
-        status->temperature = gm206Temperature(&card->output.display.registers);
+        unsigned temperature = gm206TemperatureFixed(&card->output.display.registers);
+        status->temperature = temperature >> 8;
+        if (check_lut && sample->speedo) {
+            sample->temperature_fixed = temperature;
+            sample->state_curve_uv = gm206StateVoltage(&card->voltage_map, sample->speedo, temperature);
+        }
         ReleaseSemaphore(&card->display_lock);
 
         struct Gm206Clocks clocks = readGm206Clocks(&card->output.display.registers);

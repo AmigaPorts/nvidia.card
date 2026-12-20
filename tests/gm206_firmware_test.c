@@ -194,13 +194,15 @@ static void checkBoardClocks(void)
     // word includes a mode flag, and the final row is unused.
     uint8_t* perf = rom + 0x580;
     const uint8_t table[] = {0x40, 35, 32, 4, 9, 3, 0x80, 3, 0xbf, 1,
-        [35] = 7, [35 + 44] = 0x95, 1, [35 + 68] = 15, [35 + 68 + 44] = 0xb1, 0x4d, [35 + 136] = 0xff};
+        [35] = 7, [35 + 44] = 0x95, 1, [35 + 68] = 15, [35 + 70] = 7, 8,
+        [35 + 68 + 44] = 0xb1, 0x4d, [35 + 136] = 0xff};
     memcpy(perf, table, sizeof(table));
 
     struct Gm206PerformanceLimits result;
     assert(readGm206PerformanceLimits(rom, sizeof(rom), &result));
     assert(result.rated_pstate == 15 && result.rated_gpc_limit == 2380);
     assert(result.boost_gpc_limit == 2506 && result.rated_memory_mhz == 3505);
+    assert(result.voltage_request == 0x0807);
 
     limits[16] = 2;
     assert(readGm206PerformanceLimits(rom, sizeof(rom), &result));
@@ -213,6 +215,7 @@ static void checkBoardClocks(void)
     // Reject invalid or ambiguous optional data without losing the rated clock.
     perf[35] = 15;
     assert(readGm206PerformanceLimits(rom, sizeof(rom), &result) && !result.rated_memory_mhz);
+    assert(!result.voltage_request);
     perf[35] = 7;
     perf[8] &= ~8;
     assert(readGm206PerformanceLimits(rom, sizeof(rom), &result) && !result.rated_memory_mhz);
@@ -271,6 +274,32 @@ static void checkVoltageMap(void)
     assert(readGm206VoltageMap(rom, sizeof(rom), &limits, &result));
     assert(result.version == 1 && result.rated.minimum_uv == 900000 && result.boost.maximum_uv == 1100000);
     assert(result.rated.constant == 14000000 && result.rated.linear == -4200 && result.rated.quadratic == 11000);
+
+    // A P-state request references the maximum of two complete chains.
+    // The second chain has a signed thermal adjustment.
+    struct Gm206PerformanceLimits state = limits;
+    state.voltage_request = 0x0803;
+    uint8_t* pair = adjustment + 34;
+    map[3] = 4;
+    pair[0] = 3;
+    pair[1] = 0xff;
+    put32(pair + 6, 1212500);
+    put32(pair + 10, 1);
+    put32(adjustment + 2, 0x003fffff);
+    assert(readGm206VoltageMap(rom, sizeof(rom), &state, &result));
+    assert(result.term_count == 4 && result.terms[0].mode == 3);
+    assert(result.terms[0].left == 1 && result.terms[0].right == 2);
+    assert(result.terms[2].next == 3 && result.terms[3].minimum_uv == -1);
+
+    pair[11] = 3;
+    assert(readGm206VoltageMap(rom, sizeof(rom), &state, &result) && !result.term_count);
+    pair[11] = 4;
+    assert(readGm206VoltageMap(rom, sizeof(rom), &state, &result) && !result.term_count);
+    pair[11] = 0;
+    state.voltage_request |= 0x4000;
+    assert(readGm206VoltageMap(rom, sizeof(rom), &state, &result) && !result.term_count);
+    put32(adjustment + 2, 0);
+    map[3] = 3;
 
     // VMAP mode and signed voltage fields can carry unrelated high bits.
     rated[0] = 0xe0;

@@ -166,8 +166,32 @@ static void checkVoltagePoints(void)
     assert(!readGm206VoltagePoints(&regs, &map).speedo && !c.reads);
 }
 
+static void checkStateVoltage(void)
+{
+    struct Gm206VoltageMap map = {
+        .terms = {
+            {.mode = 3, .left = 1, .right = 2, .minimum_uv = 825000, .maximum_uv = 1212500},
+            {.next = 3, .minimum_uv = 944652, .maximum_uv = 1039298, .coefficient = {14255620, -2607}},
+            {.minimum_uv = 960000, .maximum_uv = 960000},
+            {.mode = 1, .maximum_uv = 50000, .coefficient = {777970, 0, -44}}
+        },
+        .term_count = 4
+    };
+
+    // The thermal term raises the first chain above the second at 30 C.
+    assert(gm206StateVoltage(&map, 2000, 30 * 256) == 970881);
+    assert(gm206StateVoltage(&map, 2000, 31 * 256 + 96) == 969958);
+    assert(gm206StateVoltage(&map, 2000, 60 * 256) == 960000);
+    assert(!gm206StateVoltage(&map, 2000, 0));
+    assert(!gm206StateVoltage(&map, 2000, 0x8000));
+    assert(!gm206StateVoltage(&map, 0, 30 * 256));
+    map.terms[0].left = 4;
+    assert(!gm206StateVoltage(&map, 2000, 30 * 256));
+}
+
 int main(void)
 {
+    checkStateVoltage();
     checkVoltagePoints();
     checkVoltage();
     // GTX 960 capture during a timedemo. The memory mode was not recorded.

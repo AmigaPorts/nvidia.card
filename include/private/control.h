@@ -62,4 +62,5 @@ struct NvidiaDisplayCheck {
     ULONG boost_core_khz, rated_memory_khz;
     ULONG requested_uv; // GPIO regulator request, not a sensor measurement.
     ULONG speedo, rated_curve_uv, boost_curve_uv;
+    ULONG state_curve_uv, temperature_fixed;
 };

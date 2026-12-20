@@ -156,7 +156,8 @@ bool readGm206GrConfig(const uint8_t* image, unsigned size, struct Gm206GrConfig
 // Maxwell clock table layout per nvdriver's nvml_ctrl.rs at 16895dc2c3cf
 // (MIT, see COPYING.MIT). The virtual table names the performance row by ID.
 // Only the physical performance table supplies that row's memory frequency.
-static unsigned ratedMemoryMHz(const struct RomLayout* layout, uint32_t pointer, unsigned id)
+static unsigned ratedMemoryMHz(const struct RomLayout* layout, uint32_t pointer,
+    struct Gm206PerformanceLimits* limits)
 {
     uint32_t offset;
     if (!pointer || !resolve(layout, pointer, 10, &offset)) {
@@ -175,9 +176,10 @@ static unsigned ratedMemoryMHz(const struct RomLayout* layout, uint32_t pointer,
     }
 
     unsigned mhz = 0;
+    unsigned request = 0;
     for (unsigned i = 0; i < entries; ++i) {
         const uint8_t* row = table + header + stride * i;
-        if (row[0] != id) {
+        if (row[0] != limits->rated_pstate) {
             continue;
         }
 
@@ -186,8 +188,16 @@ static unsigned ratedMemoryMHz(const struct RomLayout* layout, uint32_t pointer,
             return 0;
         }
         mhz = clock & 0x3fff;
+
+        // Type 2 uses the low byte as a VMAP index. Preserve the word
+        // so other request types and flags cannot be mistaken for it.
+        // nvdriver pstate40_table.rs (COPYING.MIT) and GM206 header 0x23.
+        if ((header == 0x21 || header == 0x23) && base >= 4 && (table[6] & 0x70) != 0x20) {
+            request = read16(row + 2);
+        }
     }
 
+    limits->voltage_request = request;
     return mhz;
 }
 
@@ -241,12 +251,74 @@ static bool calibrationFields(const struct RomLayout* layout, const uint8_t* bit
     return found == 3;
 }
 
-// BIT P VMAP 2.0 limits are signed 22-bit microvolt fields. Only positive
-// absolute limits and zero linked adjustments are supported here.
+// BIT P VMAP 2.0 limits are signed 22-bit microvolt fields.
 // See nvdriver vbios_voltage_map.rs at e4159100d714 (MIT, COPYING.MIT).
 static uint32_t voltageField(const uint8_t* value)
 {
     return read32(value) & 0x3fffff;
+}
+
+static int32_t signedVoltageField(const uint8_t* value)
+{
+    return (int32_t)(voltageField(value) ^ 0x200000) - 0x200000;
+}
+
+// Expand the request while the ROM is available. Children follow their
+// parent, so evaluating backwards needs no recursion or firmware pointers.
+// Cycles and oversized trees exhaust the bound and invalidate only this
+// request. No partial tree is used.
+static unsigned voltageTerms(const uint8_t* map, unsigned request, struct Gm206VoltageTerm* terms)
+{
+    if ((request & 0xff00) != 0x0800) {
+        return 0;
+    }
+
+    uint8_t index[GM206_MAX_VOLTAGE_TERMS] = {request & 0xff};
+    uint8_t length[GM206_MAX_VOLTAGE_TERMS] = {1};
+    unsigned count = 1;
+    for (unsigned i = 0; i < count; ++i) {
+        if (index[i] >= map[3]) {
+            return 0;
+        }
+
+        const uint8_t* row = map + map[1] + map[2] * index[i];
+        struct Gm206VoltageTerm* term = &terms[i];
+        term->mode = row[0] & 0x1f;
+        term->minimum_uv = signedVoltageField(row + 2);
+        term->maximum_uv = signedVoltageField(row + 6);
+        if (term->minimum_uv > term->maximum_uv) {
+            return 0;
+        }
+
+        term->next = 0;
+        if (row[1] != 0xff) {
+            if (count == GM206_MAX_VOLTAGE_TERMS || length[i] >= 5) {
+                return 0;
+            }
+            term->next = count;
+            index[count] = row[1];
+            length[count++] = length[i] + 1;
+        }
+
+        if (term->mode == 3) {
+            if (count + 2 > GM206_MAX_VOLTAGE_TERMS) {
+                return 0;
+            }
+            term->left = count;
+            term->right = count + 1;
+            index[count] = row[10];
+            index[count + 1] = row[11];
+            length[count] = length[count + 1] = 1;
+            count += 2;
+        } else if (term->mode <= 1) {
+            for (unsigned j = 0; j < 6; ++j) {
+                term->coefficient[j] = (int32_t)read32(row + 10 + j * 4);
+            }
+        } else {
+            return 0;
+        }
+    }
+    return count;
 }
 
 // Clock-step and voltage-map layout from Nouveau bios/{cstep,vmap}.c
@@ -342,15 +414,16 @@ bool readGm206VoltageMap(const uint8_t* image, unsigned size, const struct Gm206
         }
     }
 
-    struct Gm206VoltageMap curves = {
-        .version = map[4] & 7,
-        .rated = voltageCurve(table + start, count, map, limits->rated_gpc_limit),
-        .boost = voltageCurve(table + start, count, map, limits->boost_gpc_limit)
-    };
-    if (!curves.rated.maximum_uv && !curves.boost.maximum_uv) {
+    struct Gm206VoltageCurve rated = voltageCurve(table + start, count, map, limits->rated_gpc_limit);
+    struct Gm206VoltageCurve boost = voltageCurve(table + start, count, map, limits->boost_gpc_limit);
+    if (!rated.maximum_uv && !boost.maximum_uv) {
         return false;
     }
-    *result = curves;
+
+    result->version = map[4] & 7;
+    result->rated = rated;
+    result->boost = boost;
+    result->term_count = voltageTerms(map, limits->voltage_request, result->terms);
     return true;
 }
 
@@ -417,7 +490,7 @@ bool readGm206PerformanceLimits(const uint8_t* image, unsigned size, struct Gm20
         }
     }
 
-    result.rated_memory_mhz = ratedMemoryMHz(&layout, read32(power), result.rated_pstate);
+    result.rated_memory_mhz = ratedMemoryMHz(&layout, read32(power), &result);
     *limits = result;
     return true;
 }

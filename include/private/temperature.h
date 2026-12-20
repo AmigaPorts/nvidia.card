@@ -6,7 +6,7 @@
 // GM206 uses the GM107 fuse aperture and the G84 temperature sensor.
 // See Nouveau nvkm/subdev/{fuse/gm107,therm/g84,therm/gm200}.c (COPYING.MIT).
 // Never enable the sensor, change thresholds or take fan control from firmware.
-static inline unsigned gm206Temperature(const struct NvidiaRegisters* registers)
+static inline unsigned gm206TemperatureFixed(const struct NvidiaRegisters* registers)
 {
     if (!registers || !registers->read32 || registers->size < 0x0212ac ||
         registers->read32(registers->context, 0x0212a8) != 1) {
@@ -26,10 +26,15 @@ static inline unsigned gm206Temperature(const struct NvidiaRegisters* registers)
         if (!(sample & 0x60000000u) || (sample & 0x10000) || (sample >> 16) == 0xbadf) {
             return 0;
         }
-        return (sample >> 8) & 255;
+        return sample & 0xfff8;
     }
 
     unsigned value = registers->read32(registers->context, 0x020400);
 
-    return value <= 255 ? value : 0;
+    return value <= 255 ? value << 8 : 0;
+}
+
+static inline unsigned gm206Temperature(const struct NvidiaRegisters* registers)
+{
+    return gm206TemperatureFixed(registers) >> 8;
 }

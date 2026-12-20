@@ -200,14 +200,19 @@ uint32_t gm206RequestedVoltage(const struct NvidiaRegisters* regs, const struct 
 // VMAP 2.0 mode 0 arithmetic from nvdriver vbios_voltage_map_eval.rs at
 // e4159100d714 (MIT, COPYING.MIT). A 12-bit speedo bounds both products
 // even with full-width signed coefficients. Keep both rounding steps.
+static int64_t speedoVoltage(int32_t constant, int32_t linear, int32_t quadratic, uint32_t speedo)
+{
+    int64_t square = ((int64_t)quadratic * speedo * speedo + 5000) / 10000;
+    return (constant + (int64_t)linear * speedo + square + 5) / 10;
+}
+
 static uint32_t curveVoltage(const struct Gm206VoltageCurve* curve, uint32_t speedo)
 {
     if (!curve->maximum_uv) {
         return 0;
     }
 
-    int64_t square = ((int64_t)curve->quadratic * speedo * speedo + 5000) / 10000;
-    int64_t uv = (curve->constant + (int64_t)curve->linear * speedo + square + 5) / 10;
+    int64_t uv = speedoVoltage(curve->constant, curve->linear, curve->quadratic, speedo);
     if (uv > INT32_MAX || uv < INT32_MIN) {
         return 0;
     }
@@ -218,6 +223,74 @@ static uint32_t curveVoltage(const struct Gm206VoltageCurve* curve, uint32_t spe
         return curve->maximum_uv;
     }
     return uv;
+}
+
+// VMAP mode 1 uses a wrapping 32-bit accumulator in units of 2^-24 V.
+// The sensor supplies positive 8.8 C here. Preserve the fractional bits
+// until the individual products have been rounded. See nvdriver above.
+static int32_t thermalVoltage(const int32_t* c, uint32_t speedo, uint32_t temperature)
+{
+    uint32_t mixed = (speedo * temperature + 128) >> 8;
+    uint32_t speedo2 = (speedo * speedo + 2048) >> 12;
+    uint32_t temperature2 = (temperature * temperature + 32768) >> 16;
+    uint32_t sum = c[0] + c[1] * speedo + c[2] * temperature + c[3] * mixed +
+        c[4] * speedo2 + c[5] * temperature2;
+
+    int32_t whole = (int32_t)(sum >> 24) - ((sum & 0x80000000u) ? 256 : 0);
+    uint32_t fraction = sum << 8;
+    return whole * 1000000 + (int32_t)(fraction / 4295) + (fraction % 4295 > 2147);
+}
+
+uint32_t gm206StateVoltage(const struct Gm206VoltageMap* map, uint32_t speedo, unsigned temperature)
+{
+    if (!map || !map->term_count || map->term_count > GM206_MAX_VOLTAGE_TERMS ||
+        !speedo || speedo >= 0xfff || !temperature || temperature > 0x7fff) {
+        return 0;
+    }
+
+    // Mode 3 compares complete signed chains. Clamp each term before
+    // adding its adjustment. Sixteen signed 22-bit terms fit in int32_t.
+    int32_t values[GM206_MAX_VOLTAGE_TERMS];
+    for (unsigned i = map->term_count; i-- > 0;) {
+        const struct Gm206VoltageTerm* term = &map->terms[i];
+        const int32_t* c = term->coefficient;
+        int32_t uv;
+
+        if (term->mode == 3) {
+            if (term->left <= i || term->right <= i ||
+                term->left >= map->term_count || term->right >= map->term_count) {
+                return 0;
+            }
+            int32_t left = values[term->left];
+            int32_t right = values[term->right];
+            uv = left > right ? left : right;
+        } else if (term->mode == 1) {
+            uv = thermalVoltage(c, speedo, temperature);
+        } else if (term->mode == 0) {
+            int64_t value = speedoVoltage(c[0], c[1], c[2], speedo);
+            if (value > INT32_MAX || value < INT32_MIN) {
+                return 0;
+            }
+            uv = value;
+        } else {
+            return 0;
+        }
+
+        if (uv < term->minimum_uv) {
+            uv = term->minimum_uv;
+        }
+        if (uv > term->maximum_uv) {
+            uv = term->maximum_uv;
+        }
+        if (term->next) {
+            if (term->next <= i || term->next >= map->term_count) {
+                return 0;
+            }
+            uv += values[term->next];
+        }
+        values[i] = uv;
+    }
+    return values[0] > 0 ? (uint32_t)values[0] : 0;
 }
 
 struct Gm206VoltagePoints readGm206VoltagePoints(const struct NvidiaRegisters* regs,

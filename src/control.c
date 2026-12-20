@@ -907,6 +907,11 @@ static BOOL checkDisplay(BPTR file, const struct Board* board)
         FPrintf(file, (CONST_STRPTR)"Boost clock curve   %lu uV before VID rounding\n", check.boost_curve_uv) < 0) {
         return FALSE;
     }
+    if (result == NV_READY && check.state_curve_uv &&
+        FPrintf(file, (CONST_STRPTR)"Rated state curve   %lu uV at %lu.%02lu C before VID rounding\n",
+            check.state_curve_uv, check.temperature_fixed >> 8, ((check.temperature_fixed & 255) * 100 + 128) >> 8) < 0) {
+        return FALSE;
+    }
     if (result != NV_READY || check.lut_matches < 0) {
         return FPuts(file, "Display LUT   unavailable\n") >= 0;
     }

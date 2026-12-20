@@ -55,6 +55,7 @@ struct Gm206PerformanceLimits {
     uint16_t rated_gpc_limit; // The board's GPC limit field in the rated entry.
     uint8_t rated_pstate; // Raw VBIOS ID. P0 is encoded as 0x0f.
     uint16_t boost_gpc_limit; // GPC2 MHz, or zero if unspecified.
+    uint16_t voltage_request; // P-state table minimum request word, when present.
     uint16_t rated_memory_mhz; // MCLK in the rated performance row, if present.
 };
 
@@ -67,7 +68,18 @@ struct Gm206VoltageCurve {
     int32_t constant, linear, quadratic;
 };
 
+// Keep only the VMAP entries needed by the rated state. A chain may
+// contain five terms. GM206 also has nested pairs of alternative chains.
+#define GM206_MAX_VOLTAGE_TERMS 16
+struct Gm206VoltageTerm {
+    int32_t minimum_uv, maximum_uv;
+    int32_t coefficient[6];
+    uint8_t mode, next, left, right;
+};
+
 struct Gm206VoltageMap {
+    struct Gm206VoltageTerm terms[GM206_MAX_VOLTAGE_TERMS];
+    uint8_t term_count;
     struct Gm206VoltageCurve rated, boost;
     uint8_t version;
 };

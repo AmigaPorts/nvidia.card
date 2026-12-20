@@ -264,7 +264,9 @@ static void testTemperature(void)
     values[2] = 0x2260;
     values[4] = 0x20001c20;
     assert(gm206Temperature(&registers) == 28);
-    values[4] = 0x40001c40;
+    assert(gm206TemperatureFixed(&registers) == 0x1c20);
+    values[4] = 0x40001c47;
+    assert(gm206TemperatureFixed(&registers) == 0x1c40);
     assert(gm206Temperature(&registers) == 28);
     values[4] = 0x1c20;
     assert(!gm206Temperature(&registers));
