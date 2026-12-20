@@ -101,17 +101,39 @@ static void testInput(unsigned units)
     assert(packet[0] == 0x55555555);
 }
 
+static void testCompressedMipmaps(void)
+{
+    struct Gm206MipLayout layout;
+    assert(!layoutGm206MipChain(0x83f4, 8, 8, 1, &layout));
+    for (unsigned format = GM206_DXT1_RGB; format <= GM206_DXT5_RGBA; ++format) {
+        unsigned block = format <= GM206_DXT1_RGBA ? 8 : 16;
+        assert(layoutGm206MipChain(format, 37, 33, 6, &layout));
+        assert(layout.levels[0].row_bytes == 10 * block && layout.levels[0].rows == 9);
+        assert(layout.levels[1].offset == 16 * layout.levels[0].pitch);
+        assert(layout.levels[5].row_bytes == block && layout.levels[5].rows == 1);
+
+        struct Gm206Texture view = {0x4000, layout.bytes, layout.levels[0].pitch, 37, 33, false, false, true, true};
+        struct Gm206TextureDescriptor descriptor;
+        assert(describeGm206MipChain(format, &view, 6, true, &descriptor));
+        assert((descriptor.image[0] & 127) == (block == 8 ? 0x24 : format == GM206_DXT3_RGBA ? 0x25 : 0x26));
+        assert((descriptor.image[0] >> 28) == (format == GM206_DXT1_RGB ? 7 : 5));
+        assert((descriptor.image[4] & 0xffff) == 36 && (descriptor.image[5] & 0xffff) == 32);
+        --view.bytes;
+        assert(!describeGm206MipChain(format, &view, 6, true, &descriptor));
+    }
+}
+
 static void testMipmaps(void)
 {
     struct Gm206MipLayout layout;
-    assert(!layoutGm206MipChain(0, 1, 1, &layout));
-    assert(!layoutGm206MipChain(1, 16385, 1, &layout));
-    assert(layoutGm206MipChain(16384, 16384, 15, &layout) && layout.count == 15);
-    assert(layoutGm206MipChain(3, 17, 5, &layout) && layout.count == 5 && layout.bytes == 3584);
+    assert(!layoutGm206MipChain(GM206_RGBA8, 0, 1, 1, &layout));
+    assert(!layoutGm206MipChain(GM206_RGBA8, 1, 16385, 1, &layout));
+    assert(layoutGm206MipChain(GM206_RGBA8, 16384, 16384, 15, &layout) && layout.count == 15);
+    assert(layoutGm206MipChain(GM206_RGBA8, 3, 17, 5, &layout) && layout.count == 5 && layout.bytes == 3584);
     assert(layout.levels[1].width == 1 && layout.levels[1].height == 8);
 
     static const unsigned offsets[] = {0, 16384, 20480, 21504, 22016, 22528, 23040};
-    assert(layoutGm206MipChain(64, 64, 7, &layout) && layout.count == 7 && layout.bytes == 23552);
+    assert(layoutGm206MipChain(GM206_RGBA8, 64, 64, 7, &layout) && layout.count == 7 && layout.bytes == 23552);
     for (unsigned i = 0; i < layout.count; ++i) {
         assert(layout.levels[i].offset == offsets[i]);
         assert(layout.levels[i].width == (64u >> i) && layout.levels[i].height == (64u >> i));
@@ -119,48 +141,49 @@ static void testMipmaps(void)
 
     struct Gm206Texture view = { UINT64_C(0x200000200), layout.bytes, 256, 64, 64, false, false, true, true };
     struct Gm206TextureDescriptor descriptor;
-    assert(describeGm206MipChain(&view, 7, false, &descriptor));
+    assert(describeGm206MipChain(GM206_RGBA8, &view, 7, false, &descriptor));
     assert(descriptor.image[1] == 512 && descriptor.image[2] == 0x00600002);
     assert(descriptor.image[3] == 0x60010000 && descriptor.image[4] == 0xe080003f);
     assert(descriptor.image[5] == 0x8000003f && descriptor.image[7] == 0x60);
     assert(descriptor.sampler[1] == 0xa2 && descriptor.sampler[2] == 0x600000);
-    assert(describeGm206MipChain(&view, 7, true, &descriptor) && descriptor.sampler[1] == 0xe2);
+    assert(describeGm206MipChain(GM206_RGBA8, &view, 7, true, &descriptor) && descriptor.sampler[1] == 0xe2);
     view.bytes *= 6;
-    assert(describeGm206CubeMap(&view, 7, true, true, &descriptor));
+    assert(describeGm206CubeMap(GM206_RGBA8, &view, 7, true, true, &descriptor));
     assert(descriptor.image[4] == 0xe180003f && descriptor.image[7] == 0x60);
     assert(descriptor.sampler[2] == 0x600000);
-    assert(describeGm206CubeMap(&view, 7, false, false, &descriptor));
+    assert(describeGm206CubeMap(GM206_RGBA8, &view, 7, false, false, &descriptor));
     assert(descriptor.sampler[2] == 0 && descriptor.image[3] == 0x60010000);
     --view.bytes;
-    assert(!describeGm206CubeMap(&view, 7, true, true, &descriptor));
+    assert(!describeGm206CubeMap(GM206_RGBA8, &view, 7, true, true, &descriptor));
     view.height = 32;
-    assert(!describeGm206CubeMap(&view, 6, true, true, &descriptor));
+    assert(!describeGm206CubeMap(GM206_RGBA8, &view, 6, true, true, &descriptor));
     view.height = 64;
 
     // A view whose maximum level is below 1x1 needs storage only through that level.
-    assert(layoutGm206MipChain(64, 64, 3, &layout) && layout.count == 3 && layout.bytes == offsets[3]);
+    assert(layoutGm206MipChain(GM206_RGBA8, 64, 64, 3, &layout) && layout.count == 3 && layout.bytes == offsets[3]);
     view.bytes = layout.bytes;
-    assert(describeGm206MipChain(&view, 3, true, &descriptor));
+    assert(describeGm206MipChain(GM206_RGBA8, &view, 3, true, &descriptor));
     assert(descriptor.image[3] == 0x20010000 && descriptor.image[7] == 0x20 && descriptor.sampler[2] == 0x200000);
-    assert(!describeGm206MipChain(&view, 4, true, &descriptor));
-    assert(!layoutGm206MipChain(1, 17, 0, &layout));
-    assert(!layoutGm206MipChain(1, 17, 6, &layout));
-    assert(!layoutGm206MipChain(16384, 16384, 16, &layout));
-    assert(layoutGm206MipChain(17, 1, 5, &layout) && layout.levels[4].width == 1 && layout.levels[4].height == 1);
+    assert(!describeGm206MipChain(GM206_RGBA8, &view, 4, true, &descriptor));
+    assert(!layoutGm206MipChain(GM206_RGBA8, 1, 17, 0, &layout));
+    assert(!layoutGm206MipChain(GM206_RGBA8, 1, 17, 6, &layout));
+    assert(!layoutGm206MipChain(GM206_RGBA8, 16384, 16384, 16, &layout));
+    assert(layoutGm206MipChain(GM206_RGBA8, 17, 1, 5, &layout) && layout.levels[4].width == 1 && layout.levels[4].height == 1);
 
-    assert(layoutGm206MipChain(64, 64, 7, &layout));
+    assert(layoutGm206MipChain(GM206_RGBA8, 64, 64, 7, &layout));
     view.bytes = layout.bytes;
     --view.bytes;
-    assert(!describeGm206MipChain(&view, 7, true, &descriptor));
+    assert(!describeGm206MipChain(GM206_RGBA8, &view, 7, true, &descriptor));
     ++view.bytes;
     view.address += 256;
-    assert(!describeGm206MipChain(&view, 7, false, &descriptor));
+    assert(!describeGm206MipChain(GM206_RGBA8, &view, 7, false, &descriptor));
 }
 
 int main(void)
 {
     testDescriptors();
     testMipmaps();
+    testCompressedMipmaps();
     testInput(1);
     testInput(2);
     puts("GM206 texture descriptors, shaders and vertex input passed");

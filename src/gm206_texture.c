@@ -5,19 +5,12 @@
  */
 #include "gm206_texture.h"
 
-bool describeGm206Texture(const struct Gm206Texture* t, struct Gm206TextureDescriptor* descriptor)
+static void initTexture(const struct Gm206Texture* t, uint32_t components, uint32_t alpha,
+    struct Gm206TextureDescriptor* descriptor)
 {
-    const uint64_t limit = UINT64_C(1) << 40;
-    if (!t || !descriptor || !t->width || !t->height || t->width > 16384 || t->height > 16384 ||
-        (t->address & 31) || t->address >= limit || (t->pitch & 31) || (t->pitch >> 21) ||
-        t->pitch < (uint32_t)t->width * 4 || t->bytes > limit - t->address ||
-        (uint64_t)t->pitch * t->height > t->bytes) {
-        return false;
-    }
-
-    // RGBA bytes in ascending memory order, four UNORM components.
-    const uint32_t format = 8 | (2u << 7) | (2u << 10) | (2u << 13) | (2u << 16);
-    const uint32_t swizzle = (2u << 19) | (3u << 22) | (4u << 25) | (5u << 28);
+    // The compressed RGB variant returns one for alpha even in transparent blocks.
+    const uint32_t format = components | (2u << 7) | (2u << 10) | (2u << 13) | (2u << 16);
+    const uint32_t swizzle = (2u << 19) | (3u << 22) | (4u << 25) | (alpha << 28);
 
     *descriptor = (struct Gm206TextureDescriptor){
         .image = {
@@ -32,24 +25,45 @@ bool describeGm206Texture(const struct Gm206Texture* t, struct Gm206TextureDescr
             (t->mag_linear ? 2u : 1u) | ((t->min_linear ? 2u : 1u) << 4) | (1u << 6),
         },
     };
+}
+
+bool describeGm206Texture(const struct Gm206Texture* t, struct Gm206TextureDescriptor* descriptor)
+{
+    const uint64_t limit = UINT64_C(1) << 40;
+    if (!t || !descriptor || !t->width || !t->height || t->width > 16384 || t->height > 16384 ||
+        (t->address & 31) || t->address >= limit || (t->pitch & 31) || (t->pitch >> 21) ||
+        t->pitch < (uint32_t)t->width * 4 || t->bytes > limit - t->address ||
+        (uint64_t)t->pitch * t->height > t->bytes) {
+        return false;
+    }
+
+    initTexture(t, 8, 5, descriptor);
     return true;
 }
 
-bool layoutGm206MipChain(unsigned width, unsigned height, unsigned levels, struct Gm206MipLayout* layout)
+bool layoutGm206MipChain(unsigned format, unsigned width, unsigned height, unsigned levels, struct Gm206MipLayout* layout)
 {
     if (!layout || !width || !height || width > 16384 || height > 16384 ||
         !levels || levels > 15 || !((width | height) >> (levels - 1))) {
         return false;
     }
 
+    if (format != GM206_RGBA8 && (format < GM206_DXT1_RGB || format > GM206_DXT5_RGBA)) {
+        return false;
+    }
+
+    bool compressed = format != GM206_RGBA8;
+    unsigned bytes = format == GM206_RGBA8 ? 4 : format <= GM206_DXT1_RGBA ? 8 : 16;
+    layout->format = format;
     layout->count = levels;
     layout->bytes = 0;
     for (unsigned i = 0; i < levels; ++i) {
         // A 2D tile contains a single 64-byte by 8-row GOB at every level.
-        unsigned pitch = (width * 4 + 63) & ~63u;
-        unsigned rows = (height + 7) & ~7u;
-        layout->levels[i] = (struct Gm206MipLevel){layout->bytes, pitch, width, height};
-        layout->bytes += pitch * rows;
+        unsigned row_bytes = (compressed ? (width + 3) >> 2 : width) * bytes;
+        unsigned rows = compressed ? (height + 3) >> 2 : height;
+        unsigned pitch = (row_bytes + 63) & ~63u;
+        layout->levels[i] = (struct Gm206MipLevel){layout->bytes, pitch, row_bytes, width, height, rows};
+        layout->bytes += pitch * ((rows + 7) & ~7u);
 
         if (width > 1) {
             width >>= 1;
@@ -61,15 +75,26 @@ bool layoutGm206MipChain(unsigned width, unsigned height, unsigned levels, struc
     return true;
 }
 
-bool describeGm206MipChain(const struct Gm206Texture* t, unsigned levels, bool blend_levels,
+bool describeGm206MipChain(unsigned format, const struct Gm206Texture* t, unsigned levels, bool blend_levels,
     struct Gm206TextureDescriptor* descriptor)
 {
     struct Gm206MipLayout layout;
-    if (!t || !layoutGm206MipChain(t->width, t->height, levels, &layout) ||
+    const uint64_t limit = UINT64_C(1) << 40;
+    if (!t || !descriptor || !layoutGm206MipChain(format, t->width, t->height, levels, &layout) ||
         (t->address & 511) || t->bytes < layout.bytes || t->pitch != layout.levels[0].pitch ||
-        !describeGm206Texture(t, descriptor)) {
+        t->address >= limit || t->bytes > limit - t->address) {
         return false;
     }
+
+    uint32_t components = 8; // A8B8G8R8
+    if (format == GM206_DXT1_RGB || format == GM206_DXT1_RGBA) {
+        components = 0x24;
+    } else if (format == GM206_DXT3_RGBA) {
+        components = 0x25;
+    } else if (format == GM206_DXT5_RGBA) {
+        components = 0x26;
+    }
+    initTexture(t, components, format == GM206_DXT1_RGB ? 7 : 5, descriptor);
 
     unsigned last = layout.count - 1;
     descriptor->image[2] = (3u << 21) | (uint32_t)(t->address >> 32);
@@ -81,7 +106,7 @@ bool describeGm206MipChain(const struct Gm206Texture* t, unsigned levels, bool b
     return true;
 }
 
-bool describeGm206CubeMap(const struct Gm206Texture* t, unsigned levels, bool mip_filter, bool blend_levels,
+bool describeGm206CubeMap(unsigned format, const struct Gm206Texture* t, unsigned levels, bool mip_filter, bool blend_levels,
     struct Gm206TextureDescriptor* descriptor)
 {
     if (!t || t->width != t->height) {
@@ -92,7 +117,7 @@ bool describeGm206CubeMap(const struct Gm206Texture* t, unsigned levels, bool mi
     struct Gm206Texture face = *t;
     face.bytes /= 6;
     if (t->address >= (UINT64_C(1) << 40) || t->bytes > (UINT64_C(1) << 40) - t->address ||
-        !describeGm206MipChain(&face, levels, blend_levels, descriptor)) {
+        !describeGm206MipChain(format, &face, levels, blend_levels, descriptor)) {
         return false;
     }
 

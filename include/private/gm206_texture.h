@@ -17,21 +17,30 @@ struct Gm206TextureDescriptor {
 
 bool describeGm206Texture(const struct Gm206Texture* texture, struct Gm206TextureDescriptor* descriptor);
 
+enum Gm206TextureFormat {
+    GM206_RGBA8 = 0x8058,
+    GM206_DXT1_RGB = 0x83f0,
+    GM206_DXT1_RGBA = 0x83f1,
+    GM206_DXT3_RGBA = 0x83f2,
+    GM206_DXT5_RGBA = 0x83f3,
+};
+
 struct Gm206MipLevel {
-    uint32_t offset, pitch;
-    uint16_t width, height;
+    uint32_t offset, pitch, row_bytes;
+    uint16_t width, height, rows;
 };
 
 struct Gm206MipLayout {
     struct Gm206MipLevel levels[15];
     uint32_t bytes;
     unsigned count;
+    unsigned format;
 };
 
-bool layoutGm206MipChain(unsigned width, unsigned height, unsigned levels, struct Gm206MipLayout* layout);
-bool describeGm206MipChain(const struct Gm206Texture* texture, unsigned levels, bool blend_levels,
+bool layoutGm206MipChain(unsigned format, unsigned width, unsigned height, unsigned levels, struct Gm206MipLayout* layout);
+bool describeGm206MipChain(unsigned format, const struct Gm206Texture* texture, unsigned levels, bool blend_levels,
     struct Gm206TextureDescriptor* descriptor);
-bool describeGm206CubeMap(const struct Gm206Texture* texture, unsigned levels, bool mip_filter, bool blend_levels,
+bool describeGm206CubeMap(unsigned format, const struct Gm206Texture* texture, unsigned levels, bool mip_filter, bool blend_levels,
     struct Gm206TextureDescriptor* descriptor);
 
 // Two 512-byte descriptor pools and a 256-byte constant buffer belong to the

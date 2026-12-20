@@ -3054,8 +3054,8 @@ static unsigned encodeAttributes(uint32_t* words, unsigned slots, uint64_t addre
     return n;
 }
 
-static struct Gm206MipImage* createAlignedMipImage(struct Gm206Card* card, UWORD width, UWORD height, UWORD levels,
-    ULONG alignment, unsigned faces)
+static struct Gm206MipImage* createAlignedMipImage(struct Gm206Card* card, unsigned format, UWORD width, UWORD height,
+    UWORD levels, ULONG alignment, unsigned faces)
 {
     if (!card || !card->gr_ready || !card->ce_ready) {
         return NULL;
@@ -3064,7 +3064,7 @@ static struct Gm206MipImage* createAlignedMipImage(struct Gm206Card* card, UWORD
     const ULONG paddingLimit = alignment - 1;
     struct BoardInfo* board = card->board;
     struct Gm206MipLayout layout;
-    if (!layoutGm206MipChain(width, height, levels, &layout) ||
+    if (!layoutGm206MipChain(format, width, height, levels, &layout) ||
         (uint64_t)layout.bytes * faces + paddingLimit > board->MemorySize || !board->AllocCardMem || !board->FreeCardMem) {
         return NULL;
     }
@@ -3104,7 +3104,7 @@ static struct Gm206MipImage* createAlignedMipImage(struct Gm206Card* card, UWORD
 
 static struct Gm206MipImage* createMipImageOnCard(struct Gm206Card* card, UWORD width, UWORD height, UWORD levels)
 {
-    return createAlignedMipImage(card, width, height, levels, 512, 1);
+    return createAlignedMipImage(card, GM206_RGBA8, width, height, levels, 512, 1);
 }
 
 const struct NvidiaMipImage* createGm206MipImage(struct List* boards, struct BoardInfo* board,
@@ -3123,20 +3123,21 @@ static BOOL uploadMipLevel(struct Gm206Card* card, struct Gm206MipImage* image, 
 
     const struct Gm206MipLevel* mip = &image->layout.levels[level];
     ULONG offset = (ULONG)rgba - (ULONG)card->board->MemoryBase;
-    uint64_t source_bytes = (uint64_t)pitch * mip->height;
+    uint64_t source_bytes = (uint64_t)pitch * mip->rows;
     if (offset >= card->board->MemorySize || source_bytes > card->board->MemorySize - offset) {
         return FALSE;
     }
 
+    // The copy engine tiles whole words, including compressed block rows.
     struct Gm206Surface source = {card->channel.pixels + offset, source_bytes, pitch,
-        mip->width, mip->height, GM206_A8R8G8B8};
+        mip->row_bytes / 4, mip->rows, GM206_A8R8G8B8};
     if (source.address < image->address + image->layout.bytes * image->faces && image->address < source.address + source.bytes) {
         return FALSE;
     }
 
-    uint64_t bytes = ((mip->height + 7u) & ~7u) * mip->pitch;
+    uint64_t bytes = ((mip->rows + 7u) & ~7u) * mip->pitch;
     struct Gm206Surface destination = {GM206_COLOR_VA + image->address + face * image->layout.bytes + mip->offset, bytes, mip->pitch,
-        mip->width, mip->height, GM206_A8R8G8B8};
+        mip->row_bytes / 4, mip->rows, GM206_A8R8G8B8};
     struct Gm206Queue* queue = &card->ce.queue;
     uint32_t seq = nextGm206Sequence(queue);
     uint32_t packet[32];
@@ -3271,10 +3272,11 @@ static BOOL describeSamplerImage(struct Gm206Card* card, const struct NvidiaSamp
         texture.address = GM206_COLOR_VA + image->address;
         texture.bytes = image->layout.bytes * image->faces;
         if (image->faces == 6) {
-            return describeGm206CubeMap(&texture, image->layout.count, mip_filter,
+            return describeGm206CubeMap(image->layout.format, &texture, image->layout.count, mip_filter,
                 view->min_filter >= 0x2702, descriptor);
         }
-        if (!describeGm206MipChain(&texture, levels, mip_filter && view->min_filter >= 0x2702, descriptor)) {
+        if (!describeGm206MipChain(image->layout.format, &texture, levels,
+                mip_filter && view->min_filter >= 0x2702, descriptor)) {
             return FALSE;
         }
     } else if (!describeGm206Texture(&texture, descriptor)) {
@@ -5823,7 +5825,7 @@ static LONG capsBinding(APTR context, struct RTG3DCaps* caps)
 
     static const struct RTG3DCaps available = {.size = sizeof(*caps),
         .features = RTG3D_CAP_DEPTH_STENCIL | RTG3D_CAP_DEPTH_BIAS |
-            RTG3D_CAP_DRAWABLE_READBACK | RTG3D_CAP_IMAGE_TARGET | RTG3D_CAP_CUBE_MAP,
+            RTG3D_CAP_DRAWABLE_READBACK | RTG3D_CAP_IMAGE_TARGET | RTG3D_CAP_CUBE_MAP | RTG3D_CAP_S3TC,
         .maxImageWidth = 2048, .maxImageHeight = 4096, .maxVertexAttributes = 16,
         .maxTextureUnits = 16, .maxColorAttachments = 1};
     *caps = available;
@@ -6587,10 +6589,10 @@ static LONG createRtgResource(APTR context, const struct RTG3DResourceInfo* info
         if (faces == 6 && info->width != info->height) {
             return RTG3D_INVALID;
         }
-        if (info->format != 0x8058) { // GL_RGBA8
+        if (info->format != GM206_RGBA8 && (info->format < GM206_DXT1_RGB || info->format > GM206_DXT5_RGBA)) {
             return RTG3D_UNSUPPORTED;
         }
-        if (!layoutGm206MipChain(info->width, info->height, info->levels, &layout)) {
+        if (!layoutGm206MipChain(info->format, info->width, info->height, info->levels, &layout)) {
             return RTG3D_INVALID;
         }
         if ((uint64_t)layout.bytes * faces + 511 > card->board->MemorySize) {
@@ -6598,7 +6600,7 @@ static LONG createRtgResource(APTR context, const struct RTG3DResourceInfo* info
         }
         bytes = 0;
         for (unsigned i = 0; i < layout.count; ++i) {
-            bytes += (ULONG)layout.levels[i].width * layout.levels[i].height * 4 * faces;
+            bytes += layout.levels[i].row_bytes * layout.levels[i].rows * faces;
         }
     } else if (info->kind != RTG3D_BUFFER) {
         return RTG3D_UNSUPPORTED;
@@ -6612,7 +6614,8 @@ static LONG createRtgResource(APTR context, const struct RTG3DResourceInfo* info
         return RTG3D_NO_MEMORY;
     }
     if (layout.count) {
-        resource->image = createAlignedMipImage(card, info->width, info->height, info->levels, 512, faces);
+        resource->image = createAlignedMipImage(card, info->format, info->width, info->height,
+            info->levels, 512, faces);
         if (!resource->image) {
             FreeVec(resource);
             return RTG3D_NO_MEMORY;
@@ -6621,7 +6624,7 @@ static LONG createRtgResource(APTR context, const struct RTG3DResourceInfo* info
         ULONG offset = 0;
         for (unsigned i = 0; i < layout.count; ++i) {
             resource->levels[i] = offset;
-            offset += (ULONG)layout.levels[i].width * layout.levels[i].height * 4;
+            offset += layout.levels[i].row_bytes * layout.levels[i].rows;
         }
     }
 
@@ -6671,7 +6674,7 @@ static LONG alignRtgImageForDrawing(struct Gm206Binding* binding, struct Gm206Rt
     struct Gm206Card* card = binding->card;
     struct Gm206MipImage* old = resource->image;
     const struct Gm206MipLevel* mip = &old->layout.levels[0];
-    struct Gm206MipImage* image = createAlignedMipImage(card, mip->width, mip->height, 1, 4096, 1);
+    struct Gm206MipImage* image = createAlignedMipImage(card, GM206_RGBA8, mip->width, mip->height, 1, 4096, 1);
     if (!image) {
         return RTG3D_NO_MEMORY;
     }
@@ -6681,7 +6684,7 @@ static LONG alignRtgImageForDrawing(struct Gm206Binding* binding, struct Gm206Rt
         struct ExecBase* SysBase = card->exec;
         uint32_t address;
         ULONG pitch = mip->width * 4;
-        ULONG size = pitch * mip->height;
+        ULONG size = pitch * mip->rows;
         APTR storage = allocateProgramMemory(card, size, &address);
         if (!storage) {
             deleteMipImageOnCard(card, &image->view);
@@ -6725,7 +6728,8 @@ static LONG prepareRtgTarget(struct Gm206Binding* binding, const struct RTG3DTar
         return RTG3D_INVALID;
     }
     const struct Gm206MipLevel* mip = &resource->image->layout.levels[0];
-    if (resource->image->faces != 1 || resource->image->layout.count != 1 || mip->width > 2048 || mip->height > 4096) {
+    if (resource->image->faces != 1 || resource->image->layout.count != 1 ||
+        resource->image->layout.format != GM206_RGBA8 || mip->width > 2048 || mip->height > 4096) {
         return RTG3D_UNSUPPORTED;
     }
     if (resource->image->address & 4095) {
@@ -6749,16 +6753,6 @@ static void recordRtgTargetWrite(struct Gm206RtgResource* resource)
 static LONG readColorPlane(struct Gm206Binding* binding, const struct Gm206Surface* surface,
     const struct RTG3DTransfer* transfer, BOOL image);
 
-static BOOL validImageTransfer(const struct Gm206MipLevel* mip, const struct RTG3DTransfer* transfer)
-{
-    ULONG bytes = 4 * transfer->width;
-    return transfer->data && transfer->width && transfer->height &&
-        transfer->x < mip->width && transfer->width <= mip->width - transfer->x &&
-        transfer->y < mip->height && transfer->height <= mip->height - transfer->y &&
-        transfer->rowBytes >= bytes && transfer->byteCount >= bytes &&
-        transfer->height - 1 <= (transfer->byteCount - bytes) / transfer->rowBytes;
-}
-
 static void transferRows(struct ExecBase* SysBase, const UBYTE* source, UBYTE* dest,
     ULONG sourcePitch, ULONG destPitch, ULONG bytes, ULONG rows)
 {
@@ -6779,26 +6773,35 @@ static __attribute__((noinline)) LONG transferRtgImage(struct Gm206Binding* bind
     }
 
     const struct Gm206MipLevel* mip = &image->layout.levels[transfer->level];
-    if (!validImageTransfer(mip, transfer)) {
+    BOOL compressed = image->layout.format != GM206_RGBA8;
+    BOOL whole = transfer->width == mip->width && transfer->height == mip->height;
+    if (!transfer->data || !transfer->width || !transfer->height || (compressed && !whole) ||
+        transfer->x >= mip->width || transfer->width > mip->width - transfer->x ||
+        transfer->y >= mip->height || transfer->height > mip->height - transfer->y) {
         return RTG3D_INVALID;
     }
 
-    ULONG pitch = mip->width * 4;
+    ULONG pitch = mip->row_bytes;
+    ULONG rows = compressed ? mip->rows : transfer->height;
+    ULONG bytes = compressed ? pitch : transfer->width * 4;
+    if (transfer->rowBytes < bytes || transfer->byteCount < bytes ||
+        rows - 1 > (transfer->byteCount - bytes) / transfer->rowBytes) {
+        return RTG3D_INVALID;
+    }
+
     ULONG offset = transfer->y * pitch + transfer->x * 4;
-    ULONG size = pitch * mip->height;
-    ULONG bytes = transfer->width * 4;
+    ULONG size = pitch * mip->rows;
     UBYTE* shadow = resource->bytes + resource->levels[transfer->level];
     if (transfer->offset) {
         shadow += transfer->offset * (resource->byteSize / image->faces);
     }
-    BOOL whole = transfer->width == mip->width && transfer->height == mip->height;
     if (!upload) {
         if (resource->gpuOwnsLevelZero) {
             struct Gm206Surface surface;
             describeRtgImage(image, &surface);
             return readColorPlane(binding, &surface, transfer, TRUE);
         }
-        transferRows(SysBase, shadow + offset, transfer->data, pitch, transfer->rowBytes, bytes, transfer->height);
+        transferRows(SysBase, shadow + offset, transfer->data, pitch, transfer->rowBytes, bytes, rows);
         return RTG3D_OK;
     }
 
@@ -6823,7 +6826,7 @@ static __attribute__((noinline)) LONG transferRtgImage(struct Gm206Binding* bind
     if (!whole) {
         CopyMem(shadow, stage, size);
     }
-    transferRows(SysBase, transfer->data, stage + offset, transfer->rowBytes, pitch, bytes, transfer->height);
+    transferRows(SysBase, transfer->data, stage + offset, transfer->rowBytes, pitch, bytes, rows);
 
     // The existing texture upload orders the replacement against prior draws.
     lockSynchronous(card);
@@ -6834,7 +6837,7 @@ static __attribute__((noinline)) LONG transferRtgImage(struct Gm206Binding* bind
         return RTG3D_DEVICE_LOST;
     }
 
-    transferRows(SysBase, transfer->data, shadow + offset, transfer->rowBytes, pitch, bytes, transfer->height);
+    transferRows(SysBase, transfer->data, shadow + offset, transfer->rowBytes, pitch, bytes, rows);
     resource->gpuOwnsLevelZero = FALSE;
     return RTG3D_OK;
 }
