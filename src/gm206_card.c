@@ -5930,8 +5930,9 @@ static BOOL appendRtgImageBarrier(struct Gm206DrawBatch* packet)
 
     packet->words[packet->used++] = 0x20010044;
     packet->words[packet->used++] = 0;
+    // GM206 rejects a nonzero payload for FLUSH_AND_INVALIDATE_ROP_MINI_CACHE.
     packet->words[packet->used++] = 0x200100b5;
-    packet->words[packet->used++] = 1;
+    packet->words[packet->used++] = 0;
     return TRUE;
 }
 
