@@ -172,31 +172,11 @@ unsigned copyGm206FirmwareRom(const struct Gm206HdmiIo* io, uint8_t* image, unsi
     return copyRom(io, image, capacity, true);
 }
 
-static const uint8_t* table(const uint8_t* image, unsigned size, unsigned offset, unsigned version,
-    unsigned header, unsigned stride)
-{
-    if (!offset || offset > size || size - offset < 4) {
-        return 0;
-    }
-    const uint8_t* t = image + offset;
-    if (t[0] != version || t[1] < header || t[3] < stride || (unsigned)t[1] + t[2] * t[3] > size - offset) {
-        return 0;
-    }
-    return t;
-}
-
 // GPIO tags from NVIDIA DCB 4.1. Observe changes on the board's assigned
 // lines without assuming a pin number or polarity for any connector.
 unsigned gm206HotplugLines(const uint8_t* image, unsigned size)
 {
-    if (!image || size < 0x38 || word(image) != 0xaa55) {
-        return 0;
-    }
-    const uint8_t* dcb = table(image, size, word(image + 0x36), 0x41, 0x16, 8);
-    if (!dcb || dword(dcb + 6) != 0x4edcbdcb) {
-        return 0;
-    }
-    const uint8_t* gpio = table(image, size, word(dcb + 10), 0x41, 4, 5);
+    const uint8_t* gpio = gm206GpioTable(image, size);
     if (!gpio) {
         return 0;
     }
@@ -220,15 +200,12 @@ bool gm206DviConnector(unsigned type)
 
 bool findGm206Port(const uint8_t* image, unsigned size, unsigned index, struct Gm206Hdmi* output)
 {
-    if (!image || !output || size < 0x38 || word(image) != 0xaa55) {
+    const uint8_t* dcb = gm206Dcb(image, size);
+    if (!output || !dcb) {
         return false;
     }
-    const uint8_t* dcb = table(image, size, word(image + 0x36), 0x41, 0x16, 8);
-    if (!dcb || dword(dcb + 6) != 0x4edcbdcb) {
-        return false;
-    }
-    const uint8_t* ccb = table(image, size, word(dcb + 4), 0x41, 4, 4);
-    const uint8_t* connectors = table(image, size, word(dcb + 0x14), 0x40, 4, 4);
+    const uint8_t* ccb = gm206RomTable(image, size, word(dcb + 4), 0x41, 4, 4);
+    const uint8_t* connectors = gm206RomTable(image, size, word(dcb + 0x14), 0x40, 4, 4);
     if (!ccb || !connectors) {
         return false;
     }

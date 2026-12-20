@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* Copyright 2014 Red Hat Inc. See COPYING.MIT.
+/* Copyright 2012, 2014, 2015 Red Hat Inc. See COPYING.MIT.
  * NVIDIA option-ROM image layout follows Nouveau bios/image.c, pcir.c and npde.c. */
 #include "gm206_rom.h"
 
@@ -62,4 +62,32 @@ enum Gm206RomStatus inspectGm206RomPart(const uint8_t* part, unsigned available,
     }
     *out = info;
     return GM206_ROM_OK;
+}
+
+const uint8_t* gm206RomTable(const uint8_t* image, unsigned size, unsigned offset, unsigned version,
+    unsigned header, unsigned stride)
+{
+    if (!image || !offset || offset > size || size - offset < 4) {
+        return 0;
+    }
+    const uint8_t* t = image + offset;
+    if (t[0] != version || t[1] < header || t[3] < stride || (unsigned)t[1] + t[2] * t[3] > size - offset) {
+        return 0;
+    }
+    return t;
+}
+
+const uint8_t* gm206Dcb(const uint8_t* image, unsigned size)
+{
+    if (!image || size < 0x38 || word(image) != 0xaa55) {
+        return 0;
+    }
+    const uint8_t* dcb = gm206RomTable(image, size, word(image + 0x36), 0x41, 0x16, 8);
+    return dcb && dword(dcb + 6) == 0x4edcbdcb ? dcb : 0;
+}
+
+const uint8_t* gm206GpioTable(const uint8_t* image, unsigned size)
+{
+    const uint8_t* dcb = gm206Dcb(image, size);
+    return dcb ? gm206RomTable(image, size, word(dcb + 10), 0x41, 4, 5) : 0;
 }

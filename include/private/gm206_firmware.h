@@ -59,3 +59,13 @@ struct Gm206PerformanceLimits {
 };
 
 bool readGm206PerformanceLimits(const uint8_t* image, unsigned size, struct Gm206PerformanceLimits* limits);
+
+// VBIOS 5.0 linear GPIO voltage selection. Pin numbers are indexed by VID bit.
+struct Gm206VoltageTable {
+    uint32_t minimum_uv, maximum_uv, base_uv;
+    int16_t step_uv;
+    uint8_t mask, inverted;
+    uint8_t pins[8];
+};
+
+bool readGm206VoltageTable(const uint8_t* image, unsigned size, struct Gm206VoltageTable* result);

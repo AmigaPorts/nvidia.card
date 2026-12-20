@@ -891,6 +891,10 @@ static BOOL checkDisplay(BPTR file, const struct Board* board)
         FPrintf(file, (CONST_STRPTR)"VBIOS rated MCLK    %lu MHz\n", check.rated_memory_khz / 1000) < 0) {
         return FALSE;
     }
+    if (result == NV_READY && check.requested_uv &&
+        FPrintf(file, (CONST_STRPTR)"GPU VID request     %lu uV\n", check.requested_uv) < 0) {
+        return FALSE;
+    }
     if (result != NV_READY || check.lut_matches < 0) {
         return FPuts(file, "Display LUT   unavailable\n") >= 0;
     }

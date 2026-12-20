@@ -389,3 +389,80 @@ bool readGm206Firmware(const uint8_t* image, unsigned size, struct Gm206Firmware
     *firmware = result;
     return true;
 }
+
+// Voltage table fields per Nouveau nvkm/subdev/bios/volt.c (Copyright 2012
+// Nouveau Community, MIT, see COPYING.MIT). Pin assignments follow NVIDIA DCB 4.1.
+bool readGm206VoltageTable(const uint8_t* image, unsigned size, struct Gm206VoltageTable* result)
+{
+    struct RomLayout layout = {0};
+    if (!image || !result || !romLayout(image, size, &layout)) {
+        return false;
+    }
+
+    const uint8_t* bit = bitHeader(&layout);
+    const uint8_t* power = bit ? bitData(&layout, bit, 'P', 2, 16) : 0;
+    uint32_t pointer = power ? read32(power + 12) : 0;
+    uint32_t offset;
+    if (!pointer || !resolve(&layout, pointer, 24, &offset)) {
+        return false;
+    }
+
+    const uint8_t* table = image + offset;
+    if (table[0] != 0x50 || table[1] < 24 || (table[4] & 3) != 2 || !table[6] ||
+        !resolve(&layout, pointer, table[1] + table[2] * table[3], &offset)) {
+        return false;
+    }
+
+    struct Gm206VoltageTable v = {
+        .minimum_uv = read32(table + 10),
+        .maximum_uv = read32(table + 14),
+        .base_uv = read32(table + 18) & 0x00ffffff,
+        .step_uv = (int16_t)read16(table + 22),
+        .mask = table[6]
+    };
+    if (!v.minimum_uv || v.minimum_uv > v.maximum_uv || !v.base_uv || !v.step_uv) {
+        return false;
+    }
+
+    const uint8_t* gpio = gm206GpioTable(image, layout.legacy_size);
+    if (!gpio) {
+        return false;
+    }
+
+    static const uint8_t vsel[] = {4, 5, 6, 26, 115, 116, 117, 118};
+    unsigned found = 0;
+    bool assigned[64] = {false};
+    for (unsigned i = 0; i < gpio[2]; ++i) {
+        const uint8_t* line = gpio + gpio[1] + i * gpio[3];
+        unsigned j = 0;
+        while (j < sizeof(vsel) && line[1] != vsel[j]) {
+            ++j;
+        }
+        unsigned mask = 1u << j;
+        if (!(v.mask & mask)) {
+            continue;
+        }
+
+        // Require ordinary, complementary outputs. Dedicated lock pins,
+        // hardware-driven signals and PWM regulators need different readers.
+        unsigned pin = line[0] & 63;
+        unsigned drive = line[4] >> 4;
+        if ((found & mask) || assigned[pin] || (line[0] & 0x40) || line[2] ||
+            (line[3] & 0x80) || (drive != 1 && drive != 4)) {
+            return false;
+        }
+
+        found |= mask;
+        assigned[pin] = true;
+        v.pins[j] = pin;
+        if (drive == 1) {
+            v.inverted |= mask;
+        }
+    }
+
+    if (found != v.mask) {
+        return false;
+    }
+    *result = v;
+    return true;
+}

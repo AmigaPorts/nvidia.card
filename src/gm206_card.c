@@ -199,6 +199,7 @@ struct Gm206Card {
     struct Gm206GrConfig gr_config;
     struct Gm206Clocks initial_clocks;
     struct Gm206PerformanceLimits limits;
+    struct Gm206VoltageTable voltage;
     struct Gm206Preos preos;
     struct Gm206VramRange ce_range, acr_range, gr_range;
     struct Gm206AcrSize acr_size;
@@ -981,6 +982,9 @@ static BOOL readFirmware(struct Gm206Card* card)
                 BOOL own_preos = post == GM206_COLD_READY && readGm206Firmware(image, size, &fw) && fw.has_preos;
                 unsigned keep = own_preos ? size : legacy;
                 readGm206PerformanceLimits(image, size, &card->limits);
+                if (!readGm206VoltageTable(image, size, &card->voltage)) {
+                    card->voltage.mask = 0;
+                }
                 card->gr_config_valid = readGm206GrConfig(image, size, &card->gr_config);
                 if (card->gr_config_valid && card->gr_config.controls) {
                     unsigned end = card->gr_config.offset + 4u * (card->gr_config.controls + card->gr_config.values);
@@ -7919,6 +7923,7 @@ LONG readGm206Status(struct List* boards, APTR device, struct NvidiaDisplayCheck
             sample->rated_core_khz = card->limits.rated_gpc_limit * 500UL;
             sample->boost_core_khz = card->limits.boost_gpc_limit * 500UL;
             sample->rated_memory_khz = card->limits.rated_memory_mhz * 1000UL;
+            sample->requested_uv = gm206RequestedVoltage(&card->output.display.registers, &card->voltage);
             sample->lut_matches = checkGm206LinearLut(&card->output, sample->lut_rgb);
         }
         status->temperature = gm206Temperature(&card->output.display.registers);

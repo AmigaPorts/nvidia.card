@@ -76,6 +76,63 @@ static void rejected(const uint8_t* rom, unsigned size)
     assert(!memcmp(&before, &output, sizeof(output)));
 }
 
+static void checkVoltageTable(void)
+{
+    uint8_t rom[2048] = {0};
+    makeRom(rom);
+    const uint8_t token[] = {'P', 2, 16, 0, 0, 1};
+    memcpy(rom + 0x60 + 12, token, sizeof(token));
+    put32(rom + 0x10c, 0x300);
+    uint8_t* table = rom + 1024 + 0x100;
+    table[0] = 0x50;
+    table[1] = 29;
+    table[4] = 2;
+    table[6] = 0x11;
+    put32(table + 10, 825000);
+    put32(table + 14, 1212500);
+    put32(table + 18, 1212500 | 0x01000000);
+    put32(table + 22, 0xffcf2c);
+
+    put32(rom + 0x36, 0x120);
+    uint8_t* dcb = rom + 0x120;
+    dcb[0] = 0x41;
+    dcb[1] = 0x16;
+    dcb[3] = 8;
+    put32(dcb + 6, 0x4edcbdcb);
+    put32(dcb + 10, 0x160);
+    uint8_t* gpio = rom + 0x160;
+    const uint8_t pins[] = {0x41, 6, 3, 5, 0, 0,
+        35, 115, 0, 0, 0x1f, 1, 7, 0, 0, 0, 0x87, 4, 0, 0, 0x4f};
+    memcpy(gpio, pins, sizeof(pins));
+
+    struct Gm206VoltageTable v;
+    assert(readGm206VoltageTable(rom, sizeof(rom), &v));
+    assert(v.mask == 0x11 && v.inverted == 0x10 && v.pins[4] == 35 && v.pins[0] == 7);
+    assert(v.minimum_uv == 825000 && v.maximum_uv == 1212500 && v.base_uv == 1212500 && v.step_uv == -12500);
+
+    table[4] = 3; // PWM
+    assert(!readGm206VoltageTable(rom, sizeof(rom), &v));
+    table[4] = 2;
+    table[6] |= 2; // Missing VSEL1
+    assert(!readGm206VoltageTable(rom, sizeof(rom), &v));
+    table[6] = 0x11;
+    gpio[16] = 35; // Shared pin
+    assert(!readGm206VoltageTable(rom, sizeof(rom), &v));
+    gpio[16] = 7;
+    gpio[17] = 115; // Duplicate VSEL4
+    assert(!readGm206VoltageTable(rom, sizeof(rom), &v));
+    gpio[17] = 4;
+    gpio[20] = 0x6f; // Off state is an input
+    assert(!readGm206VoltageTable(rom, sizeof(rom), &v));
+    gpio[20] = 0x4f;
+    gpio[2] = 255;
+    assert(!readGm206VoltageTable(rom, sizeof(rom), &v));
+    gpio[2] = 3;
+    table[1] = 23;
+    assert(!readGm206VoltageTable(rom, sizeof(rom), &v));
+    assert(!readGm206VoltageTable(rom, sizeof(rom) - 1, &v));
+}
+
 static void checkPerformanceLimits(void)
 {
     uint8_t rom[2048] = {0};
@@ -170,6 +227,7 @@ static void checkBoardClocks(void)
 
 int main(void)
 {
+    checkVoltageTable();
     checkPerformanceLimits();
     checkBoardClocks();
     uint8_t rom[2048] = {0};

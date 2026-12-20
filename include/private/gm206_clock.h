@@ -11,3 +11,8 @@ struct Gm206Clocks {
 };
 
 struct Gm206Clocks readGm206Clocks(const struct NvidiaRegisters* registers);
+
+struct Gm206VoltageTable;
+
+// Return the regulator request in microvolts, or zero if it cannot be decoded.
+uint32_t gm206RequestedVoltage(const struct NvidiaRegisters* registers, const struct Gm206VoltageTable* table);

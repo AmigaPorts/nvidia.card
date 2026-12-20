@@ -3,6 +3,7 @@
  * pmu_level.rs and gm107_clock.rs. See COPYING.MIT and SOURCES.md.
  */
 #include "gm206_clock.h"
+#include "gm206_firmware.h"
 
 static uint32_t readClock(const struct NvidiaRegisters* regs, unsigned offset)
 {
@@ -151,4 +152,47 @@ struct Gm206Clocks readGm206Clocks(const struct NvidiaRegisters* regs)
         clocks.memory_khz = memory;
     }
     return clocks;
+}
+
+// GM107 GPIO output fields per nvdriver gm107_gpio.rs (MIT, see COPYING.MIT).
+// Read the programmed output, never the default state in the ROM.
+static int readVid(const struct NvidiaRegisters* regs, const struct Gm206VoltageTable* table)
+{
+    unsigned vid = 0;
+    for (unsigned i = 0; i < 8; ++i) {
+        if (!(table->mask & (1u << i))) {
+            continue;
+        }
+        unsigned pin = table->pins[i];
+        unsigned offset = 0xd610 + 4 * pin;
+        if (pin >= 64 || regs->size < offset + 4) {
+            return -1;
+        }
+
+        uint32_t line = readClock(regs, offset);
+        if (line & 0x20ff) {
+            // Output disabled or routed to a hardware function.
+            return -1;
+        }
+        vid |= ((line >> 12) & 1u) << i;
+    }
+    return (vid ^ table->inverted) & table->mask;
+}
+
+uint32_t gm206RequestedVoltage(const struct NvidiaRegisters* regs, const struct Gm206VoltageTable* table)
+{
+    if (!regs || !regs->read32 || !table || !table->mask) {
+        return 0;
+    }
+    int vid = readVid(regs, table);
+    if (vid < 0 || vid != readVid(regs, table)) {
+        return 0;
+    }
+
+    // The base is a 24-bit field and the voltage step is signed.
+    int32_t uv = (int32_t)table->base_uv + vid * table->step_uv;
+    if (uv <= 0 || (uint32_t)uv < table->minimum_uv || (uint32_t)uv > table->maximum_uv) {
+        return 0;
+    }
+    return (uint32_t)uv;
 }
