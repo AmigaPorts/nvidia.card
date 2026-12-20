@@ -113,8 +113,62 @@ static void checkVoltage(void)
     assert(!gm206RequestedVoltage(&regs, &table) && !capture.reads);
 }
 
+struct Calibration {
+    unsigned reads;
+    uint32_t version, speedo;
+    bool unstable;
+};
+
+static uint32_t readCalibration(void* context, uint32_t offset)
+{
+    struct Calibration* c = context;
+    assert(offset == 0x0214a0 || offset == 0x0214a8);
+    ++c->reads;
+    if (offset == 0x0214a0) {
+        return c->version;
+    }
+    return c->speedo + (c->unstable && c->reads == 4);
+}
+
+static void checkVoltagePoints(void)
+{
+    struct Calibration c = {.version = 1, .speedo = 1500};
+    struct NvidiaRegisters regs = {&c, 0x0214ac, readCalibration};
+    struct Gm206VoltageMap map = {0};
+    assert(!readGm206VoltagePoints(&regs, &map).speedo && !c.reads);
+    map.version = 1;
+    map.rated = (struct Gm206VoltageCurve){968750, 1131250, 19986946, -8221, 14640};
+    map.boost = (struct Gm206VoltageCurve){1006250, 1206250, 26531187, -14776, 32083};
+    struct Gm206VoltagePoints p = readGm206VoltagePoints(&regs, &map);
+    assert(p.speedo == 1500 && p.rated_uv == 1094945 && p.boost_uv == 1158586);
+    c.speedo = 2000;
+    p = readGm206VoltagePoints(&regs, &map);
+    assert(p.rated_uv == map.rated.minimum_uv && p.boost_uv == map.boost.minimum_uv);
+    c.speedo = 1;
+    p = readGm206VoltagePoints(&regs, &map);
+    assert(p.rated_uv == map.rated.maximum_uv && p.boost_uv == map.boost.maximum_uv);
+
+    c.reads = 0;
+    c.unstable = true;
+    assert(!readGm206VoltagePoints(&regs, &map).speedo);
+    c.unstable = false;
+    c.version = 2;
+    assert(!readGm206VoltagePoints(&regs, &map).speedo);
+    c.version = 1;
+    c.speedo = 0xbadf5001;
+    assert(!readGm206VoltagePoints(&regs, &map).speedo);
+    c.speedo = UINT32_MAX;
+    assert(!readGm206VoltagePoints(&regs, &map).speedo);
+    c.speedo = 0;
+    assert(!readGm206VoltagePoints(&regs, &map).speedo);
+    --regs.size;
+    c.reads = 0;
+    assert(!readGm206VoltagePoints(&regs, &map).speedo && !c.reads);
+}
+
 int main(void)
 {
+    checkVoltagePoints();
     checkVoltage();
     // GTX 960 capture during a timedemo. The memory mode was not recorded.
     struct Capture c = {.source = 3, .divider = 0x87100002, .pll = 0x01030005, .coeff = 0x05063c01,

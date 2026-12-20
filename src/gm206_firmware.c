@@ -191,6 +191,161 @@ static unsigned ratedMemoryMHz(const struct RomLayout* layout, uint32_t pointer,
     return mhz;
 }
 
+// BIT V v1 on GM206. Accept only the known fuse fields. A ROM must never
+// be able to redirect a calibration read to an arbitrary BAR register.
+static bool calibrationFields(const struct RomLayout* layout, const uint8_t* bit)
+{
+    const uint8_t* token = bitData(layout, bit, 'V', 1, 6);
+    if (!token || read16(token + 4)) {
+        return false;
+    }
+
+    unsigned fields = read16(token);
+    unsigned registers = read16(token + 2);
+    uint32_t offset;
+    if (!fields || !registers || !resolve(layout, fields, 3, &offset)) {
+        return false;
+    }
+    const uint8_t* f = layout->image + offset;
+    if (!resolve(layout, registers, 3, &offset)) {
+        return false;
+    }
+    const uint8_t* r = layout->image + offset;
+    if (f[0] != 0x10 || f[1] != 3 || r[0] != 0x10 || r[1] != 13 ||
+        !resolve(layout, fields, 3 + f[1] * f[2], &offset) ||
+        !resolve(layout, registers, 3 + r[1] * r[2], &offset)) {
+        return false;
+    }
+
+    unsigned found = 0;
+    for (unsigned i = 0; i < f[2]; ++i) {
+        const uint8_t* field = f + 3 + i * f[1];
+        if (field[0] != 7 && field[0] != 8) {
+            continue;
+        }
+
+        unsigned mask = field[0] == 7 ? 1 : 2;
+        unsigned last = field[0] == 7 ? 11 : 2;
+        unsigned bits = read16(field + 1);
+        unsigned index = bits >> 10;
+        if ((found & mask) || index >= r[2] || (bits & 0x3ff) != (last << 5)) {
+            return false;
+        }
+        const uint8_t* reg = r + 3 + index * r[1];
+        if (reg[0] != 0x34 || read32(reg + 1) != (field[0] == 7 ? 0x0214a8u : 0x0214a0u) ||
+            read32(reg + 5) || read32(reg + 9)) {
+            return false;
+        }
+        found |= mask;
+    }
+    return found == 3;
+}
+
+// Clock-step and voltage-map layout from Nouveau bios/{cstep,vmap}.c
+// (MIT, see COPYING.MIT). Require an exact, unambiguous GPC2 frequency.
+static struct Gm206VoltageCurve voltageCurve(const uint8_t* steps, unsigned count,
+    const uint8_t* map, unsigned mhz)
+{
+    const struct Gm206VoltageCurve unavailable = {0};
+    unsigned index = 0xff;
+    for (unsigned i = 0; i < count; ++i) {
+        const uint8_t* step = steps + 5 * i;
+        if (read16(step) == mhz) {
+            if (index != 0xff || step[4] >= map[3]) {
+                return unavailable;
+            }
+            index = step[4];
+        }
+    }
+
+    if (!mhz || index >= map[3]) {
+        return unavailable;
+    }
+    const uint8_t* row = map + map[1] + map[2] * index;
+    struct Gm206VoltageCurve curve = {
+        .minimum_uv = read32(row + 2), .maximum_uv = read32(row + 6),
+        .constant = (int32_t)read32(row + 10), .linear = (int32_t)read32(row + 14),
+        .quadratic = (int32_t)read32(row + 18)
+    };
+    if (row[0] != 0 || !curve.minimum_uv || curve.maximum_uv < curve.minimum_uv ||
+        curve.maximum_uv > INT32_MAX) {
+        return unavailable;
+    }
+
+    // Only report a speedo-only curve if every linked adjustment clamps
+    // to zero. A temperature-dependent entry needs a valid thermal sample.
+    for (unsigned length = 1; row[1] != 0xff; ++length) {
+        if (length >= 5 || row[1] >= map[3]) {
+            return unavailable;
+        }
+        row = map + map[1] + map[2] * row[1];
+        if (row[0] > 1 || read32(row + 2) || read32(row + 6)) {
+            return unavailable;
+        }
+    }
+    return curve;
+}
+
+bool readGm206VoltageMap(const uint8_t* image, unsigned size, const struct Gm206PerformanceLimits* limits,
+    struct Gm206VoltageMap* result)
+{
+    struct RomLayout layout = {0};
+    if (!image || !limits || !result || !romLayout(image, size, &layout)) {
+        return false;
+    }
+
+    const uint8_t* bit = bitHeader(&layout);
+    const uint8_t* power = bit ? bitData(&layout, bit, 'P', 2, 0x38) : 0;
+    if (!power || !calibrationFields(&layout, bit)) {
+        return false;
+    }
+
+    uint32_t offset;
+    uint32_t pointer = read32(power + 0x20);
+    if (!pointer || !resolve(&layout, pointer, 12, &offset)) {
+        return false;
+    }
+    const uint8_t* map = image + offset;
+    if (map[0] != 0x20 || (map[1] != 12 && map[1] != 13 && map[1] != 15) ||
+        map[2] != 34 || read16(map + 10) ||
+        !resolve(&layout, pointer, map[1] + map[2] * map[3], &offset)) {
+        return false;
+    }
+
+    pointer = read32(power + 0x34);
+    if (!pointer || !resolve(&layout, pointer, 6, &offset)) {
+        return false;
+    }
+    const uint8_t* table = image + offset;
+    unsigned start = table[1] + table[2] * table[3];
+    if (table[0] != 0x10 || table[1] < 6 || table[2] < 4 || table[4] != 5 ||
+        !resolve(&layout, pointer, start + table[4] * table[5], &offset)) {
+        return false;
+    }
+
+    unsigned count = 0;
+    for (unsigned i = 0; i < table[3]; ++i) {
+        const uint8_t* row = table + table[1] + i * table[2];
+        if (((read16(row) >> 5) & 15) == limits->rated_pstate) {
+            if (count || row[3] >= table[5]) {
+                return false;
+            }
+            count = row[3] + 1;
+        }
+    }
+
+    struct Gm206VoltageMap curves = {
+        .version = map[4] & 7,
+        .rated = voltageCurve(table + start, count, map, limits->rated_gpc_limit),
+        .boost = voltageCurve(table + start, count, map, limits->boost_gpc_limit)
+    };
+    if (!curves.rated.maximum_uv && !curves.boost.maximum_uv) {
+        return false;
+    }
+    *result = curves;
+    return true;
+}
+
 // NVIDIA Virtual P-state Table Specification, version 1.0.
 bool readGm206PerformanceLimits(const uint8_t* image, unsigned size, struct Gm206PerformanceLimits* limits)
 {

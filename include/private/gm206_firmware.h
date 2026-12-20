@@ -60,6 +60,21 @@ struct Gm206PerformanceLimits {
 
 bool readGm206PerformanceLimits(const uint8_t* image, unsigned size, struct Gm206PerformanceLimits* limits);
 
+// A calibrated VMAP entry before voltage-device rounding. A zero maximum
+// indicates that the firmware supplied no usable curve for this clock.
+struct Gm206VoltageCurve {
+    uint32_t minimum_uv, maximum_uv;
+    int32_t constant, linear, quadratic;
+};
+
+struct Gm206VoltageMap {
+    struct Gm206VoltageCurve rated, boost;
+    uint8_t version;
+};
+
+bool readGm206VoltageMap(const uint8_t* image, unsigned size, const struct Gm206PerformanceLimits* limits,
+    struct Gm206VoltageMap* result);
+
 // VBIOS 5.0 linear GPIO voltage selection. Pin numbers are indexed by VID bit.
 struct Gm206VoltageTable {
     uint32_t minimum_uv, maximum_uv, base_uv;

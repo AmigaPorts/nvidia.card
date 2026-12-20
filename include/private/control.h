@@ -61,4 +61,5 @@ struct NvidiaDisplayCheck {
     // Appended in 1.36. Firmware values, separate from the live clock sample.
     ULONG boost_core_khz, rated_memory_khz;
     ULONG requested_uv; // GPIO regulator request, not a sensor measurement.
+    ULONG speedo, rated_curve_uv, boost_curve_uv;
 };

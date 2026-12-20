@@ -895,6 +895,18 @@ static BOOL checkDisplay(BPTR file, const struct Board* board)
         FPrintf(file, (CONST_STRPTR)"GPU VID request     %lu uV\n", check.requested_uv) < 0) {
         return FALSE;
     }
+    if (result == NV_READY && check.speedo &&
+        FPrintf(file, (CONST_STRPTR)"GPU speedo fuse     %lu\n", check.speedo) < 0) {
+        return FALSE;
+    }
+    if (result == NV_READY && check.rated_curve_uv &&
+        FPrintf(file, (CONST_STRPTR)"Rated clock curve   %lu uV before VID rounding\n", check.rated_curve_uv) < 0) {
+        return FALSE;
+    }
+    if (result == NV_READY && check.boost_curve_uv &&
+        FPrintf(file, (CONST_STRPTR)"Boost clock curve   %lu uV before VID rounding\n", check.boost_curve_uv) < 0) {
+        return FALSE;
+    }
     if (result != NV_READY || check.lut_matches < 0) {
         return FPuts(file, "Display LUT   unavailable\n") >= 0;
     }

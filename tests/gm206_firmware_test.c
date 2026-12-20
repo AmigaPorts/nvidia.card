@@ -225,8 +225,87 @@ static void checkBoardClocks(void)
     assert(result.rated_gpc_limit == 2380 && result.boost_gpc_limit == 2506);
 }
 
+static void checkVoltageMap(void)
+{
+    uint8_t rom[2048] = {0};
+    makeRom(rom);
+    const uint8_t tokens[] = {'P', 2, 0x38, 0, 0, 1, 'V', 1, 6, 0, 0x40, 1};
+    memcpy(rom + 0x60 + 12, tokens, sizeof(tokens));
+    put32(rom + 0x120, 0x400);
+    put32(rom + 0x134, 0x300);
+    put32(rom + 0x140, 0x01800150);
+    const uint8_t fields[] = {0x10, 3, 2, 8, 0x40, 0x04, 7, 0x60, 1};
+    memcpy(rom + 0x150, fields, sizeof(fields));
+    const uint8_t registers[] = {0x10, 13, 2, 0x34, 0xa8, 0x14, 2, [16] = 0x34, 0xa0, 0x14, 2};
+    memcpy(rom + 0x180, registers, sizeof(registers));
+
+    // The rated row selects the first two steps. The third belongs to
+    // a separate clock range and repeats the first frequency.
+    uint8_t* steps = rom + 0x500;
+    const uint8_t clocks[] = {0x10, 6, 4, 1, 5, 3, 0xe0, 1, 0, 1,
+        0x4c, 9, 0, 1, 1, 0xca, 9, 0, 1, 0, 0x4c, 9, 0, 2, 2};
+    memcpy(steps, clocks, sizeof(clocks));
+    uint8_t* map = rom + 0x600;
+    const uint8_t header[] = {0x20, 15, 34, 3, 0x81};
+    memcpy(map, header, sizeof(header));
+    uint8_t* boost = map + 15;
+    uint8_t* rated = boost + 34;
+    uint8_t* adjustment = rated + 34;
+    memset(boost, 0, 3 * 34);
+    boost[1] = 2;
+    rated[1] = 0xff;
+    adjustment[0] = 1;
+    adjustment[1] = 0xff;
+    put32(boost + 2, 950000);
+    put32(boost + 6, 1100000);
+    put32(rated + 2, 900000);
+    put32(rated + 6, 1050000);
+    put32(rated + 10, 14000000);
+    put32(rated + 14, -4200);
+    put32(rated + 18, 11000);
+
+    const struct Gm206PerformanceLimits limits = {
+        .rated_pstate = 15, .rated_gpc_limit = 2380, .boost_gpc_limit = 2506
+    };
+    struct Gm206VoltageMap result;
+    assert(readGm206VoltageMap(rom, sizeof(rom), &limits, &result));
+    assert(result.version == 1 && result.rated.minimum_uv == 900000 && result.boost.maximum_uv == 1100000);
+    assert(result.rated.constant == 14000000 && result.rated.linear == -4200 && result.rated.quadratic == 11000);
+
+    // Nonzero thermal adjustments, loops and invalid indices invalidate
+    // only the clock using the affected chain.
+    put32(adjustment + 6, 12500);
+    assert(readGm206VoltageMap(rom, sizeof(rom), &limits, &result));
+    assert(result.rated.maximum_uv && !result.boost.maximum_uv);
+    put32(adjustment + 6, 0);
+    adjustment[1] = 2;
+    assert(readGm206VoltageMap(rom, sizeof(rom), &limits, &result) && !result.boost.maximum_uv);
+    adjustment[1] = 3;
+    assert(readGm206VoltageMap(rom, sizeof(rom), &limits, &result) && !result.boost.maximum_uv);
+    steps[9] = 2;
+    assert(!readGm206VoltageMap(rom, sizeof(rom), &limits, &result));
+    steps[9] = 3;
+    assert(!readGm206VoltageMap(rom, sizeof(rom), &limits, &result));
+    steps[9] = 1;
+
+    // Do not accept rewired fields or firmware-supplied MMIO addresses.
+    rom[0x158] = 0x0d;
+    assert(!readGm206VoltageMap(rom, sizeof(rom), &limits, &result));
+    rom[0x158] = 1;
+    rom[0x184] ^= 4;
+    assert(!readGm206VoltageMap(rom, sizeof(rom), &limits, &result));
+    rom[0x184] ^= 4;
+    map[10] = 1;
+    assert(!readGm206VoltageMap(rom, sizeof(rom), &limits, &result));
+    map[10] = 0;
+    assert(readGm206VoltageMap(rom, sizeof(rom), &limits, &result));
+    map[3] = 255;
+    assert(!readGm206VoltageMap(rom, sizeof(rom), &limits, &result));
+}
+
 int main(void)
 {
+    checkVoltageMap();
     checkVoltageTable();
     checkPerformanceLimits();
     checkBoardClocks();

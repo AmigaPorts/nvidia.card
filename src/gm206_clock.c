@@ -196,3 +196,51 @@ uint32_t gm206RequestedVoltage(const struct NvidiaRegisters* regs, const struct 
     }
     return (uint32_t)uv;
 }
+
+// VMAP 2.0 mode 0 arithmetic from nvdriver vbios_voltage_map_eval.rs at
+// e4159100d714 (MIT, COPYING.MIT). A 12-bit speedo bounds both products
+// even with full-width signed coefficients. Keep both rounding steps.
+static uint32_t curveVoltage(const struct Gm206VoltageCurve* curve, uint32_t speedo)
+{
+    if (!curve->maximum_uv) {
+        return 0;
+    }
+
+    int64_t square = ((int64_t)curve->quadratic * speedo * speedo + 5000) / 10000;
+    int64_t uv = (curve->constant + (int64_t)curve->linear * speedo + square + 5) / 10;
+    if (uv > INT32_MAX || uv < INT32_MIN) {
+        return 0;
+    }
+    if (uv < curve->minimum_uv) {
+        return curve->minimum_uv;
+    }
+    if (uv > curve->maximum_uv) {
+        return curve->maximum_uv;
+    }
+    return uv;
+}
+
+struct Gm206VoltagePoints readGm206VoltagePoints(const struct NvidiaRegisters* regs,
+    const struct Gm206VoltageMap* map)
+{
+    struct Gm206VoltagePoints points = {0};
+    if (!regs || !regs->read32 || regs->size < 0x0214ac || !map ||
+        (!map->rated.maximum_uv && !map->boost.maximum_uv)) {
+        return points;
+    }
+
+    // Only the two fuse fields validated by readGm206VoltageMap. Leave
+    // calibration unavailable on a mismatch rather than assuming a midpoint.
+    uint32_t version = readClock(regs, 0x0214a0);
+    uint32_t speedo = readClock(regs, 0x0214a8);
+    if (version == UINT32_MAX || (version & 7) != map->version ||
+        !(speedo & 0xfff) || (speedo & 0xfff) == 0xfff ||
+        version != readClock(regs, 0x0214a0) || speedo != readClock(regs, 0x0214a8)) {
+        return points;
+    }
+
+    points.speedo = speedo & 0xfff;
+    points.rated_uv = curveVoltage(&map->rated, points.speedo);
+    points.boost_uv = curveVoltage(&map->boost, points.speedo);
+    return points;
+}
