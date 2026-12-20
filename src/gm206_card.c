@@ -4099,31 +4099,31 @@ static ULONG indexValue(const UBYTE* address, unsigned bytes)
     return value;
 }
 
-static BOOL stageSourceIndices(UWORD* output, const struct Gm206IndexSource* source,
-    ULONG count, ULONG vertices)
+// decodeRtgIndices has validated the full range in this binding's buffer.
+// Subtracting its minimum from both halves cannot borrow across indices.
+static void stageSourceIndices(UWORD* output, const struct Gm206IndexSource* source, ULONG count)
 {
     const UBYTE* address = source->values;
+    ULONG lowest = source->lowest;
     if (source->width == 2 && !((uintptr_t)address & 1)) {
-        const AlignedIndexWord* input = (const AlignedIndexWord*)address;
-        ULONG lowest = source->lowest;
-        for (ULONG i = 0; i < count; ++i) {
-            ULONG index = input[i] - lowest;
-            if (index >= vertices) {
-                return FALSE;
-            }
-            output[i] = __builtin_bswap16(index);
+        const VertexWord* input = (const VertexWord*)address;
+        VertexWord* pairs = (VertexWord*)output;
+        ULONG bias = (lowest << 16) | lowest;
+        for (ULONG i = 0; i < count / 2; ++i) {
+            ULONG pair = __builtin_bswap32(input[i] - bias);
+            pairs[i] = (pair << 16) | (pair >> 16);
         }
-        return TRUE;
+
+        if (count & 1) {
+            const AlignedIndexWord* words = (const AlignedIndexWord*)address;
+            output[count - 1] = __builtin_bswap16(words[count - 1] - lowest);
+        }
+        return;
     }
 
     for (ULONG i = 0; i < count; ++i, address += source->width) {
-        ULONG index = indexValue(address, source->width) - source->lowest;
-        if (index >= vertices) {
-            return FALSE;
-        }
-        output[i] = __builtin_bswap16(index);
+        output[i] = __builtin_bswap16(indexValue(address, source->width) - lowest);
     }
-    return TRUE;
 }
 
 static BOOL appendProgram(struct Gm206Card* card, struct ProgramBatch* batch,
@@ -4205,9 +4205,7 @@ static BOOL appendProgram(struct Gm206Card* card, struct ProgramBatch* batch,
 
             UWORD* output = (UWORD*)cpu;
             if (source) {
-                if (!stageSourceIndices(output, source, member->index_count, draw->vertices)) {
-                    return FALSE;
-                }
+                stageSourceIndices(output, source, member->index_count);
                 if (previous) {
                     *previous = (struct Gm206StagedIndices){*source, indices.address, member->index_count, draw->vertices};
                     slices->validIndices = TRUE;
@@ -6638,6 +6636,11 @@ struct Gm206RtgStream {
     uint64_t after;
 };
 
+struct Gm206IndexBounds {
+    const UBYTE* values;
+    ULONG count, width, lowest, highest;
+};
+
 struct Gm206RtgResource {
     struct Gm206RtgResource* next;
     RTG3DHandle handle;
@@ -6646,7 +6649,10 @@ struct Gm206RtgResource {
     ULONG byteSize;
     ULONG stagedVertexBytes;
     BOOL gpuOwnsLevelZero;
-    ULONG levels[sizeof(((struct Gm206MipLayout*)0)->levels) / sizeof(struct Gm206MipLevel)];
+    union {
+        ULONG levels[sizeof(((struct Gm206MipLayout*)0)->levels) / sizeof(struct Gm206MipLevel)];
+        struct Gm206IndexBounds indexBounds;
+    };
     UBYTE bytes[];
 };
 
@@ -7253,6 +7259,7 @@ static LONG transferRtgResource(APTR context, const struct RTG3DTransfer* transf
     }
 
     if (upload) {
+        resource->indexBounds.values = NULL;
         resource->stagedVertexBytes = 0;
         if (resource->stream) {
             retireRtgStream(binding, resource);
@@ -7520,13 +7527,8 @@ static BOOL packRtgUniforms(struct Gm206Binding* binding, struct Gm206RtgProgram
     return TRUE;
 }
 
-struct Gm206IndexBounds {
-    const UBYTE* values;
-    ULONG count, width, lowest, highest;
-};
-
 static LONG decodeRtgIndices(struct Gm206Binding* binding, const struct RTG3DDraw* draw,
-    struct Gm206RtgDraw* prepared, ULONG* first, struct Gm206IndexBounds* bounds)
+    struct Gm206RtgDraw* prepared, ULONG* first)
 {
     *first = draw->first;
     prepared->draw.vertices = draw->count;
@@ -7545,7 +7547,10 @@ static LONG decodeRtgIndices(struct Gm206Binding* binding, const struct RTG3DDra
     ULONG lowest = UINT32_MAX;
     ULONG highest = 0;
     const UBYTE* values = resource->bytes + draw->indexOffset;
-    if (bounds && bounds->values == values && bounds->count == draw->count && bounds->width == bytes) {
+    // A buffer owns its bytes until the next upload. Cache only the raw
+    // extrema so each draw still validates its own signed base vertex.
+    struct Gm206IndexBounds* bounds = &resource->indexBounds;
+    if (bounds->values == values && bounds->count == draw->count && bounds->width == bytes) {
         lowest = bounds->lowest;
         highest = bounds->highest;
     } else {
@@ -7573,9 +7578,7 @@ static LONG decodeRtgIndices(struct Gm206Binding* binding, const struct RTG3DDra
             }
         }
 
-        if (bounds) {
-            *bounds = (struct Gm206IndexBounds){values, draw->count, bytes, lowest, highest};
-        }
+        *bounds = (struct Gm206IndexBounds){values, draw->count, bytes, lowest, highest};
     }
 
     // The base applies uniformly, so the two extrema validate the whole range.
@@ -7819,7 +7822,7 @@ static BOOL prepareRtgRaster(const struct RTG3DRasterState* raster, struct Gm206
 }
 
 static LONG prepareRtgDraw(struct Gm206Binding* binding, const struct RTG3DDraw* draw,
-    struct Gm206RtgDraw* prepared, BOOL mayAllocate, struct Gm206IndexBounds* indexBounds,
+    struct Gm206RtgDraw* prepared, BOOL mayAllocate,
     struct Gm206RtgResource* const* written, ULONG writtenCount)
 {
     prepared->command.draw = NULL;
@@ -7871,7 +7874,7 @@ static LONG prepareRtgDraw(struct Gm206Binding* binding, const struct RTG3DDraw*
     }
 
     ULONG first;
-    LONG status = decodeRtgIndices(binding, draw, prepared, &first, indexBounds);
+    LONG status = decodeRtgIndices(binding, draw, prepared, &first);
     if (status == RTG3D_OK) {
         status = prepareRtgVertices(binding, program, bindings, prepared, first, mayAllocate);
     }
@@ -7955,7 +7958,6 @@ static LONG submitRtgDraws(struct Gm206Binding* binding, const struct RTG3DComma
     struct ExecBase* SysBase = card->exec;
     struct ProgramBatch batch = {.bytes = card->async.slot_bytes};
     struct Gm206DrawTarget target = {0};
-    struct Gm206IndexBounds indexBounds = {0};
     struct Gm206RtgResource* written[GM206_RTG_DRAW_BATCH_MAX];
     ULONG writtenCount = 0;
     unsigned slot = 0;
@@ -7969,7 +7971,7 @@ static LONG submitRtgDraws(struct Gm206Binding* binding, const struct RTG3DComma
             // Allocations can reenter card drawing. After taking a staging slot
             // prepare the remaining draws without calling Picasso96 allocation.
             status = prepareRtgDraw(binding, &commands[i].data.draw, prepared, !locked,
-                count > 1 ? &indexBounds : NULL, written, writtenCount);
+                written, writtenCount);
             if (status != RTG3D_OK || !prepared->command.draw) {
                 continue;
             }
