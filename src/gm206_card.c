@@ -8117,6 +8117,11 @@ LONG readGm206Status(struct List* boards, APTR device, struct NvidiaDisplayCheck
         }
         ReleaseSemaphore(&card->display_lock);
 
+        if (sample->state_curve_uv && sample->rated_curve_uv && card->voltage.mask) {
+            uint32_t floor = gm206VoltageFloor(&card->voltage, sample->rated_curve_uv, sample->state_curve_uv);
+            sample->rated_floor_uv = floor ? floor : UINT32_MAX;
+        }
+
         struct Gm206Clocks clocks = readGm206Clocks(&card->output.display.registers);
         status->core_khz = clocks.core_khz;
         status->memory_khz = clocks.memory_khz;

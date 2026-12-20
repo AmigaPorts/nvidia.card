@@ -912,6 +912,16 @@ static BOOL checkDisplay(BPTR file, const struct Board* board)
             check.state_curve_uv, check.temperature_fixed >> 8, ((check.temperature_fixed & 255) * 100 + 128) >> 8) < 0) {
         return FALSE;
     }
+    if (result == NV_READY && check.rated_floor_uv) {
+        if (check.rated_floor_uv == ~0UL) {
+            if (FPuts(file, "Rated curves        no matching GPIO voltage level\n") < 0) {
+                return FALSE;
+            }
+        } else if (FPrintf(file, (CONST_STRPTR)"Rated curves        %lu uV GPIO floor (estimate)\n",
+            check.rated_floor_uv) < 0) {
+            return FALSE;
+        }
+    }
     if (result != NV_READY || check.lut_matches < 0) {
         return FPuts(file, "Display LUT   unavailable\n") >= 0;
     }

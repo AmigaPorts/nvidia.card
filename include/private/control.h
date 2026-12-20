@@ -63,4 +63,5 @@ struct NvidiaDisplayCheck {
     ULONG requested_uv; // GPIO regulator request, not a sensor measurement.
     ULONG speedo, rated_curve_uv, boost_curve_uv;
     ULONG state_curve_uv, temperature_fixed;
+    ULONG rated_floor_uv; // Diagnostic only. Zero if unknown, ~0 if no VID fits.
 };

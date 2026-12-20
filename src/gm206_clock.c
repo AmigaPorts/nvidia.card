@@ -179,6 +179,39 @@ static int readVid(const struct NvidiaRegisters* regs, const struct Gm206Voltage
     return (vid ^ table->inverted) & table->mask;
 }
 
+static uint32_t voltageAtVid(const struct Gm206VoltageTable* table, unsigned vid)
+{
+    // The base is a 24-bit field and the voltage step is signed.
+    int32_t uv = (int32_t)table->base_uv + (int32_t)vid * table->step_uv;
+    if (uv <= 0 || (uint32_t)uv < table->minimum_uv || (uint32_t)uv > table->maximum_uv) {
+        return 0;
+    }
+    return uv;
+}
+
+uint32_t gm206VoltageFloor(const struct Gm206VoltageTable* table, uint32_t clock_uv, uint32_t state_uv)
+{
+    if (!table || !table->mask || !table->step_uv || !clock_uv || !state_uv) {
+        return 0;
+    }
+
+    // Only the VID bits wired on this board are selectable. The voltage
+    // step can be negative, so a larger VID need not mean a higher voltage.
+    uint32_t floor = clock_uv > state_uv ? clock_uv : state_uv;
+    uint32_t best = 0;
+    for (unsigned vid = 0; vid <= table->mask; ++vid) {
+        if (vid & ~table->mask) {
+            continue;
+        }
+
+        uint32_t uv = voltageAtVid(table, vid);
+        if (uv >= floor && (!best || uv < best)) {
+            best = uv;
+        }
+    }
+    return best;
+}
+
 uint32_t gm206RequestedVoltage(const struct NvidiaRegisters* regs, const struct Gm206VoltageTable* table)
 {
     if (!regs || !regs->read32 || !table || !table->mask) {
@@ -189,12 +222,7 @@ uint32_t gm206RequestedVoltage(const struct NvidiaRegisters* regs, const struct 
         return 0;
     }
 
-    // The base is a 24-bit field and the voltage step is signed.
-    int32_t uv = (int32_t)table->base_uv + vid * table->step_uv;
-    if (uv <= 0 || (uint32_t)uv < table->minimum_uv || (uint32_t)uv > table->maximum_uv) {
-        return 0;
-    }
-    return (uint32_t)uv;
+    return voltageAtVid(table, vid);
 }
 
 // VMAP 2.0 mode 0 arithmetic from nvdriver vbios_voltage_map_eval.rs at

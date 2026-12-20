@@ -79,6 +79,31 @@ static uint32_t readLine(void* context, uint32_t offset)
     return c->unstable && c->reads == 4 ? c->second ^ 0x1000 : c->second;
 }
 
+static void checkVoltageFloor(void)
+{
+    struct Gm206VoltageTable table = {.mask = 0x1f, .minimum_uv = 825000, .maximum_uv = 1212500,
+        .base_uv = 1212500, .step_uv = -12500};
+
+    assert(gm206VoltageFloor(&table, 999813, 988266) == 1000000);
+    assert(gm206VoltageFloor(&table, 1000000, 1000001) == 1012500);
+    assert(gm206VoltageFloor(&table, 825000, 825000) == 825000);
+    assert(gm206VoltageFloor(&table, 1212500, 825000) == 1212500);
+    assert(!gm206VoltageFloor(&table, 1212501, 825000));
+    assert(!gm206VoltageFloor(&table, 0, 825000));
+    assert(!gm206VoltageFloor(&table, 825000, 0));
+
+    table.mask = 0x11;
+    table.inverted = 0x10;
+    assert(gm206VoltageFloor(&table, 1012501, 825000) == 1200000);
+    table.step_uv = 12500;
+    table.base_uv = 825000;
+    assert(gm206VoltageFloor(&table, 825000, 837501) == 1025000);
+    table.maximum_uv = 1024999;
+    assert(!gm206VoltageFloor(&table, 825000, 837501));
+    table.mask = 0;
+    assert(!gm206VoltageFloor(&table, 825000, 825000));
+}
+
 static void checkVoltage(void)
 {
     struct VoltageCapture capture = {.first = 0x1000, .second = 0};
@@ -194,6 +219,7 @@ int main(void)
     checkStateVoltage();
     checkVoltagePoints();
     checkVoltage();
+    checkVoltageFloor();
     // GTX 960 capture during a timedemo. The memory mode was not recorded.
     struct Capture c = {.source = 3, .divider = 0x87100002, .pll = 0x01030005, .coeff = 0x05063c01,
         .memory = 0x11, .ref_coeff = 0x00021d01, .mode = UINT32_MAX};
