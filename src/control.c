@@ -836,6 +836,20 @@ static BOOL reportLink(BPTR file, const struct NvidiaLinkCheck* link)
     return TRUE;
 }
 
+static BOOL reportVoltageFloor(BPTR file, const char* name, ULONG floor, ULONG ceiling)
+{
+    if (!floor) {
+        return TRUE;
+    }
+    if (floor == ~0UL) {
+        return FPrintf(file, (CONST_STRPTR)"%s curves        no matching GPIO voltage level\n", (ULONG)name) >= 0;
+    }
+
+    const char* warning = ceiling && floor > ceiling ? " above VMAP ceiling" : "";
+    return FPrintf(file, (CONST_STRPTR)"%s curves        %lu uV GPIO floor (estimate)%s\n",
+        (ULONG)name, floor, (ULONG)warning) >= 0;
+}
+
 static BOOL checkDisplay(BPTR file, const struct Board* board)
 {
     if (board->id != 0x1401 || !NvidiaBase || NvidiaBase->lib_Version != 1 ||
@@ -912,13 +926,17 @@ static BOOL checkDisplay(BPTR file, const struct Board* board)
             check.state_curve_uv, check.temperature_fixed >> 8, ((check.temperature_fixed & 255) * 100 + 128) >> 8) < 0) {
         return FALSE;
     }
-    if (result == NV_READY && check.rated_floor_uv) {
-        if (check.rated_floor_uv == ~0UL) {
-            if (FPuts(file, "Rated curves        no matching GPIO voltage level\n") < 0) {
+    if (result == NV_READY && (check.rated_floor_uv || check.boost_floor_uv)) {
+        if (check.voltage_ceiling_uv) {
+            if (FPrintf(file, (CONST_STRPTR)"VMAP ceiling        %lu uV\n", check.voltage_ceiling_uv) < 0) {
                 return FALSE;
             }
-        } else if (FPrintf(file, (CONST_STRPTR)"Rated curves        %lu uV GPIO floor (estimate)\n",
-            check.rated_floor_uv) < 0) {
+        } else if (FPuts(file, "VMAP ceiling        unavailable\n") < 0) {
+            return FALSE;
+        }
+
+        if (!reportVoltageFloor(file, "Rated", check.rated_floor_uv, check.voltage_ceiling_uv) ||
+            !reportVoltageFloor(file, "Boost", check.boost_floor_uv, check.voltage_ceiling_uv)) {
             return FALSE;
         }
     }

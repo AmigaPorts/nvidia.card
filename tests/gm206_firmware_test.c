@@ -287,17 +287,29 @@ static void checkVoltageMap(void)
     put32(pair + 10, 1);
     put32(adjustment + 2, 0x003fffff);
     assert(readGm206VoltageMap(rom, sizeof(rom), &state, &result));
-    assert(result.term_count == 4 && result.terms[0].mode == 3);
-    assert(result.terms[0].left == 1 && result.terms[0].right == 2);
-    assert(result.terms[2].next == 3 && result.terms[3].minimum_uv == -1);
+    assert(result.state.count == 4 && result.state.terms[0].mode == 3);
+    assert(result.state.terms[0].left == 1 && result.state.terms[0].right == 2);
+    assert(result.state.terms[2].next == 3 && result.state.terms[3].minimum_uv == -1);
+
+    // The limit indices need not be consecutive. Invalid limit chains
+    // must not suppress the independent P-state or clock curves.
+    map[7] = 1;
+    map[12] = 3;
+    map[8] = 0;
+    assert(readGm206VoltageMap(rom, sizeof(rom), &state, &result));
+    assert(result.limits[0].count == 1 && result.limits[1].count == 4 && result.limits[2].count == 2);
+    map[12] = 0xff;
+    assert(readGm206VoltageMap(rom, sizeof(rom), &state, &result));
+    assert(!result.limits[1].count && result.state.count == 4);
+    map[12] = 0;
 
     pair[11] = 3;
-    assert(readGm206VoltageMap(rom, sizeof(rom), &state, &result) && !result.term_count);
+    assert(readGm206VoltageMap(rom, sizeof(rom), &state, &result) && !result.state.count);
     pair[11] = 4;
-    assert(readGm206VoltageMap(rom, sizeof(rom), &state, &result) && !result.term_count);
+    assert(readGm206VoltageMap(rom, sizeof(rom), &state, &result) && !result.state.count);
     pair[11] = 0;
     state.voltage_request |= 0x4000;
-    assert(readGm206VoltageMap(rom, sizeof(rom), &state, &result) && !result.term_count);
+    assert(readGm206VoltageMap(rom, sizeof(rom), &state, &result) && !result.state.count);
     put32(adjustment + 2, 0);
     map[3] = 3;
 

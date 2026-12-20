@@ -194,13 +194,13 @@ static void checkVoltagePoints(void)
 static void checkStateVoltage(void)
 {
     struct Gm206VoltageMap map = {
-        .terms = {
+        .state.terms = {
             {.mode = 3, .left = 1, .right = 2, .minimum_uv = 825000, .maximum_uv = 1212500},
             {.next = 3, .minimum_uv = 944652, .maximum_uv = 1039298, .coefficient = {14255620, -2607}},
             {.minimum_uv = 960000, .maximum_uv = 960000},
             {.mode = 1, .maximum_uv = 50000, .coefficient = {777970, 0, -44}}
         },
-        .term_count = 4
+        .state.count = 4
     };
 
     // The thermal term raises the first chain above the second at 30 C.
@@ -210,7 +210,19 @@ static void checkStateVoltage(void)
     assert(!gm206StateVoltage(&map, 2000, 0));
     assert(!gm206StateVoltage(&map, 2000, 0x8000));
     assert(!gm206StateVoltage(&map, 0, 30 * 256));
-    map.terms[0].left = 4;
+    assert(!gm206VoltageCeiling(&map, 2000, 30 * 256));
+    for (unsigned i = 0; i < 3; ++i) {
+        map.limits[i] = map.state;
+    }
+    assert(gm206VoltageCeiling(&map, 2000, 30 * 256) == 970881);
+    map.limits[1].terms[0].maximum_uv = 965000;
+    assert(gm206VoltageCeiling(&map, 2000, 30 * 256) == 965000);
+    assert(gm206VoltageCeiling(&map, 2000, 60 * 256) == 960000);
+    map.limits[2].terms[0].left = 4;
+    assert(!gm206VoltageCeiling(&map, 2000, 30 * 256));
+    assert(gm206StateVoltage(&map, 2000, 30 * 256) == 970881);
+
+    map.state.terms[0].left = 4;
     assert(!gm206StateVoltage(&map, 2000, 30 * 256));
 }
 

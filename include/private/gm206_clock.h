@@ -28,6 +28,9 @@ struct Gm206VoltagePoints readGm206VoltagePoints(const struct NvidiaRegisters* r
 // Zero means unavailable. This excludes clock-step and other voltage requests.
 uint32_t gm206StateVoltage(const struct Gm206VoltageMap* map, uint32_t speedo, unsigned temperature);
 
+// Smallest of the three VMAP header limits, or zero if any is unknown.
+uint32_t gm206VoltageCeiling(const struct Gm206VoltageMap* map, uint32_t speedo, unsigned temperature);
+
 // Lowest GPIO level covering both raw curves. Zero indicates missing data
 // or an unreachable level. This does not account for other firmware limits.
 uint32_t gm206VoltageFloor(const struct Gm206VoltageTable* table, uint32_t clock_uv, uint32_t state_uv);

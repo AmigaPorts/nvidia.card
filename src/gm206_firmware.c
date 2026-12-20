@@ -267,13 +267,9 @@ static int32_t signedVoltageField(const uint8_t* value)
 // parent, so evaluating backwards needs no recursion or firmware pointers.
 // Cycles and oversized trees exhaust the bound and invalidate only this
 // request. No partial tree is used.
-static unsigned voltageTerms(const uint8_t* map, unsigned request, struct Gm206VoltageTerm* terms)
+static unsigned voltageTerms(const uint8_t* map, uint8_t root, struct Gm206VoltageTerm* terms)
 {
-    if ((request & 0xff00) != 0x0800) {
-        return 0;
-    }
-
-    uint8_t index[GM206_MAX_VOLTAGE_TERMS] = {request & 0xff};
+    uint8_t index[GM206_MAX_VOLTAGE_TERMS] = {root};
     uint8_t length[GM206_MAX_VOLTAGE_TERMS] = {1};
     unsigned count = 1;
     for (unsigned i = 0; i < count; ++i) {
@@ -423,7 +419,16 @@ bool readGm206VoltageMap(const uint8_t* image, unsigned size, const struct Gm206
     result->version = map[4] & 7;
     result->rated = rated;
     result->boost = boost;
-    result->term_count = voltageTerms(map, limits->voltage_request, result->terms);
+    result->state.count = (limits->voltage_request & 0xff00) == 0x0800 ?
+        voltageTerms(map, limits->voltage_request & 0xff, result->state.terms) : 0;
+
+    // VMAP 2.0 header entries (nvdriver, reports/vbios-voltage-map-rea).
+    // Only report a ceiling when all three limit chains are available.
+    static const uint8_t fields[] = {7, 12, 8};
+    for (unsigned i = 0; i < sizeof(fields); ++i) {
+        struct Gm206VoltageRequest* request = &result->limits[i];
+        request->count = map[1] > fields[i] ? voltageTerms(map, map[fields[i]], request->terms) : 0;
+    }
     return true;
 }
 

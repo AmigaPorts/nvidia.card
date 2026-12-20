@@ -269,9 +269,9 @@ static int32_t thermalVoltage(const int32_t* c, uint32_t speedo, uint32_t temper
     return whole * 1000000 + (int32_t)(fraction / 4295) + (fraction % 4295 > 2147);
 }
 
-uint32_t gm206StateVoltage(const struct Gm206VoltageMap* map, uint32_t speedo, unsigned temperature)
+static uint32_t evaluateVoltage(const struct Gm206VoltageRequest* request, uint32_t speedo, unsigned temperature)
 {
-    if (!map || !map->term_count || map->term_count > GM206_MAX_VOLTAGE_TERMS ||
+    if (!request->count || request->count > GM206_MAX_VOLTAGE_TERMS ||
         !speedo || speedo >= 0xfff || !temperature || temperature > 0x7fff) {
         return 0;
     }
@@ -279,14 +279,14 @@ uint32_t gm206StateVoltage(const struct Gm206VoltageMap* map, uint32_t speedo, u
     // Mode 3 compares complete signed chains. Clamp each term before
     // adding its adjustment. Sixteen signed 22-bit terms fit in int32_t.
     int32_t values[GM206_MAX_VOLTAGE_TERMS];
-    for (unsigned i = map->term_count; i-- > 0;) {
-        const struct Gm206VoltageTerm* term = &map->terms[i];
+    for (unsigned i = request->count; i-- > 0;) {
+        const struct Gm206VoltageTerm* term = &request->terms[i];
         const int32_t* c = term->coefficient;
         int32_t uv;
 
         if (term->mode == 3) {
             if (term->left <= i || term->right <= i ||
-                term->left >= map->term_count || term->right >= map->term_count) {
+                term->left >= request->count || term->right >= request->count) {
                 return 0;
             }
             int32_t left = values[term->left];
@@ -311,7 +311,7 @@ uint32_t gm206StateVoltage(const struct Gm206VoltageMap* map, uint32_t speedo, u
             uv = term->maximum_uv;
         }
         if (term->next) {
-            if (term->next <= i || term->next >= map->term_count) {
+            if (term->next <= i || term->next >= request->count) {
                 return 0;
             }
             uv += values[term->next];
@@ -319,6 +319,30 @@ uint32_t gm206StateVoltage(const struct Gm206VoltageMap* map, uint32_t speedo, u
         values[i] = uv;
     }
     return values[0] > 0 ? (uint32_t)values[0] : 0;
+}
+
+uint32_t gm206StateVoltage(const struct Gm206VoltageMap* map, uint32_t speedo, unsigned temperature)
+{
+    return map ? evaluateVoltage(&map->state, speedo, temperature) : 0;
+}
+
+uint32_t gm206VoltageCeiling(const struct Gm206VoltageMap* map, uint32_t speedo, unsigned temperature)
+{
+    if (!map) {
+        return 0;
+    }
+
+    uint32_t ceiling = UINT32_MAX;
+    for (unsigned i = 0; i < sizeof(map->limits) / sizeof(map->limits[0]); ++i) {
+        uint32_t limit = evaluateVoltage(&map->limits[i], speedo, temperature);
+        if (!limit) {
+            return 0;
+        }
+        if (limit < ceiling) {
+            ceiling = limit;
+        }
+    }
+    return ceiling;
 }
 
 struct Gm206VoltagePoints readGm206VoltagePoints(const struct NvidiaRegisters* regs,

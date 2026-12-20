@@ -68,7 +68,7 @@ struct Gm206VoltageCurve {
     int32_t constant, linear, quadratic;
 };
 
-// Keep only the VMAP entries needed by the rated state. A chain may
+// Keep only the VMAP entries needed by each request. A chain may
 // contain five terms. GM206 also has nested pairs of alternative chains.
 #define GM206_MAX_VOLTAGE_TERMS 16
 struct Gm206VoltageTerm {
@@ -77,9 +77,13 @@ struct Gm206VoltageTerm {
     uint8_t mode, next, left, right;
 };
 
-struct Gm206VoltageMap {
+struct Gm206VoltageRequest {
     struct Gm206VoltageTerm terms[GM206_MAX_VOLTAGE_TERMS];
-    uint8_t term_count;
+    uint8_t count;
+};
+
+struct Gm206VoltageMap {
+    struct Gm206VoltageRequest state, limits[3];
     struct Gm206VoltageCurve rated, boost;
     uint8_t version;
 };

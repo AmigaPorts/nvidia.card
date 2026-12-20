@@ -8048,6 +8048,16 @@ static LONG submitRtgDraws(struct Gm206Binding* binding, const struct RTG3DComma
     return status;
 }
 
+static uint32_t reportedVoltageFloor(const struct Gm206VoltageTable* table, uint32_t clock_uv, uint32_t state_uv)
+{
+    if (!table->mask || !clock_uv) {
+        return 0;
+    }
+
+    uint32_t floor = gm206VoltageFloor(table, clock_uv, state_uv);
+    return floor ? floor : UINT32_MAX;
+}
+
 LONG readGm206Status(struct List* boards, APTR device, struct NvidiaDisplayCheck* sample, BOOL check_lut)
 {
     struct NvidiaStatus* status = &sample->status;
@@ -8117,9 +8127,10 @@ LONG readGm206Status(struct List* boards, APTR device, struct NvidiaDisplayCheck
         }
         ReleaseSemaphore(&card->display_lock);
 
-        if (sample->state_curve_uv && sample->rated_curve_uv && card->voltage.mask) {
-            uint32_t floor = gm206VoltageFloor(&card->voltage, sample->rated_curve_uv, sample->state_curve_uv);
-            sample->rated_floor_uv = floor ? floor : UINT32_MAX;
+        if (sample->state_curve_uv) {
+            sample->voltage_ceiling_uv = gm206VoltageCeiling(&card->voltage_map, sample->speedo, temperature);
+            sample->rated_floor_uv = reportedVoltageFloor(&card->voltage, sample->rated_curve_uv, sample->state_curve_uv);
+            sample->boost_floor_uv = reportedVoltageFloor(&card->voltage, sample->boost_curve_uv, sample->state_curve_uv);
         }
 
         struct Gm206Clocks clocks = readGm206Clocks(&card->output.display.registers);
