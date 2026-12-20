@@ -8127,6 +8127,20 @@ LONG readGm206Status(struct List* boards, APTR device, struct NvidiaDisplayCheck
         }
         ReleaseSemaphore(&card->display_lock);
 
+        if (check_lut && card->limits.rated_gpc_limit) {
+            struct Gm206GpcLimits limits;
+            struct Gm206GpcClock clock;
+            if (readGm206GpcLimits(card->bios, card->directory.legacy_size, card->directory.pll_table, &limits) &&
+                calculateGm206GpcClock(&card->output.display.registers, &limits, card->limits.rated_gpc_limit, &clock)) {
+                sample->rated_pll_khz = clock.core_khz;
+                sample->reference_khz = limits.reference_mhz * 1000UL;
+                sample->pll_m = clock.m;
+                sample->pll_n = clock.n;
+                sample->pll_p = clock.p;
+                sample->pll_sdm = clock.sdm;
+            }
+        }
+
         if (sample->state_curve_uv) {
             sample->voltage_ceiling_uv = gm206VoltageCeiling(&card->voltage_map, sample->speedo, temperature);
             sample->rated_floor_uv = reportedVoltageFloor(&card->voltage, sample->rated_curve_uv, sample->state_curve_uv);

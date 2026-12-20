@@ -104,6 +104,68 @@ static uint32_t sourceKHz(const struct NvidiaRegisters* regs, uint32_t crystal, 
     return 2 * input / (2 + ((steps >> (index * 8)) & 63));
 }
 
+bool calculateGm206GpcClock(const struct NvidiaRegisters* regs, const struct Gm206GpcLimits* limits,
+    uint16_t gpc2_mhz, struct Gm206GpcClock* clock)
+{
+    if (!regs || !regs->read32 || regs->size < 0x137144 || !limits || !clock || !gpc2_mhz ||
+        !limits->reference_mhz || !limits->min_input_mhz || limits->min_input_mhz > limits->max_input_mhz ||
+        !limits->min_vco_mhz || limits->min_vco_mhz > limits->max_vco_mhz ||
+        !limits->min_m || limits->min_m > limits->max_m || !limits->min_n || limits->min_n > limits->max_n ||
+        !limits->min_p || limits->min_p > limits->max_p || limits->max_p > 63) {
+        return false;
+    }
+
+    // The active bypass clock and the dedicated PLL reference use different
+    // dividers. Never derive the reference from the current shader frequency.
+    uint32_t crystal = crystalKHz(regs);
+    uint32_t ref = limits->reference_mhz * 1000u;
+    uint32_t dvfs = readClock(regs, 0x137014);
+    if (!crystal || dvfs == UINT32_MAX || !(dvfs & (1u << 29)) ||
+        sourceKHz(regs, crystal, 0x137120, 0x137140) != ref ||
+        sourceKHz(regs, crystal, 0x137120, 0x137140) != ref ||
+        readClock(regs, 0x137014) != dvfs || crystalKHz(regs) != crystal) {
+        return false;
+    }
+
+    // The GPC SDM contributes 1/2 + signed byte / 32. Stay at or below
+    // the firmware's whole-MHz GPC2 limit and within one MHz of it.
+    uint32_t target = gpc2_mhz * 1000u;
+    struct Gm206GpcClock best = {0};
+    for (unsigned p = limits->max_p; p >= limits->min_p; --p) {
+        for (unsigned m = limits->min_m; m <= limits->max_m; ++m) {
+            if (limits->reference_mhz < limits->min_input_mhz * m ||
+                limits->reference_mhz > limits->max_input_mhz * m) {
+                continue;
+            }
+
+            unsigned scale = 32 * m * p;
+            uint32_t units = (uint64_t)target * scale / ref;
+            unsigned n = units / 32;
+            if (n < limits->min_n || n > limits->max_n) {
+                continue;
+            }
+
+            uint64_t actual = (uint64_t)ref * units;
+            if (actual <= (uint64_t)(target - 1000) * scale ||
+                actual < (uint64_t)limits->min_vco_mhz * 1000 * 32 * m ||
+                actual > (uint64_t)limits->max_vco_mhz * 1000 * 32 * m) {
+                continue;
+            }
+
+            uint32_t khz = actual / (2 * scale);
+            if (khz > best.core_khz) {
+                best = (struct Gm206GpcClock){.core_khz = khz, .m = m, .n = n, .p = p,
+                    .sdm = (int)(units % 32) - 16};
+            }
+        }
+    }
+    if (!best.core_khz) {
+        return false;
+    }
+    *clock = best;
+    return true;
+}
+
 static uint32_t coreKHz(const struct NvidiaRegisters* regs, uint32_t crystal)
 {
     uint32_t select = readClock(regs, 0x137100);

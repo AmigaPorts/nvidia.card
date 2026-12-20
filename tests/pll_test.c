@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "g84.h"
 #include "gm206.h"
+#include "gm206_clock.h"
 #include <assert.h>
 #include <string.h>
 
@@ -38,9 +39,36 @@ static void testGm206Clock(void)
     assert(clock.hz == 146250137);
 }
 
+static void testGpcLimits(void)
+{
+    uint8_t image[64] = {[4] = 0x40, 5, 16, 1, 0, 8, 48, 0};
+    put32(image + 12, 0x137000);
+    put32(image + 16, 405u << 16 | 405);
+    put32(image + 48, 2800u << 16 | 1400);
+    put32(image + 52, 110u << 16 | 50);
+    put32(image + 56, 0xff080808);
+    image[60] = 1;
+    image[61] = 2;
+
+    struct Gm206GpcLimits limits;
+    assert(readGm206GpcLimits(image, sizeof(image), 4, &limits));
+    assert(limits.reference_mhz == 405 && limits.min_vco_mhz == 1400 && limits.max_vco_mhz == 2800);
+    assert(limits.min_input_mhz == 50 && limits.max_input_mhz == 110);
+    assert(limits.min_m == 8 && limits.max_m == 8 && limits.min_n == 8 && limits.max_n == 255);
+    assert(limits.min_p == 1 && limits.max_p == 2);
+    assert(!readGm206GpcLimits(image, 61, 4, &limits));
+    image[12] = 1;
+    assert(!readGm206GpcLimits(image, sizeof(image), 4, &limits));
+    image[12] = 0;
+    image[7] = 2;
+    memcpy(image + 25, image + 9, 16);
+    assert(!readGm206GpcLimits(image, sizeof(image), 4, &limits));
+}
+
 int main(void)
 {
     testGm206Clock();
+    testGpcLimits();
     uint8_t image[80] = {0};
     uint8_t* table = image + 6;
     table[0] = 0x21;

@@ -652,6 +652,9 @@ static LONG readStatus(APTR device asm("a0"), struct NvidiaStatus* status asm("a
         if (bytes >= offsetof(struct NvidiaDisplayCheck, boost_floor_uv)) {
             length = offsetof(struct NvidiaDisplayCheck, boost_floor_uv);
         }
+        if (bytes >= offsetof(struct NvidiaDisplayCheck, rated_pll_khz)) {
+            length = offsetof(struct NvidiaDisplayCheck, rated_pll_khz);
+        }
         if (bytes >= sizeof(sample)) {
             length = sizeof(sample);
         }

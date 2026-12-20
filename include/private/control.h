@@ -65,4 +65,7 @@ struct NvidiaDisplayCheck {
     ULONG state_curve_uv, temperature_fixed;
     ULONG rated_floor_uv; // Diagnostic only. Zero if unknown, ~0 if no VID fits.
     ULONG boost_floor_uv, voltage_ceiling_uv;
+    ULONG rated_pll_khz, reference_khz; // Computed candidate and its validated input.
+    UBYTE pll_m, pll_n, pll_p;
+    BYTE pll_sdm;
 };

@@ -897,6 +897,12 @@ static BOOL checkDisplay(BPTR file, const struct Board* board)
         FPrintf(file, (CONST_STRPTR)"VBIOS rated core    %lu MHz\n", (check.rated_core_khz + 500) / 1000) < 0) {
         return FALSE;
     }
+    if (result == NV_READY && check.rated_pll_khz &&
+        FPrintf(file, (CONST_STRPTR)"Rated PLL estimate  %lu kHz from %lu kHz, M %lu N %lu P %lu SDM %ld\n",
+            check.rated_pll_khz, check.reference_khz, (ULONG)check.pll_m, (ULONG)check.pll_n,
+            (ULONG)check.pll_p, (LONG)check.pll_sdm) < 0) {
+        return FALSE;
+    }
     if (result == NV_READY && check.boost_core_khz &&
         FPrintf(file, (CONST_STRPTR)"VBIOS boost core    %lu MHz\n", (check.boost_core_khz + 500) / 1000) < 0) {
         return FALSE;

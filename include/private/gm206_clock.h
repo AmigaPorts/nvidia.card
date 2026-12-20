@@ -2,6 +2,7 @@
 #pragma once
 
 #include "registers.h"
+#include <stdbool.h>
 
 // Programmed frequencies, not a measured utilization or power state.
 // A zero field means that the corresponding clock could not be decoded.
@@ -11,6 +12,23 @@ struct Gm206Clocks {
 };
 
 struct Gm206Clocks readGm206Clocks(const struct NvidiaRegisters* registers);
+
+struct Gm206GpcLimits {
+    uint16_t reference_mhz, min_vco_mhz, max_vco_mhz, min_input_mhz, max_input_mhz;
+    uint8_t min_m, max_m, min_n, max_n, min_p, max_p;
+};
+
+struct Gm206GpcClock {
+    uint32_t core_khz;
+    uint8_t m, n, p;
+    int8_t sdm;
+};
+
+bool readGm206GpcLimits(const uint8_t* image, unsigned size, unsigned table, struct Gm206GpcLimits* limits);
+
+// Compute a candidate only. No mux, PLL or voltage changes.
+bool calculateGm206GpcClock(const struct NvidiaRegisters* registers, const struct Gm206GpcLimits* limits,
+    uint16_t gpc2_mhz, struct Gm206GpcClock* clock);
 
 struct Gm206VoltageTable;
 struct Gm206VoltageMap;

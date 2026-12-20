@@ -8,6 +8,7 @@ struct Capture {
     uint32_t selector, source, divider, pll, coeff, dvfs, fractional;
     uint32_t memory, mode, ref_coeff, mcoeff;
     unsigned reads, change_after;
+    uint32_t gpc_coeff;
 };
 
 static uint32_t read32(void* context, uint32_t offset)
@@ -35,7 +36,7 @@ static uint32_t read32(void* context, uint32_t offset)
         case 0x137000:
             return 0x30025;
         case 0x137004:
-            return 0x00020601;
+            return c->gpc_coeff ? c->gpc_coeff : 0x00020601;
         case 0x137014:
             return c->dvfs;
         case 0x13700c:
@@ -226,8 +227,47 @@ static void checkStateVoltage(void)
     assert(!gm206StateVoltage(&map, 2000, 30 * 256));
 }
 
+static void checkGpcClock(void)
+{
+    struct Capture c = {.source = 3, .divider = 0x87100002, .pll = 0x01030005, .coeff = 0x05063c01,
+        .dvfs = 0xe6001e00, .gpc_coeff = 0x00014201};
+    struct NvidiaRegisters regs = {&c, 0x1000000, read32};
+    struct Gm206GpcLimits limits = {.reference_mhz = 405, .min_vco_mhz = 1400, .max_vco_mhz = 2800,
+        .min_input_mhz = 50, .max_input_mhz = 110, .min_m = 8, .max_m = 8,
+        .min_n = 8, .max_n = 255, .min_p = 1, .max_p = 2};
+    struct Gm206GpcClock clock;
+
+    assert(readGm206Clocks(&regs).core_khz == 405000);
+    assert(calculateGm206GpcClock(&regs, &limits, 2380, &clock));
+    assert(clock.m == 8 && clock.n == 47 && clock.p == 1 && clock.sdm == -16);
+    assert(clock.core_khz == 1189687);
+
+    // Check the candidate through the live clock decoder using a synthetic
+    // locked PLL. The captured bypass coefficient has a different M.
+    c.selector = 1;
+    c.gpc_coeff = clock.m | (uint32_t)clock.n << 8 | (uint32_t)clock.p << 16;
+    c.fractional = (uint8_t)clock.sdm;
+    assert(readGm206Clocks(&regs).core_khz == clock.core_khz);
+    assert(calculateGm206GpcClock(&regs, &limits, 2506, &clock));
+    assert(clock.n == 49 && clock.sdm == 0 && clock.core_khz == 1252968);
+    assert(!calculateGm206GpcClock(&regs, &limits, 2801, &clock));
+    assert(!calculateGm206GpcClock(&regs, &limits, 699, &clock));
+    limits.min_input_mhz = 51;
+    assert(!calculateGm206GpcClock(&regs, &limits, 2380, &clock));
+    limits.min_input_mhz = 50;
+    limits.reference_mhz = 406;
+    assert(!calculateGm206GpcClock(&regs, &limits, 2380, &clock));
+    limits.reference_mhz = 405;
+    c.dvfs = 0;
+    assert(!calculateGm206GpcClock(&regs, &limits, 2380, &clock));
+    c.dvfs = UINT32_MAX;
+    assert(!calculateGm206GpcClock(&regs, &limits, 2380, &clock));
+    assert(clock.core_khz == 1252968);
+}
+
 int main(void)
 {
+    checkGpcClock();
     checkStateVoltage();
     checkVoltagePoints();
     checkVoltage();

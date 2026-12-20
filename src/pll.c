@@ -30,6 +30,7 @@
  */
 #include "g84.h"
 #include "gm206.h"
+#include "gm206_clock.h"
 #include <stddef.h>
 
 static unsigned u16le(const uint8_t* data)
@@ -47,34 +48,70 @@ static uint32_t gm206HeadPll(unsigned head)
     return 0x614140 + head * 0x800;
 }
 
-bool calculateGm206PixelClock(const uint8_t* image, unsigned size, unsigned table,
-    unsigned head, uint32_t hz, struct Gm206PixelClock* clock)
+static const uint8_t* gm206PllEntry(const uint8_t* image, unsigned size, unsigned table,
+    unsigned id, uint32_t reg, bool unique)
 {
-    if (!image || !clock || !hz || head >= NVIDIA_MAX_HEADS || !table || table > size || size - table < 4) {
-        return false;
+    if (!image || !table || table > size || size - table < 4) {
+        return NULL;
     }
+
     const uint8_t* header = image + table;
     if (header[0] != 0x40 || header[1] < 4 || header[2] < 11 ||
         header[1] + (unsigned)header[2] * header[3] > size - table) {
-        return false;
+        return NULL;
     }
 
     const uint8_t* entry = header + header[1];
-    unsigned i;
-    for (i = 0; i < header[3]; ++i, entry += header[2]) {
-        if (entry[0] == 0x80 + head) {
-            break;
+    const uint8_t* found = NULL;
+    for (unsigned i = 0; i < header[3]; ++i, entry += header[2]) {
+        if (entry[0] == id) {
+            unsigned offset = u16le(entry + 1);
+            if (u32le(entry + 3) != reg || !offset || offset > size || size - offset < 14) {
+                return NULL;
+            }
+            if (!unique) {
+                return entry;
+            }
+            if (found) {
+                return NULL;
+            }
+            found = entry;
         }
     }
-    if (i == header[3] || u32le(entry + 3) != gm206HeadPll(head)) {
+    return found;
+}
+
+bool readGm206GpcLimits(const uint8_t* image, unsigned size, unsigned table, struct Gm206GpcLimits* limits)
+{
+    const uint8_t* entry = gm206PllEntry(image, size, table, 0x08, 0x137000, true);
+    if (!entry || !limits || !u16le(entry + 9)) {
         return false;
     }
 
-    unsigned offset = u16le(entry + 1);
-    if (!offset || offset > size || size - offset < 14) {
+    const uint8_t* row = image + u16le(entry + 1);
+    *limits = (struct Gm206GpcLimits){
+        .reference_mhz = u16le(entry + 9),
+        .min_vco_mhz = u16le(row), .max_vco_mhz = u16le(row + 2),
+        .min_input_mhz = u16le(row + 4), .max_input_mhz = u16le(row + 6),
+        .min_m = row[8], .max_m = row[9], .min_n = row[10], .max_n = row[11],
+        .min_p = row[12], .max_p = row[13]
+    };
+    return true;
+}
+
+bool calculateGm206PixelClock(const uint8_t* image, unsigned size, unsigned table,
+    unsigned head, uint32_t hz, struct Gm206PixelClock* clock)
+{
+    if (!clock || !hz || head >= NVIDIA_MAX_HEADS) {
         return false;
     }
-    const uint8_t* limits = image + offset;
+
+    const uint8_t* entry = gm206PllEntry(image, size, table, 0x80 + head, gm206HeadPll(head), false);
+    if (!entry) {
+        return false;
+    }
+
+    const uint8_t* limits = image + u16le(entry + 1);
     uint64_t ref = (uint64_t)u16le(entry + 9) * 1000000;
     uint64_t min_vco = (uint64_t)u16le(limits) * 1000000;
     uint64_t max_vco = (uint64_t)u16le(limits + 2) * 1000000;
