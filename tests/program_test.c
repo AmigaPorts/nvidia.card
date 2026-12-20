@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "uniform_layout.h"
 
 enum { STAGES = 40, SYMBOLS = 88, STRINGS = 144, VS = 152, FS = 248, SIZE = 344 };
 
@@ -125,6 +126,23 @@ int main(int argc, char** argv)
     word(file, sampler + 20, 14);
     word(file, sampler + 24, 0);
     assert(readNvidiaProgram(file, SIZE, &program));
+    word(file, sampler + 8, 0x8b60);
+    assert(readNvidiaProgram(file, SIZE, &program));
+    uint32_t first;
+    uint32_t count = measureUniformMap(&program, &first);
+    assert(count == 2);
+    struct Gm206UniformMap* map = calloc(1, sizeof(*map) + count * sizeof(*map->entries));
+    assert(map);
+    map->first = first;
+    map->count = count;
+    populateUniformMap(&program, map);
+    struct Gm206UniformLayout fallback;
+    const struct Gm206UniformLayout* layout = lookupUniformLayout(&program, map, first, &fallback);
+    assert(layout && layout->sampler && uniformUploadFits(layout, 2, 8));
+    layout = lookupUniformLayout(&program, NULL, first + 1, &fallback);
+    assert(layout && layout->sampler && layout->offset[0] == 15 && layout->offset[1] == 1);
+    free(map);
+
     rejectedWord(file, sampler + 8, 0x8b52);
     rejectedWord(file, sampler + 12, 0);
     rejectedWord(file, sampler + 12, 17);

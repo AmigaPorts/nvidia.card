@@ -126,7 +126,7 @@ static bool validSymbol(const struct NvidiaProgram* program, uint32_t index, uin
 
     getNvidiaProgramSymbol(program, index, symbol);
     if (symbol->kind == NVIDIA_SAMPLER) {
-        return name < strings_size && symbol->type == 0x8b5e && /* GL_SAMPLER_2D */
+        return name < strings_size && (symbol->type == 0x8b5e || symbol->type == 0x8b60) && /* 2D or cube */
             symbol->array_size && symbol->array_size <= 16 &&
             symbol->location <= (uint32_t)INT32_MAX - (symbol->array_size - 1) &&
             (symbol->vertex != UINT32_MAX || symbol->fragment != UINT32_MAX) &&

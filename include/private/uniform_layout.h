@@ -24,7 +24,7 @@ static bool rtgUniformShape(uint32_t type, unsigned* components, unsigned* colum
 {
     *columns = 1;
     switch (type) {
-        case 0x1404: case 0x1405: case 0x1406: case 0x8b56: case 0x8b5e: *components = 1; return true;
+        case 0x1404: case 0x1405: case 0x1406: case 0x8b56: *components = 1; return true;
         case 0x8b50: case 0x8b53: case 0x8b57: case 0x8dc6: *components = 2; return true;
         case 0x8b51: case 0x8b54: case 0x8b58: case 0x8dc7: *components = 3; return true;
         case 0x8b52: case 0x8b55: case 0x8b59: case 0x8dc8: *components = 4; return true;
@@ -44,12 +44,13 @@ static bool rtgUniformShape(uint32_t type, unsigned* components, unsigned* colum
 static bool resolveUniformLayout(const struct NvidiaProgramSymbol* symbol, uint32_t displacement,
     struct Gm206UniformLayout* layout)
 {
-    unsigned components, columns;
-    if (!rtgUniformShape(symbol->type, &components, &columns)) {
+    // Every validated sampler stores a single texture unit per array element.
+    bool sampler = symbol->kind == NVIDIA_SAMPLER;
+    unsigned components = 1, columns = 1;
+    if (!sampler && !rtgUniformShape(symbol->type, &components, &columns)) {
         return false;
     }
 
-    bool sampler = symbol->kind == NVIDIA_SAMPLER;
     uint32_t step = sampler ? 1 : columns * 4;
     unsigned shift = sampler ? 0 : 2;
     *layout = (struct Gm206UniformLayout){

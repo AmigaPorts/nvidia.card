@@ -81,6 +81,30 @@ bool describeGm206MipChain(const struct Gm206Texture* t, unsigned levels, bool b
     return true;
 }
 
+bool describeGm206CubeMap(const struct Gm206Texture* t, unsigned levels, bool mip_filter, bool blend_levels,
+    struct Gm206TextureDescriptor* descriptor)
+{
+    if (!t || t->width != t->height) {
+        return false;
+    }
+
+    // The full mip chain determines the hardware stride between consecutive faces.
+    struct Gm206Texture face = *t;
+    face.bytes /= 6;
+    if (t->address >= (UINT64_C(1) << 40) || t->bytes > (UINT64_C(1) << 40) - t->address ||
+        !describeGm206MipChain(&face, levels, blend_levels, descriptor)) {
+        return false;
+    }
+
+    descriptor->image[4] = (7u << 29) | (3u << 23) | (t->width - 1u);
+    descriptor->sampler[0] = 2u | (2u << 3) | (2u << 6);
+    descriptor->sampler[1] |= 3u << 8; // CUBEMAP_INTERFACE_FILTERING_AUTO_CROSS_SEAM
+    if (!mip_filter) {
+        descriptor->sampler[2] = 0;
+    }
+    return true;
+}
+
 // Assembled from src/shaders/gm206_texture.vp, gm206_texture.fp and gm206_multitexture.fp.
 static const uint32_t textureVertex[] = {
     0x02000461, 0x00000000, 0x00000000, 0x00000000, 0x000ff000, 0x00000000,

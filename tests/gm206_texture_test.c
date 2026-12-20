@@ -125,6 +125,18 @@ static void testMipmaps(void)
     assert(descriptor.image[5] == 0x8000003f && descriptor.image[7] == 0x60);
     assert(descriptor.sampler[1] == 0xa2 && descriptor.sampler[2] == 0x600000);
     assert(describeGm206MipChain(&view, 7, true, &descriptor) && descriptor.sampler[1] == 0xe2);
+    view.bytes *= 6;
+    assert(describeGm206CubeMap(&view, 7, true, true, &descriptor));
+    assert(descriptor.image[4] == 0xe180003f && descriptor.image[7] == 0x60);
+    assert(descriptor.sampler[2] == 0x600000);
+    assert(describeGm206CubeMap(&view, 7, false, false, &descriptor));
+    assert(descriptor.sampler[2] == 0 && descriptor.image[3] == 0x60010000);
+    --view.bytes;
+    assert(!describeGm206CubeMap(&view, 7, true, true, &descriptor));
+    view.height = 32;
+    assert(!describeGm206CubeMap(&view, 6, true, true, &descriptor));
+    view.height = 64;
+
     // A view whose maximum level is below 1x1 needs storage only through that level.
     assert(layoutGm206MipChain(64, 64, 3, &layout) && layout.count == 3 && layout.bytes == offsets[3]);
     view.bytes = layout.bytes;
