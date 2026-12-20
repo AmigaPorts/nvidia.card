@@ -191,6 +191,7 @@ struct Gm206Card {
     struct Gm206Memory memory;
     struct Gm206Fifo fifo;
     struct Gm206Ce ce;
+    struct NvidiaBlitCounts blits;
     struct Gm206Acr acr;
     struct Gm206Gr gr;
     struct Gm206GrContext gr_context;
@@ -680,9 +681,11 @@ static void waitBlitter(struct BoardInfo* board asm("a0"))
     struct Gm206Card* card = (APTR)board->CardData[0];
     struct ExecBase* SysBase = card->exec;
 
+    ++card->blits.waits;
     if (!card->ce.count && !card->ce.queue.pending && !card->async.p96_pending) {
         return;
     }
+    ++card->blits.pending;
     ObtainSemaphore(&card->engine_lock);
     waitCopyEngine(card);
     if (card->async.p96_pending) {
@@ -2408,7 +2411,10 @@ static void fillRect(struct BoardInfo* board asm("a0"), struct RenderInfo* ri as
         }
         ReleaseSemaphore(&card->engine_lock);
     }
-    if (!filled) {
+    if (filled) {
+        ++card->blits.fills;
+    } else {
+        ++card->blits.fillDefaults;
         waitBlitter(board);
         board->FillRectDefault(board, ri, x, y, width, height, pen, mask, format);
     }
@@ -2602,7 +2608,11 @@ static void blitRect(struct BoardInfo* board asm("a0"), struct RenderInfo* ri as
     WORD sy asm("d1"), WORD dx asm("d2"), WORD dy asm("d3"), WORD width asm("d4"), WORD height asm("d5"),
     UBYTE mask asm("d6"), RGBFTYPE format asm("d7"))
 {
-    if (mask != 255 || !copyPixels((APTR)board->CardData[0], ri, ri, sx, sy, dx, dy, width, height, format)) {
+    struct Gm206Card* card = (APTR)board->CardData[0];
+    if (mask == 255 && copyPixels(card, ri, ri, sx, sy, dx, dy, width, height, format)) {
+        ++card->blits.copies;
+    } else {
+        ++card->blits.copyDefaults;
         waitBlitter(board);
         board->BlitRectDefault(board, ri, sx, sy, dx, dy, width, height, mask, format);
     }
@@ -2656,7 +2666,13 @@ static void blitComplete(struct BoardInfo* board asm("a0"), struct RenderInfo* s
     struct Gm206Card* card = (APTR)board->CardData[0];
     BOOL copied = op == 12 ? copyPixels(card, src, dst, sx, sy, dx, dy, width, height, format) :
         copyMinterm(card, src, dst, sx, sy, dx, dy, width, height, op, format);
-    if (!copied) {
+    if (src && src->Memory && (ULONG)src->Memory - (ULONG)board->MemoryBase >= board->MemorySize) {
+        ++card->blits.externalSources;
+    }
+    if (copied) {
+        ++card->blits.copies;
+    } else {
+        ++card->blits.copyDefaults;
         waitBlitter(board);
         board->BlitRectNoMaskCompleteDefault(board, src, dst, sx, sy, dx, dy, width, height, op, format);
     }
@@ -7888,6 +7904,9 @@ LONG readGm206Status(struct List* boards, APTR device, struct NvidiaDisplayCheck
         status->queued = card->async.count;
         status->submitted = (ULONG)card->async.issued;
         status->queue_error = card->async.failed || card->async.lost;
+        if (check_lut) {
+            CopyMem(&card->blits, &sample->blits, sizeof(sample->blits));
+        }
         if (check_lut && card->async.failed) {
             CopyMem(&card->async.fault, &sample->fault, sizeof(sample->fault));
         }

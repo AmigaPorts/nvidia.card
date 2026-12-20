@@ -631,6 +631,9 @@ static LONG readStatus(APTR device asm("a0"), struct NvidiaStatus* status asm("a
         if (bytes >= fault_size) {
             length = fault_size;
         }
+        if (bytes >= offsetof(struct NvidiaDisplayCheck, blits)) {
+            length = offsetof(struct NvidiaDisplayCheck, blits);
+        }
         if (bytes >= sizeof(sample)) {
             length = sizeof(sample);
         }

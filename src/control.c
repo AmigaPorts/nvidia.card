@@ -848,6 +848,15 @@ static BOOL checkDisplay(BPTR file, const struct Board* board)
     if (result == NV_READY && !reportLink(file, &check.link)) {
         return FALSE;
     }
+    if (result == NV_READY && NvidiaBase->lib_Revision >= 35) {
+        const struct NvidiaBlitCounts* counts = &check.blits;
+        if (FPrintf(file, (CONST_STRPTR)"P96 copies   %lu GPU, %lu default, %lu sources outside VRAM\n"
+                "P96 fills    %lu GPU, %lu default\nWaitBlitter  %lu calls, %lu with work pending\n",
+                counts->copies, counts->copyDefaults, counts->externalSources, counts->fills,
+                counts->fillDefaults, counts->waits, counts->pending) < 0) {
+            return FALSE;
+        }
+    }
     if (result == NV_READY && check.status.queue_error && NvidiaBase->lib_Revision >= 27) {
         const struct NvidiaQueueFault* fault = &check.fault;
         if (FPrintf(file, (CONST_STRPTR)"Queue fault   FIFO %08lx GR %08lx trap %08lx status %08lx\n",

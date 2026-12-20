@@ -39,6 +39,13 @@ struct NvidiaQueueFault {
     ULONG dataError, method, data, dataHigh;
 };
 
+// Cumulative P96 callback counts. A submission does not imply completion.
+struct NvidiaBlitCounts {
+    ULONG copies, copyDefaults, externalSources;
+    ULONG fills, fillDefaults;
+    ULONG waits, pending;
+};
+
 // Only an explicit diagnostic requests PCI reads of the display LUT.
 struct NvidiaDisplayCheck {
     struct NvidiaStatus status;
@@ -49,4 +56,6 @@ struct NvidiaDisplayCheck {
     // Appended in 1.27. Zero means no reliable clock reading.
     ULONG initial_core_khz, initial_memory_khz, rated_core_khz;
     struct NvidiaQueueFault fault;
+    // Appended in 1.35. Includes both BlitRect and BlitRectNoMaskComplete.
+    struct NvidiaBlitCounts blits;
 };
