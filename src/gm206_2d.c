@@ -277,7 +277,7 @@ size_t encodeGm206Mono(const struct Gm206Surface* dst, struct Gm206Rect rect,
     unsigned row_words = (rect.width + 31) / 32;
     uint64_t span = (uint64_t)(rect.height - 1) * mono->pitch + source_bytes;
     if (source_bytes > mono->pitch || span > PTRDIFF_MAX ||
-        span - 1 > UINTPTR_MAX - (uintptr_t)mono->bits) {
+        span - 1 > (uintptr_t)-1 - (uintptr_t)mono->bits) {
         return 0;
     }
 
@@ -317,7 +317,7 @@ size_t encodeGm206Pattern(const struct Gm206Surface* dst, struct Gm206Rect rect,
     }
 
     unsigned period = 1u << pattern->height_log2;
-    if (2 * period - 1 > UINTPTR_MAX - (uintptr_t)pattern->bits) {
+    if (2 * period - 1 > (uintptr_t)-1 - (uintptr_t)pattern->bits) {
         return 0;
     }
 

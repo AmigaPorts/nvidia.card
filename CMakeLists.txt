@@ -7,6 +7,92 @@ set(CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
 include(CPM-init)
 get_verstring(VERSTRING)
 
+if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
+    set(CMAKE_INSTALL_PREFIX "${CMAKE_SOURCE_DIR}/install" CACHE PATH "Install path" FORCE)
+endif()
+
+set(GM206_DISPLAY_SOURCES
+    src/gm206.c
+    src/gm206_rom.c
+    src/gm206_vram.c
+    src/gm206_firmware.c
+    src/gm206_post.c
+    src/gm206_hdmi.c
+    src/gm206_dp.c
+)
+
+set(GM206_OUTPUT_SOURCES
+    src/gm206_clock.c
+    src/gm206_channel.c
+    src/gm206_output.c
+    src/gm206_audio.c
+    src/hdmi_edid.c
+)
+
+set(GM206_ENGINE_SOURCES
+    src/gm206_2d.c
+    src/gm206_vm.c
+    src/gm206_fifo.c
+    src/gm206_ce.c
+    src/gm206_gr_firmware.c
+    src/gm206_acr.c
+    src/gm206_gr.c
+    src/gm206_3d.c
+    src/gm206_program_layout.c
+    src/gm206_texture.c
+    src/gm206_grctx.c
+)
+
+if(AMIGAOS4)
+    add_library(nvidia_gm206 STATIC
+        ${GM206_DISPLAY_SOURCES}
+        ${GM206_OUTPUT_SOURCES}
+        ${GM206_ENGINE_SOURCES}
+        src/devinit.c
+        src/pll.c
+        src/post.c
+        src/display_mode.c
+        src/program.c
+        src/os4/pci.c
+        src/os4/display.c
+        src/os4/mode.c
+        src/os4/board.c
+    )
+    target_include_directories(nvidia_gm206 PUBLIC include/private PRIVATE include)
+    target_compile_options(nvidia_gm206 PRIVATE -O2 -ffreestanding -fno-builtin -fno-common
+        -fno-pic -msdata=none -fno-unwind-tables -fno-asynchronous-unwind-tables -Wall -Wextra -Werror)
+
+    add_executable(NvidiaInfo src/os4/probe.c)
+    target_compile_definitions(NvidiaInfo PRIVATE VERSION_STRING="${VERSTRING}")
+    target_compile_options(NvidiaInfo PRIVATE -mcrt=newlib -O2 -Wall -Wextra -Werror)
+    target_link_options(NvidiaInfo PRIVATE -mcrt=newlib)
+    if(TARGET pcie)
+        target_link_libraries(nvidia_gm206 PUBLIC pcie)
+    else()
+        CPMGetPackage(PcieOs4SDK)
+        target_include_directories(nvidia_gm206 PUBLIC "${PcieOs4SDK_SOURCE_DIR}/include")
+    endif()
+    target_link_libraries(NvidiaInfo PRIVATE nvidia_gm206)
+
+    add_executable(nvidia.card src/os4/resident.c src/os4/memory.c)
+    target_link_libraries(nvidia.card PRIVATE nvidia_gm206 gcc)
+    target_compile_definitions(nvidia.card PRIVATE
+        VERSION_STRING="${VERSTRING}"
+        LIBRARY_VERSION=${PROJECT_VERSION_MAJOR}
+        LIBRARY_REVISION=${PROJECT_VERSION_MINOR}
+        LIBRARY_NAME="${PROJECT_NAME}")
+    target_compile_options(nvidia.card PRIVATE -O2 -ffreestanding -fno-common -fno-builtin
+        -fno-pic -msdata=none -fno-unwind-tables -fno-asynchronous-unwind-tables -Wall -Wextra -Werror)
+    target_link_options(nvidia.card PRIVATE -nostdlib -nostartfiles -Wl,--emit-relocs,-e,0
+        -Wl,-T${CMAKE_CURRENT_SOURCE_DIR}/src/os4/module.lds)
+    set_target_properties(nvidia.card PROPERTIES LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/os4/module.lds)
+
+    install(TARGETS nvidia.card RUNTIME DESTINATION Kickstart)
+    install(TARGETS NvidiaInfo RUNTIME DESTINATION Nvidia)
+    install(FILES SOURCES.md LICENSE COPYING.MIT COPYING.NVIDIA COPYING.NOUVEAU DESTINATION Nvidia)
+    return()
+endif()
+
 if(NOT TARGET pcie)
     CPMGetPackage(pcie.library)
 endif()
@@ -15,20 +101,10 @@ if(NOT TARGET rtg3d)
     CPMGetPackage(rtg3d.library)
 endif()
 
-if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
-    set(CMAKE_INSTALL_PREFIX "${CMAKE_SOURCE_DIR}/install" CACHE PATH "Install path" FORCE)
-endif()
-
 add_library(nvidia_hardware OBJECT
     src/copy.c
     src/pci.c
-    src/gm206.c
-    src/gm206_rom.c
-    src/gm206_vram.c
-    src/gm206_firmware.c
-    src/gm206_post.c
-    src/gm206_hdmi.c
-    src/gm206_dp.c
+    ${GM206_DISPLAY_SOURCES}
     src/g84.c
     src/coldstart.c
     src/devinit.c
@@ -51,23 +127,9 @@ add_executable(nvidia.card
     src/main.c
     src/scanout.c
     src/gm206_card.c
-    src/gm206_clock.c
-    src/gm206_channel.c
-    src/gm206_output.c
-    src/gm206_audio.c
-    src/hdmi_edid.c
+    ${GM206_OUTPUT_SOURCES}
     src/blitter.c
-    src/gm206_2d.c
-    src/gm206_vm.c
-    src/gm206_fifo.c
-    src/gm206_ce.c
-    src/gm206_gr_firmware.c
-    src/gm206_acr.c
-    src/gm206_gr.c
-    src/gm206_3d.c
-    src/gm206_program_layout.c
-    src/gm206_texture.c
-    src/gm206_grctx.c
+    ${GM206_ENGINE_SOURCES}
     src/render.c
     src/nouveau/context.c
 )

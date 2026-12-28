@@ -24,6 +24,14 @@ CPMDeclarePackage(pcie.library
   EXCLUDE_FROM_ALL YES
 )
 
+# Native PCIe interface for AmigaOS 4 clients
+CPMDeclarePackage(PcieOs4SDK
+  NAME PcieOs4SDK
+  GIT_TAG d5dbcaef87cc952bf102543d3f1e883821d484dd
+  GITHUB_REPOSITORY AmigaPorts/pcie.library
+  DOWNLOAD_ONLY YES
+)
+
 # Shared Picasso96 provider ABI
 CPMDeclarePackage(rtg3d.library
   GIT_TAG 9a55af354e59603d5b5f1e0935b22c3f619b7976
