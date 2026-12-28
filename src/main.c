@@ -134,6 +134,14 @@ static APTR calculateMemory(struct BoardInfo* board asm("a0"), APTR memory asm("
     return formatDepth(board, format) ? memory : NULL;
 }
 
+// Newer Picasso96 SDKs pass an extra word in D1. The memory layout is unchanged.
+static APTR calculateMemoryWithD1(struct BoardInfo* board asm("a0"), APTR memory asm("a1"),
+    struct RenderInfo* render asm("d0"), UWORD extra asm("d1"), RGBFTYPE format asm("d7"))
+{
+    (void)extra;
+    return calculateMemory(board, memory, render, format);
+}
+
 static ULONG compatibleFormats(struct BoardInfo* board asm("a0"), RGBFTYPE format asm("d7"))
 {
     return formatDepth(board, format) ? board->RGBFormats : 0;
@@ -336,7 +344,9 @@ static BOOL initCard(
     board->SetColorArray = setColors;
     board->SetDAC = setDAC;
     board->CalculateBytesPerRow = calculatePitch;
-    board->CalculateMemory = calculateMemory;
+    board->CalculateMemory = _Generic(board->CalculateMemory,
+        __typeof__(&calculateMemory): calculateMemory,
+        __typeof__(&calculateMemoryWithD1): calculateMemoryWithD1);
     board->GetCompatibleFormats = compatibleFormats;
     board->SetClock = setClock;
     if (gm206) {
@@ -417,7 +427,7 @@ static APTR initLib(struct NvidiaBase* base asm("d0"), BPTR seglist asm("a0"), s
 {
     base->card.LibBase.lib_Revision = LIBRARY_REVISION;
     base->card.ExecBase = SysBase;
-    base->card.SegList = (APTR)seglist;
+    base->card.SegList = (__typeof__(base->card.SegList))seglist;
     base->card.Name = (APTR)board_name;
     base->boards.lh_Head = (APTR)&base->boards.lh_Tail;
     base->boards.lh_TailPred = (APTR)&base->boards.lh_Head;
