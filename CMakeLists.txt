@@ -43,6 +43,10 @@ set(GM206_ENGINE_SOURCES
     src/gm206_grctx.c
 )
 
+if(NOT TARGET pcie)
+    CPMGetPackage(pcie.library)
+endif()
+
 if(AMIGAOS4)
     add_library(nvidia_gm206 STATIC
         ${GM206_DISPLAY_SOURCES}
@@ -66,12 +70,7 @@ if(AMIGAOS4)
     target_compile_definitions(NvidiaInfo PRIVATE VERSION_STRING="${VERSTRING}")
     target_compile_options(NvidiaInfo PRIVATE -mcrt=newlib -O2 -Wall -Wextra -Werror)
     target_link_options(NvidiaInfo PRIVATE -mcrt=newlib)
-    if(TARGET pcie)
-        target_link_libraries(nvidia_gm206 PUBLIC pcie)
-    else()
-        CPMGetPackage(PcieOs4SDK)
-        target_include_directories(nvidia_gm206 PUBLIC "${PcieOs4SDK_SOURCE_DIR}/include")
-    endif()
+    target_link_libraries(nvidia_gm206 PUBLIC pcie)
     target_link_libraries(NvidiaInfo PRIVATE nvidia_gm206)
 
     add_executable(nvidia.card src/os4/resident.c src/os4/memory.c)
@@ -91,10 +90,6 @@ if(AMIGAOS4)
     install(TARGETS NvidiaInfo RUNTIME DESTINATION Nvidia)
     install(FILES SOURCES.md LICENSE COPYING.MIT COPYING.NVIDIA COPYING.NOUVEAU DESTINATION Nvidia)
     return()
-endif()
-
-if(NOT TARGET pcie)
-    CPMGetPackage(pcie.library)
 endif()
 
 if(NOT TARGET rtg3d)

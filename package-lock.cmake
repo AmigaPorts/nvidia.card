@@ -8,28 +8,21 @@ CPMDeclarePackage(CPMLicenses.cmake
 )
 # Common CMake additions for Amiga
 CPMDeclarePackage(CMakeAmigaCommon
-  GIT_TAG 1.0.9
+  VERSION 1.0.9
+  GIT_TAG 643f6aed4d688a57c5aade09a4da745f76034b3a
   GITHUB_REPOSITORY AmigaPorts/cmake-amiga-common-library
 )
 # Emu68 devicetree.resource
 CPMDeclarePackage(devicetree.resource
-  GIT_TAG 064095a749f72df8fa5165670a7ed16911a566c7
-  GITHUB_REPOSITORY michalsc/devicetree.resource
+  GIT_TAG 84fe330ef7a975407008ab3652f08fd4e96e0786
+  GITHUB_REPOSITORY AmigaPorts/devicetree.resource
   EXCLUDE_FROM_ALL YES
 )
-# Emu68 pcie.library
+# PCIe SDK for 68k and AmigaOS 4
 CPMDeclarePackage(pcie.library
-  GIT_TAG 1.0.0
+  GIT_TAG 364c0c8fa15f6ee8e9e7ec465078be25763d5542
   GITHUB_REPOSITORY AmigaPorts/pcie.library
   EXCLUDE_FROM_ALL YES
-)
-
-# Native PCIe interface for AmigaOS 4 clients
-CPMDeclarePackage(PcieOs4SDK
-  NAME PcieOs4SDK
-  GIT_TAG d5dbcaef87cc952bf102543d3f1e883821d484dd
-  GITHUB_REPOSITORY AmigaPorts/pcie.library
-  DOWNLOAD_ONLY YES
 )
 
 # Shared Picasso96 provider ABI
