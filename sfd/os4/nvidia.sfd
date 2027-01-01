@@ -1,0 +1,12 @@
+* SPDX-License-Identifier: MPL-2.0
+==id $Id: nvidia.sfd $
+==base _NvidiaBase
+==basetype struct Library *
+==libname nvidia.card
+==include <exec/types.h>
+==include <nvidia/board.h>
+==bias 30
+==public
+BOOL FindCard(struct BoardInfo *board) (a0)
+BOOL InitCard(struct BoardInfo *board,STRPTR *toolTypes) (a0,a1)
+==end

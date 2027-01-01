@@ -2,6 +2,8 @@
 /* Adapted from AmigaPorts/virtiogfx.card d7c413097e5f402866437ee1891c565dbf0d617d
  * src/os4/resident.c (MPL-2.0). See LICENSE. */
 #include "os4/board.h"
+#include <interfaces/nvidia.h>
+#include <stddef.h>
 
 #include <dos/dos.h>
 #include <graphics/displayinfo.h>
@@ -132,6 +134,8 @@ static const APTR managerMethods[] = {
 };
 
 static const APTR cardMethods[] = {obtain, release, NULL, NULL, findCard, initCard, (APTR)-1};
+_Static_assert(sizeof(cardMethods) - sizeof(APTR) == sizeof(struct NvidiaIFace) - offsetof(struct NvidiaIFace, Obtain),
+    "Card interface must match the native SFD");
 
 static const struct TagItem managerTags[] = {
     {MIT_Name, (ULONG)"__library"},
