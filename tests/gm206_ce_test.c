@@ -9,7 +9,7 @@
 enum { BAR0 = 0x810000, BAR1 = 0x800000, USERD = 0x1000, PRIVATE = BAR1 / 2, PIXELS = 0x10000 };
 struct Gpu {
     uint32_t* regs;
-    uint32_t* vram;
+    uint8_t* vram;
     uint32_t pdb;
     unsigned launches;
     bool fetch_only;
@@ -42,11 +42,25 @@ static void wr(void* context, uint32_t n, uint32_t v)
     }
 }
 
+// The BAR accessors exchange CPU words, while the copy engine accesses
+// little-endian VRAM by byte. Keep those views consistent on both hosts.
 static uint32_t load(void* context, uint32_t off)
 {
     struct Gpu* gpu = context;
     assert(!(off & 3) && off <= BAR1 - 4);
-    return gpu->vram[off / 4];
+
+    const uint8_t* bytes = gpu->vram + off;
+    return bytes[0] | (uint32_t)bytes[1] << 8 | (uint32_t)bytes[2] << 16 | (uint32_t)bytes[3] << 24;
+}
+
+static void writeWord(struct Gpu* gpu, uint32_t off, uint32_t word)
+{
+    assert(!(off & 3) && off <= BAR1 - 4);
+
+    uint8_t* bytes = gpu->vram + off;
+    for (unsigned i = 0; i < 4; ++i) {
+        bytes[i] = word >> (8 * i);
+    }
 }
 
 static unsigned translateKind(struct Gpu* gpu, uint64_t va, unsigned kind)
@@ -92,12 +106,16 @@ static void consume(struct Gpu* gpu, unsigned put)
     unsigned words = load(gpu, entry + 4) >> 10;
     assert(!(load(gpu, entry + 4) & 0x3ff));
     assert(words >= 17 && words <= 1024);
-    gpu->vram[(userd + 0x88) / 4] = put;
+    writeWord(gpu, userd + 0x88, put);
     if (gpu->fetch_only) {
         return;
     }
 
-    uint32_t* cmd = gpu->vram + push / 4;
+    uint32_t cmd[1024];
+    for (unsigned i = 0; i < words; ++i) {
+        cmd[i] = load(gpu, push + i * 4);
+    }
+
     assert(cmd[0] == 0x20018000 && cmd[1] == 0xb0b5 && cmd[2] == 0x20038090);
     unsigned fence = translate(gpu, address(cmd + 3));
     unsigned sequence = cmd[5];
@@ -111,10 +129,10 @@ static void consume(struct Gpu* gpu, unsigned put)
         for (unsigned y = 0; y < cmd[15]; ++y) {
             for (unsigned x = 0; x < cmd[14] * cpp; ++x) {
                 unsigned off = translate(gpu, dst + y * cmd[13] + x);
-                ((uint8_t*)gpu->vram)[off] = (uint8_t)(cmd[7] >> (8 * (x % cpp)));
+                gpu->vram[off] = (uint8_t)(cmd[7] >> (8 * (x % cpp)));
             }
         }
-        gpu->vram[fence / 4] = sequence;
+        writeWord(gpu, fence, sequence);
         ++gpu->launches;
         return;
     }
@@ -140,11 +158,11 @@ static void consume(struct Gpu* gpu, unsigned put)
             for (unsigned x = 0; x < p[7]; ++x) {
                 unsigned src = translate(gpu, from + y * p[5] + x);
                 unsigned dst = translate(gpu, to + y * p[6] + x);
-                ((uint8_t*)gpu->vram)[dst] = ((uint8_t*)gpu->vram)[src];
+                gpu->vram[dst] = gpu->vram[src];
             }
         }
         if (last) {
-            gpu->vram[fence / 4] = sequence;
+            writeWord(gpu, fence, sequence);
         }
         gpu->launches++;
     }
@@ -153,8 +171,7 @@ static void consume(struct Gpu* gpu, unsigned put)
 static void store(void* context, uint32_t off, uint32_t v)
 {
     struct Gpu* gpu = context;
-    assert(!(off & 3) && off <= BAR1 - 4);
-    gpu->vram[off / 4] = v;
+    writeWord(gpu, off, v);
     if (off == USERD + 0x8c && rd(gpu, 0x800000) & 0x80000000u) {
         assert(!gpu->flush_busy_reads);
         consume(gpu, v);
@@ -174,7 +191,7 @@ static void checkColumns(struct Gpu* gpu, struct Gm206Ce* ce, unsigned x1, unsig
     struct Gm206Surface src = {PIXELS, 2048, 64, 30, 30, GM206_R5G6B5};
     struct Gm206Surface dst = {PIXELS + base2, 2048 - base2, pitch2, 30, 30, GM206_R5G6B5};
     struct Gm206Rect rect = {x1, 4, 9, 17};
-    uint8_t* pixels = (uint8_t*)gpu->vram + PIXELS;
+    uint8_t* pixels = gpu->vram + PIXELS;
     uint8_t expected[2048];
     for (unsigned i = 0; i < sizeof(expected); ++i) {
         expected[i] = pixels[i] = i * 19 + (i >> 5);
@@ -228,7 +245,7 @@ int main(void)
     checkFencePoll(4, 3, 0);   // Fence becomes visible before GP_GET.
     checkFencePoll(17, 3, 2);  // A delayed job returns to the timer poll.
 
-    struct Gpu gpu = {.regs = calloc(BAR0 / 4, 4), .vram = calloc(BAR1 / 4, 4)};
+    struct Gpu gpu = {.regs = calloc(BAR0 / 4, 4), .vram = calloc(BAR1, 1)};
     assert(gpu.regs && gpu.vram);
     const struct Gm206HdmiIo io = {{&gpu, BAR0, rd}, wr, &gpu, delay};
     const struct Gm206Memory mem = {{&gpu, BAR1, load}, store};
@@ -270,7 +287,7 @@ int main(void)
 
     struct Gm206Surface surf = {PIXELS, drawable.size, 80, 37, 31, GM206_R5G6B5};
     uint8_t before[80 * 31], expected[sizeof(before)];
-    uint8_t* pixels = (uint8_t*)gpu.vram + surf.address;
+    uint8_t* pixels = gpu.vram + surf.address;
     for (unsigned i = 0; i < sizeof(before); ++i) {
         before[i] = i * 17 + (i >> 7);
     }
